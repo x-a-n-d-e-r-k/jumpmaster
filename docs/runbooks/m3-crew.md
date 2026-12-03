@@ -203,16 +203,23 @@ implement, review and merge loop.
   section naming at least one path, or it is refused. A promotion waits in `promoting` while:
   - it has no `after` (an issue filed before #843, or a lead that left it out) and another issue of
     its objective is promoted and not merged: these still land one at a time;
-  - an issue its `after` names has not merged. A rejected, failed or closed-unmerged issue never
-    counts as merged, so it holds the ones after it: reject them, or file a replacement;
+  - an issue its `after` names has not merged. A rejected or failed issue counts as merged once
+    its replacement (the issue filed with `replaces` naming it, followed forward through at most
+    two replacements) has merged; until then the wait is on the newest issue of that chain. When the chain ends
+    in an issue that is rejected or failed, or closed on the forge without merging, the issue
+    waiting on it raises one briefing with **Promote anyway** (promote it without that issue) or
+    **Reject** (close it and free its slot), once per dependency;
   - its objective already has `maxConcurrentImplement` (default 1) promoted, unmerged issues, or
     one of them has no `after`.
 
   So independent issues of one objective build at once, up to `maxConcurrentImplement`, and one
   that parks holds only the issues that name it. With `maxConcurrentImplement: 1` they still land
   one at a time, in `after` order. The goals page's **Crew issues** table says what a waiting
-  issue waits for: `waiting: after <key> (#<n>), not merged yet`, or `waiting: another issue of
-  the objective is in flight`.
+  issue waits for: `waiting: after <key> (#<n>), not merged yet`, `waiting: after <key> (#<n>),
+  rejected with no replacement` (or `failed with no replacement`, or `closed without merging`)
+  while its briefing waits for a ruling, or `waiting: another issue of the objective is in
+  flight`. A crew issue closed on the forge while it waits is still noticed: it raises the usual
+  closed-issue briefing instead of holding a slot.
 - Two builds that name the same file never run together: a ready item whose Placement overlaps
   the Placement of an item in `in_flight`, or a file of an open PR, waits with
   `waiting: overlaps #<n> on <path>` until that build's PR merges or closes.
