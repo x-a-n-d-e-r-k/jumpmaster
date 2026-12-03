@@ -47,6 +47,7 @@ import type {
 } from './forge/github.js';
 import { refreshGoals } from './goals.js';
 import { confirmIntakeIssues } from './intake.js';
+import { type IssueComments, issueCommentReader } from './issue-comments.js';
 import { log } from './log.js';
 import { type ForgePair, isJmIssueBody, runOp, type SetLabelsPayload } from './outbox.js';
 
@@ -189,6 +190,22 @@ export async function syncDropZone(
     }
   }
 
+  // Each admitted issue's kept comments (#957), read before the transaction (forge reads are
+  // async). A failed read leaves the item's stored comments as they were.
+  const comments = new Map<number, IssueComments>();
+  if (!intakeSkipped) {
+    const readComments = issueCommentReader(forges, zone, trust);
+    for (const issue of issues) {
+      if (skippedCrewUnpromoted.includes(issue.number)) continue;
+      if (!crewPromoted.has(issue.number) && !trust.get(issue.author)) continue;
+      try {
+        comments.set(issue.number, await readComments(issue.number));
+      } catch (err) {
+        log(`zone ${zone.id}: reading comments on #${issue.number} failed: ${errorText(err)}`);
+      }
+    }
+  }
+
   let added = 0;
   let skippedUntrusted = 0;
   const gateOn = triageGateOn(zone);
@@ -237,6 +254,7 @@ export async function syncDropZone(
         isFix: isFixTitle(issue.title),
         issueCreatedAt: issue.createdAt,
         blockedBy: issue.blockedBy ?? [],
+        ...(comments.has(issue.number) ? { comments: comments.get(issue.number) } : {}),
       });
       if (!prev) added++;
       else if (prev.state === 'done' && REVIVABLE.has(prev.reason ?? '')) {

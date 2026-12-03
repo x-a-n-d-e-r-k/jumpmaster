@@ -1644,6 +1644,46 @@ describe('GitHubForge issue writes', () => {
         ]);
       expect(await f.findIssueCommentByMarker(9, MARK)).toEqual({ id: 4 });
     });
+
+    test('listIssueComments lists every comment oldest first, across pages, with author and times (#957)', async () => {
+      const f = new GitHubForge('o', 'r', 'tok');
+      nock(api)
+        .get('/repos/o/r/issues/9/comments')
+        .query({ per_page: '100' })
+        .reply(
+          200,
+          [
+            { ...comment(1, 'owner', 'Option A'), updated_at: '2026-01-02T00:00:00Z' },
+            {
+              ...comment(2, 'app', 'beep'),
+              user: { login: 'app[bot]', type: 'Bot' },
+              updated_at: '2026-01-01T00:00:02Z',
+            },
+          ],
+          { Link: `<${api}/repositories/1/issues/9/comments?page=2>; rel="next"` },
+        );
+      nock(api)
+        .get('/repositories/1/issues/9/comments')
+        .query({ page: '2' })
+        .reply(200, [{ ...comment(3, 'ghost', ''), body: null, user: null, updated_at: 'u' }]);
+      expect(await f.listIssueComments(9)).toEqual([
+        {
+          author: 'owner',
+          authorType: 'User',
+          createdAt: '2026-01-01T00:00:01Z',
+          updatedAt: '2026-01-02T00:00:00Z',
+          body: 'Option A',
+        },
+        {
+          author: 'app[bot]',
+          authorType: 'Bot',
+          createdAt: '2026-01-01T00:00:02Z',
+          updatedAt: '2026-01-01T00:00:02Z',
+          body: 'beep',
+        },
+        { author: '', authorType: '', createdAt: '2026-01-01T00:00:03Z', updatedAt: 'u', body: '' },
+      ]);
+    });
   });
 
   test('setLabels adds and removes, ignoring a label already gone', async () => {

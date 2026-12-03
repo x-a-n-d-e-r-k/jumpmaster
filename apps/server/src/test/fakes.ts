@@ -68,6 +68,10 @@ export type FakeComment = {
   author: string;
   body: string;
   createdAt: string;
+  /** When it was last edited; absent: never (`createdAt`). */
+  updatedAt?: string;
+  /** GitHub's `user.type`; absent: `User`. */
+  authorType?: string;
 };
 
 export interface FakeForgeState {
@@ -667,6 +671,20 @@ function forgeFor(
         (c) => c.issue === n && c.author === me() && c.body.trimEnd().endsWith(marker),
       );
       return hit ? { id: hit.id } : null;
+    },
+    listIssueComments: async (n) => {
+      if (!state.issues.has(n) && !state.pulls.has(n)) throw forgeError(404, `no issue ${n}`);
+      // GitHub lists them oldest first, by creation.
+      return state.comments
+        .filter((c) => c.issue === n)
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id - b.id)
+        .map((c) => ({
+          author: c.author,
+          authorType: c.authorType ?? 'User',
+          createdAt: c.createdAt,
+          updatedAt: c.updatedAt ?? c.createdAt,
+          body: c.body,
+        }));
     },
     findReviewByMarker: async (n, marker) => {
       const hit = state.reviews.find(

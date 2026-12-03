@@ -370,6 +370,21 @@ describe('markers', () => {
     gl.seedNote({ issueIid: 9, body: MARK, author: 'agent', system: true });
     expect(await forge.findIssueCommentByMarker(9, MARK)).toBeNull();
   });
+
+  test('listIssueComments lists the non-system notes oldest first, with author and times (#957)', async () => {
+    const { gl, forge } = setup();
+    gl.seedIssue({ iid: 9, title: 'x' });
+    gl.seedNote({ issueIid: 9, body: 'first', author: 'owner' });
+    gl.seedNote({ issueIid: 9, body: 'changed the label', author: 'owner', system: true });
+    gl.seedNote({ issueIid: 9, body: 'second', author: 'other' });
+    const listed = await forge.listIssueComments(9);
+    expect(listed.map((c) => [c.author, c.body])).toEqual([
+      ['owner', 'first'],
+      ['other', 'second'],
+    ]);
+    expect(listed[0]?.createdAt).not.toBe('');
+    expect(listed[0]?.updatedAt).not.toBe('');
+  });
 });
 
 describe('no-op and refusals', () => {
