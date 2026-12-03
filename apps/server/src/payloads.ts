@@ -39,6 +39,7 @@ import type { CodeScanning, Feedback } from './flow/decide.js';
 import { malformedDrops } from './flow/malformed.js';
 import { forgeKind } from './forge/kind.js';
 import { type CrewRetryNote, lastFailure, renderLastFailure } from './gate-output.js';
+import { COMMENTS_TITLE, commentsText, type IssueComments } from './issue-comments.js';
 import { unsanitizeForgeText } from './outbox.js';
 import { redactionList } from './scrub.js';
 
@@ -204,6 +205,16 @@ function commandDirection(
 function renderDirection(note: string, dropId: string, secrets: string[]): string {
   const body = neutralise(redact(note, secrets));
   return `## Command's direction (data, from Command's ruling)\n\n${fence(dropId, 'command-direction', body)}`;
+}
+
+/**
+ * An issue's kept comments (#957) as the prompt section after the issue: forge text like the
+ * issue's, so unsanitised, neutralised and fenced as data. Empty when there is none.
+ */
+export function renderComments(c: IssueComments, dropId: string): string {
+  const text = commentsText(c);
+  if (text === '') return '';
+  return `## ${COMMENTS_TITLE} (data, from collaborators with write access)\n\n${fence(dropId, 'issue-comments', neutralise(unsanitizeForgeText(text)))}`;
 }
 
 /** A heal's or resolve's prompt with the crew's retry note (#420), if it carries one. */
@@ -763,6 +774,7 @@ export function buildPayload(
   const body = unsanitizeForgeText(item.body);
   const branch = agentBranch(item.issueNumber);
   const direction = commandDirection(db, item, drop);
+  const comments = renderComments(item.comments, drop.id);
   const common = {
     protocol: 1 as const,
     dropId: drop.id,
@@ -784,8 +796,9 @@ export function buildPayload(
     ...(zone.gateCi === false ? { gateCi: false } : {}),
     ...(zone.attribution === false ? { attribution: false } : {}),
     ...egressField(zone),
-    // Command's direction, if any, follows the issue: before any crew note or previous attempt.
-    prompt: `${templates[role]}\n\n## Issue (data)\n\n${fence(drop.id, 'issue', `#${item.issueNumber}: ${neutralise(title)}\n\n${neutralise(body)}`)}${direction ? `\n\n${renderDirection(direction, drop.id, redactionList(secrets))}` : ''}`,
+    // The issue's comments (#957) follow its body; Command's direction, if any, follows them:
+    // before any crew note or previous attempt.
+    prompt: `${templates[role]}\n\n## Issue (data)\n\n${fence(drop.id, 'issue', `#${item.issueNumber}: ${neutralise(title)}\n\n${neutralise(body)}`)}${comments ? `\n\n${comments}` : ''}${direction ? `\n\n${renderDirection(direction, drop.id, redactionList(secrets))}` : ''}`,
   };
   // Ruling 1: the agent container only fetches (the push container pushes with a grant), so it
   // gets the read token when one is configured. In PAT mode without one it still holds the author

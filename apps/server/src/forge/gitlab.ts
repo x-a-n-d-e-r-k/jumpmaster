@@ -232,6 +232,7 @@ import {
   type Forge,
   type ForgeIssue,
   type ForgeReview,
+  type IssueComment,
   type IssueFacts,
   type PullFacts,
   type PullFiles,
@@ -367,6 +368,7 @@ type RawNote = {
   system?: boolean;
   author?: RawUser;
   created_at?: string;
+  updated_at?: string;
 };
 
 export type GitLabForgeOptions = {
@@ -628,6 +630,25 @@ export class GitLabForge implements Forge {
       if (!best || newer(n, best)) best = n;
     }
     return best ? { id: best.id } : null;
+  }
+
+  /** The issue's notes that are not system notes, oldest first (#957). */
+  async listIssueComments(number: number): Promise<IssueComment[]> {
+    const notes = await this.list<RawNote>(
+      `reading notes on issue ${number}`,
+      `/issues/${iid(number)}/notes`,
+    );
+    return notes
+      .filter((n) => !n.system)
+      .sort((a, b) => (newer(a, b) ? 1 : newer(b, a) ? -1 : 0))
+      .map((n) => ({
+        author: n.author?.username ?? '',
+        // GitLab's note author carries no account type: bot users are named by `botLogins`.
+        authorType: '',
+        createdAt: n.created_at ?? '',
+        updatedAt: n.updated_at ?? n.created_at ?? '',
+        body: n.body ?? '',
+      }));
   }
 
   /** Cached; a failed read is not, so the next call asks again. */
