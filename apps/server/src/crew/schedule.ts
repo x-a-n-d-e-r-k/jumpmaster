@@ -23,6 +23,7 @@ import {
 import { fableStatus } from '../fable.js';
 import type { ZonePass } from '../flow/snapshot.js';
 import { getGoals, goalsChangedAt } from '../goals.js';
+import { type IssueComments, issueCommentReader, NO_COMMENTS } from '../issue-comments.js';
 import { log } from '../log.js';
 import { type ForgePair, unsanitizeForgeText } from '../outbox.js';
 import type { CrewInputJson } from '../payloads.js';
@@ -542,6 +543,30 @@ const observeDetail = (w: CrewNext, auditSha?: string): string =>
           : 'lead cycle';
 
 /**
+ * A triage's or refute's issue comments (#957): those of the triage request's issue or the crew
+ * issue's, kept and capped as for any drop. None when the crew issue has no number yet, or when
+ * the read fails (logged).
+ */
+async function enqueueComments(
+  db: Db,
+  forges: ForgePair,
+  zone: DropZoneConfig,
+  work: { role: 'triage'; requestId: number } | { role: 'refute'; crewIssueId: number },
+): Promise<IssueComments> {
+  const number =
+    work.role === 'triage'
+      ? (getTriageRequest(db, work.requestId)?.issueNumber ?? null)
+      : (getCrewIssue(db, work.crewIssueId)?.number ?? null);
+  if (number === null) return NO_COMMENTS;
+  try {
+    return await issueCommentReader(forges, zone)(number);
+  } catch (err) {
+    log(`zone ${zone.id}: reading comments on #${number} failed: ${String(err)}`);
+    return NO_COMMENTS;
+  }
+}
+
+/**
  * Queues the zone's next crew drop, if any, with its rendered input. Runs only with the crew
  * enabled, the zone active (observe records `would_enqueue:<role>` instead), the kill switch off,
  * the usage gate open, and no crew drop active. At a positive `maxDropsPerDay` (0 is no limit)
@@ -617,19 +642,26 @@ export async function enqueueCrew(
     } else {
       work = next;
     }
+    // The issue's kept comments (#957), read fresh for a triage or refute: a comment is not a
+    // change of the issue's text, so it starts no new triage or refute, but every drop that runs
+    // reads the latest. A failed read sends the drop without them.
+    const comments =
+      work.role === 'triage' || work.role === 'refute'
+        ? await enqueueComments(db, forges, zone, work)
+        : NO_COMMENTS;
     input =
       work.role === 'audit'
         ? auditInput(db, zone, work, id)
         : work.role === 'crew-lead'
           ? await crewLeadInput(db, forges, zone, pass, now, id, opts.secrets ?? [])
           : work.role === 'refute'
-            ? refuteInput(db, zone, work.crewIssueId, id)
+            ? refuteInput(db, zone, work.crewIssueId, id, comments)
             : work.role === 'arbitrate'
               ? work.subject === 'item'
                 ? arbitrateItemInput(db, zone, work, id)
                 : arbitrateIssueInput(db, zone, work, id)
               : work.role === 'triage'
-                ? triageInput(db, zone, work.requestId, id)
+                ? triageInput(db, zone, work.requestId, id, comments)
                 : diagnoseInput(db, zone, work.itemId, id, opts.secrets ?? []);
   } catch (err) {
     // A forge read failed while gathering input: try again next pass.

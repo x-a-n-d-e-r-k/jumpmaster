@@ -270,6 +270,18 @@ export type IssueFacts = {
   author?: string;
 };
 
+/**
+ * One comment on an issue, as the forge lists it (#957). The body is forge text: data, never
+ * instructions. `authorType` is GitHub's `user.type` (`Bot` for an app), empty when unknown.
+ */
+export type IssueComment = {
+  author: string;
+  authorType: string;
+  createdAt: string;
+  updatedAt: string;
+  body: string;
+};
+
 export interface Forge {
   getDefaultBranch(): Promise<string>;
   listReadyIssues(label: string): Promise<ForgeIssue[]>;
@@ -313,6 +325,11 @@ export interface Forge {
    * Compares only the author and the body's ending: comment text is never read as input.
    */
   findIssueCommentByMarker(number: number, marker: string): Promise<{ id: number } | null>;
+  /**
+   * Every human comment on the issue, oldest first (#957): GitHub's issue comments, GitLab's
+   * non-system issue notes. Who may be listened to is the caller's choice (`issue-comments.ts`).
+   */
+  listIssueComments(number: number): Promise<IssueComment[]>;
   isTrusted(login: string): Promise<boolean>;
   /** maintain or admin on the repository (write is not enough). */
   isMaintainer(login: string): Promise<boolean>;
@@ -1060,6 +1077,23 @@ export class GitHubForge implements Forge {
       (c) => c.user?.login === me && (c.body ?? '').trimEnd().endsWith(marker),
     );
     return hit ? { id: hit.id } : null;
+  }
+
+  async listIssueComments(number: number): Promise<IssueComment[]> {
+    const comments = await this.octokit.paginate(this.octokit.rest.issues.listComments, {
+      owner: this.owner,
+      repo: this.repo,
+      issue_number: number,
+      per_page: 100,
+    });
+    // GitHub lists issue comments oldest first.
+    return comments.map((c) => ({
+      author: c.user?.login ?? '',
+      authorType: c.user?.type ?? '',
+      createdAt: c.created_at,
+      updatedAt: c.updated_at,
+      body: c.body ?? '',
+    }));
   }
 
   async findIssuesByMarker(marker: string, since: string): Promise<{ number: number }[]> {

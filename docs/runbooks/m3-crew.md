@@ -53,6 +53,11 @@ And at the top level of the server config:
   including ones waiting to be promoted.
 - `maxRefute` caps refute attempts per issue. An attempt counts when the drop is queued, so a
   failed, killed or rate-limited refute uses one up.
+- Owner comments: triage, refute and diagnose drops read the issue's comments by people with
+  write access after its body, as data (m1-loop runbook, "Owner comments on the issue"). A new
+  or edited comment is not a change of the issue text: it neither starts a new triage or refute
+  nor resets `maxTriage` or `maxRefute`, but the next drop on the issue reads it. To have triage
+  look again, edit the issue's title or body.
 - `maxTriage` caps triage attempts per issue text. An attempt counts when a triage drop fails,
   is rate-limited, returns invalid output, or returns children Jumpmaster refuses (all or none of
   a split is filed). At the cap the request is `failed` and one briefing,

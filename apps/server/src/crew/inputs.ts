@@ -9,6 +9,12 @@ import { serverScrubSet } from '../forge/scrub-set.js';
 import { failureText, newestFailure } from '../gate-output.js';
 import { type GoalChange, listGoalChangesWithStanding } from '../goal-change.js';
 import { getGoals, objectivesDone, zoneObjective } from '../goals.js';
+import {
+  COMMENTS_TITLE,
+  commentsText,
+  type IssueComments,
+  NO_COMMENTS,
+} from '../issue-comments.js';
 import { type ForgePair, unsanitizeForgeText } from '../outbox.js';
 import {
   ciAnnotationsOf,
@@ -489,12 +495,27 @@ export async function crewLeadInput(
   ]);
 }
 
-/** The refute input: the goals and protected paths as instructions, the crew issue as data. */
+/**
+ * An issue's kept comments (#957) as a data section after the issue, which `assemble` neutralises
+ * and fences like the issue text. None when there is no comment.
+ */
+const commentsSection = (c: IssueComments): Section[] => {
+  const text = commentsText(c);
+  return text === ''
+    ? []
+    : [{ title: COMMENTS_TITLE, name: 'issue-comments', kind: 'data' as const, text }];
+};
+
+/**
+ * The refute input: the goals and protected paths as instructions, the crew issue and its kept
+ * comments (read at enqueue, #957) as data.
+ */
 export function refuteInput(
   db: Db,
   zone: DropZoneConfig,
   crewIssueId: number,
   dropId: string,
+  comments: IssueComments = NO_COMMENTS,
 ): string {
   const issue = getCrewIssue(db, crewIssueId);
   if (!issue) throw new Error(`unknown crew issue ${crewIssueId}`);
@@ -512,6 +533,7 @@ export function refuteInput(
       kind: 'data',
       text: `Objective: ${issue.objective}\nTitle: ${issue.title}\n\n${issue.body}`,
     },
+    ...commentsSection(comments),
   ]);
 }
 
@@ -570,14 +592,16 @@ export function arbitrateIssueInput(
 /**
  * The triage input: GOAL.md, the current objective, the protected paths and Command's rulings on
  * this request's briefing as instructions; the ruled briefing's text, the free slots and the
- * issue's title and body as data. The issue is fenced like the lead's open issues, so its text can
- * never close the fence or pass for instructions.
+ * issue's title and body as data, then its kept comments (read at enqueue, #957). The issue is
+ * fenced like the lead's open issues, so its text can never close the fence or pass for
+ * instructions.
  */
 export function triageInput(
   db: Db,
   zone: DropZoneConfig,
   requestId: number,
   dropId: string,
+  comments: IssueComments = NO_COMMENTS,
 ): string {
   const req = getTriageRequest(db, requestId);
   if (!req || req.zoneId !== zone.id) throw new Error(`unknown triage request ${requestId}`);
@@ -678,6 +702,7 @@ export function triageInput(
       kind: 'data',
       text: `#${req.issueNumber}: ${req.title}\n\n${req.body.trim()}`,
     },
+    ...commentsSection(comments),
   ]);
 }
 
@@ -720,6 +745,8 @@ export function diagnoseInput(
       kind: 'data',
       text: `#${item.issueNumber}: ${item.title}\n\n${item.body}`,
     },
+    // The comments sync last stored on the item (#957).
+    ...commentsSection(item.comments),
     {
       title: 'Pull request',
       name: 'pull-request',

@@ -1888,6 +1888,14 @@ function afterV70(db: Db): void {
   }
 }
 
+/**
+ * v71 (#957): a work item's kept issue comments (`issue-comments.ts`), as sync last read them:
+ * `{ comments, omitted }` JSON, null until read.
+ */
+const V71_SQL = `
+ALTER TABLE work_items ADD COLUMN comments_json TEXT;
+`;
+
 export const MIGRATIONS: Migration[] = [
   { version: 1, sql: M0_SCHEMA_SQL },
   { version: 2, sql: V2_SQL },
@@ -1959,6 +1967,7 @@ export const MIGRATIONS: Migration[] = [
   { version: 68, sql: V68_SQL },
   { version: 69, sql: V69_SQL, foreignKeysOff: true },
   { version: 70, sql: V70_SQL, foreignKeysOff: true, after: afterV70 },
+  { version: 71, sql: V71_SQL },
 ];
 
 /**

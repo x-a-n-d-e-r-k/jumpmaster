@@ -423,6 +423,22 @@ by hand.
 - A retry on a head that carries a request-changes costs one fresh review (charged to the
   review budget) before any further heal.
 
+### Owner comments on the issue
+
+You can steer an issue's work in a comment, as on any GitHub issue: answer a question the issue
+asks, pick an option, or correct a detail. Every drop that reads the issue (implement, review,
+heal, resolve, and the crew's triage, refute and diagnose) gets the issue's comments after its
+body, oldest first, each with its author and time.
+
+- Only comments by people with write access count. Comments by anyone else, by a bot, by a login
+  in the zone's `botLogins`, and by Jumpmaster's own author and reviewer accounts are left out.
+- Comments are data, fenced like the issue text. They never change what a drop may do: its
+  protected paths, gates, egress and tokens come from the config alone.
+- Over 20,000 characters of comments, the oldest are left out first and the newest kept.
+- Work items read their comments on each sync pass, so a drop queued after your comment sees it.
+  A comment is not an edit of the issue: it starts no new triage or refute, and the triage gate
+  reads the issue's title and body only (see `docs/DECISIONS.md`, D-957).
+
 ## 6. Pass criteria
 
 - **Scenario 1:** the merge commit on base has the PR title as its subject and
@@ -476,7 +492,7 @@ JM_GITHUB_REVIEWER_TOKEN JM_GITHUB_READ_TOKEN JM_JOIN_TOKEN JM_OPERATOR_TOKEN`.
 | Items park `no CI result: missing <check>` | The ruleset requires a check that never reported on the head. Check the workflow runs on pull requests. |
 | Items park `unsupported rule: merge_queue` (or `required_deployments`) | The server merges through the API, which a merge queue or required deployment never allows. Remove that rule from the ruleset for the agent's base branch. |
 | Items park `merge rejected: …` | GitHub refused the merge on an unchanged head, often because of an unresolved conversation or a dismissed approval. Clear the cause; the server retries the merge about an hour after the refusal, or at once if you add the retry label. |
-| Items park `heal made no changes for the same findings` | Two heals in a row found nothing to change for the same review findings. Either a finding cannot be met here (waive it: mark the criterion `(manual)` in the issue, then add the retry label) or the review is wrong (fix the issue text, then add the retry label). |
+| Items park `heal made no changes for the same findings` | Two heals in a row found nothing to change for the same review findings. Either a finding cannot be met here (waive it: mark the criterion `(manual)` in the issue, then add the retry label) or the review is wrong (say so in a comment on the issue, or fix the issue text, then add the retry label: the agents read owner comments, see "Owner comments on the issue"). |
 | Items park `budget exhausted: heal` after gate timeouts | A gate that times out or flakes forces "request changes", and each heal that finds nothing to fix spends the heal budget. Raise the gate's `timeoutMinutes` or fix the flaky test, then add the retry label. |
 | Items park `gate tool changed: …` or `gate script changed: …` | The PR changes what the gates run. Read the listed changes; if they are fine, approve the PR's current head as a maintainer (section 3, `overrideApprovers`), or rule `Allow these gate changes for <sha7>` on the item's parked briefing, and the next pass un-parks it. Otherwise close the PR or ask for a different change. |
 | Items park `gate tool changed: dependency added: …` on every dependency change in a pnpm project | Pin pnpm 10 or later in the root `package.json` (`"packageManager": "pnpm@10.x.y"`), make the image run that version, and set `trustPnpmBuildBlocking: true`; new registry packages then pass unless allowed to build. |
