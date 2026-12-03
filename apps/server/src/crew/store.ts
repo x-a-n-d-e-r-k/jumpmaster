@@ -7,6 +7,9 @@ import type { Db } from '../db/open.js';
  */
 export const INTAKE_SOURCE = 'intake';
 
+/** The most replacements a chain of crew issues may hold (#784): the original and two refilings. */
+export const MAX_REPLACEMENTS = 2;
+
 export type CrewIssueState =
   | 'filing'
   | 'staged'

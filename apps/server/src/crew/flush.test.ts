@@ -30,6 +30,7 @@ import { syncDropZone } from '../sync.js';
 import { crewWorld, ISSUE_BODY, parsedCrew } from '../test/crew.js';
 import { makeZone, usageCfg, type ZoneWorld, zoneWorld } from '../test/fixtures.js';
 import { plus, t0 } from '../test/helpers.js';
+import { crewIssueSlots } from './actions.js';
 import {
   flushCrewOps,
   OBJECTIVE_IN_FLIGHT,
@@ -1077,23 +1078,162 @@ describe('an objective’s independent issues build at once (#843)', () => {
     expect(states([a, b])).toEqual(['promoted', 'promoted']);
   });
 
-  test('an after target that was rejected, or closed unmerged, still holds', async () => {
-    const [a = -1, b = -1, c = -1, d = -1] = await filed([
+  /** A crew issue of the objective that replaces the rejected `old`, filed (staged). */
+  async function replacement(key: string, old: string, z = two): Promise<number> {
+    const id = insertCrewIssue(w.db, {
+      zoneId: 'main',
+      key,
+      source: 'crew-lead',
+      sourceRef: 'drop-2',
+      objective: 'clone-container',
+      title: `Issue ${key}`,
+      body: placed(`src/${key}.ts`),
+      priority: 'high',
+      after: [],
+      replaces: old,
+      createdAt: t0.toISOString(),
+    });
+    await flushAt(z);
+    expect(getCrewIssue(w.db, id)?.state).toBe('staged');
+    return id;
+  }
+  const briefingsOf = (id: number) =>
+    listBriefings(w.db, 'main').filter((b) => b.subject === `issue:${id}`);
+  const rulingDeps = () => ({ forges: () => w.forges, zone: () => two });
+  async function rule(id: number, option: 'promote' | 'reject'): Promise<void> {
+    const open = briefingsOf(id).find((b) => b.state === 'open');
+    const at = plus(t0, ++tick * MIN);
+    expect(ruleBriefing(w.db, open?.id ?? -1, option, '', at).ok).toBe(true);
+    expect(await applyPendingRulings(w.db, rulingDeps(), 'main', at)).toBe(1);
+  }
+
+  test('after [a] with A rejected and B (replaces a) merged: the wait clears (#956)', async () => {
+    const [a = -1, c = -1] = await filed([
       { key: 'a', after: [] },
-      { key: 'b', after: [] },
       { key: 'c', after: ['a'] },
-      { key: 'd', after: ['b'] },
     ]);
     setCrewIssue(w.db, a, { state: 'rejected' }, t0);
+    const b = await replacement('b', 'a');
+    promoting(b);
+    await flushAt();
+    promoting(c);
+    await flushAt();
+    expect(states([b, c])).toEqual(['promoted', 'promoting']);
+    expect(waitOf(c)).toBe(waitsFor('b', numberOf(b)));
+    merge(b);
+    await flushAt();
+    expect(states([c])).toEqual(['promoted']);
+    expect(briefingsOf(c)).toHaveLength(0);
+  });
+
+  test('a chain A → B → C: waits on C, named, until C merges (#956)', async () => {
+    const [a = -1, d = -1] = await filed([
+      { key: 'a', after: [] },
+      { key: 'd', after: ['a'] },
+    ]);
+    setCrewIssue(w.db, a, { state: 'rejected' }, t0);
+    const b = await replacement('b', 'a');
+    setCrewIssue(w.db, b, { state: 'rejected' }, t0);
+    const c = await replacement('c', 'b');
+    promoting(c, d);
+    await flushAt();
+    expect(states([c, d])).toEqual(['promoted', 'promoting']);
+    expect(waitOf(d)).toBe(waitsFor('c', numberOf(c)));
+    expect(waitOf(d)).toBe(`waiting: after c (#${numberOf(c)}), not merged yet`);
+    merge(c);
+    await flushAt();
+    expect(states([d])).toEqual(['promoted']);
+  });
+
+  test('the replacement walk stops at MAX_REPLACEMENTS (#956)', async () => {
+    const [a = -1, e = -1] = await filed([
+      { key: 'a', after: [] },
+      { key: 'e', after: ['a'] },
+    ]);
+    let prev = 'a';
+    let prevId = a;
+    const chain: number[] = [];
+    for (const key of ['b', 'c', 'd']) {
+      setCrewIssue(w.db, prevId, { state: 'rejected' }, t0);
+      prevId = await replacement(key, prev);
+      chain.push(prevId);
+      prev = key;
+    }
+    // d is a third replacement, past the bound: its merge is not followed.
+    merge(chain[2] ?? -1);
+    const c = chain[1] ?? -1;
+    expect(waitOf(e)).not.toBeNull();
+    expect(waitOf(e)).toMatch(/after c\b/);
+    merge(c);
+    expect(waitOf(e)).toBeNull();
+  });
+
+  test('A rejected with no replacement: one briefing, raised once; Reject frees the slot (#956)', async () => {
+    const [a = -1, c = -1] = await filed([
+      { key: 'a', after: [] },
+      { key: 'c', after: ['a'] },
+    ]);
+    setCrewIssue(w.db, a, { state: 'rejected' }, t0);
+    promoting(c);
+    await flushAt();
+    await flushAt();
+    await flushAt();
+    expect(states([c])).toEqual(['promoting']);
+    expect(waitOf(c)).toBe(`waiting: after a (#${numberOf(a)}), rejected with no replacement`);
+    const raised = briefingsOf(c);
+    expect(raised).toHaveLength(1);
+    expect(raised[0]?.state).toBe('open');
+    expect(raised[0]?.options.map((o) => o.label)).toEqual(['Promote anyway', 'Reject']);
+    expect(raised[0]?.decision).toMatch(/after a/);
+    await rule(c, 'reject');
+    await flushAt();
+    await flushAt();
+    expect(states([c])).toEqual(['rejected']);
+    expect(briefingsOf(c)).toHaveLength(1);
+    expect(crewIssueSlots(w.db, two)).toBe(two.crew.maxStaged);
+  });
+
+  test('a dead after target, ruled Promote anyway: the issue is promoted (#956)', async () => {
+    const [a = -1, b = -1, c = -1] = await filed([
+      { key: 'a', after: [] },
+      { key: 'b', after: [] },
+      { key: 'c', after: ['a', 'b'] },
+    ]);
+    setCrewIssue(w.db, a, { state: 'failed' }, t0);
     promoting(b);
     await flushAt();
     work(b, 'done', 'closed');
-    promoting(c, d);
+    promoting(c);
     await flushAt();
+    expect(waitOf(c)).toBe(`waiting: after a (#${numberOf(a)}), failed with no replacement`);
+    expect(briefingsOf(c)).toHaveLength(1);
+    await rule(c, 'promote');
     await flushAt();
-    expect(states([c, d])).toEqual(['promoting', 'promoting']);
-    expect(waitOf(c)).toBe(waitsFor('a', numberOf(a)));
-    expect(waitOf(d)).toBe(waitsFor('b', numberOf(b)));
+    // A was waived; B (closed unmerged) now raises its own briefing.
+    expect(states([c])).toEqual(['promoting']);
+    expect(waitOf(c)).toBe(`waiting: after b (#${numberOf(b)}), closed without merging`);
+    await flushAt();
+    expect(briefingsOf(c)).toHaveLength(2);
+    await rule(c, 'promote');
+    await flushAt();
+    expect(states([c])).toEqual(['promoted']);
+    expect(briefingsOf(c)).toHaveLength(2);
+  });
+
+  test('a dependent closed on the forge while it waits is handled as closed (#956)', async () => {
+    const [a = -1, c = -1] = await filed([
+      { key: 'a', after: [] },
+      { key: 'c', after: ['a'] },
+    ]);
+    promoting(a, c);
+    await flushAt();
+    expect(states([a, c])).toEqual(['promoted', 'promoting']);
+    w.f.state.closeIssue(numberOf(c));
+    await flushAt();
+    expect(states([c])).toEqual(['staged']);
+    const open = briefingsOf(c).filter((b) => b.state === 'open');
+    expect(open).toHaveLength(1);
+    expect(open[0]?.decision).toMatch(/closed on GitHub/);
   });
 
   test('a promoted old-style issue holds a new issue with after []', async () => {

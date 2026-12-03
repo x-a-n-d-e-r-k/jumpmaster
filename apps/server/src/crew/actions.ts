@@ -13,6 +13,7 @@ import {
   commandRejection,
   getCrewIssueByKey,
   insertCrewIssue,
+  MAX_REPLACEMENTS,
   normTitle,
   OPEN_STATES,
   unfinishedList,
@@ -281,8 +282,7 @@ export function crewIssueSlots(db: Db, zone: DropZoneConfig): number {
   return Math.max(0, zone.crew.maxStaged - n);
 }
 
-/** The most replacements a chain of crew issues may hold (#784): the original and two refilings. */
-export const MAX_REPLACEMENTS = 2;
+export { MAX_REPLACEMENTS };
 
 /** Why a refiling fails when its chain is full; the lead raises a briefing instead. */
 export const REPLACED_TWICE = 'replaced twice already: raise a briefing';
