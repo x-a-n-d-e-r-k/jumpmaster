@@ -10,6 +10,7 @@ import { openDb } from '../db/open.js';
 import { patTemplateUrl, repoOf, zoneGuidance } from '../github/guidance.js';
 import { makeZone } from '../test/fixtures.js';
 import { t0, tmpDbFile } from '../test/helpers.js';
+import { fingerprintOf } from '../vault/vault.js';
 import { ACTION_IDS, actionFor, NO_ACTION, PAGES_M45A, type Pages, pagesOf } from './actions.js';
 import { CHECK_IDS, DOC, type DoctorCheck } from './checks.js';
 
@@ -236,4 +237,113 @@ test('the zone.mode action says Projects on the /projects link (#664)', () => {
   expect(a?.href).toBe('/projects');
   expect(a?.label).toMatch(/Projects/);
   expect(a?.label).not.toMatch(/zones/i);
+});
+
+describe('a GitLab zone (#976): fix links lead into the project on its own GitLab host', () => {
+  const GL = 'https://gitlab.example.com';
+  const gl = makeZone({
+    id: 'gl',
+    repo: 'acme/sub/demo',
+    forge: 'gitlab',
+    gitlab: { baseUrl: GL },
+  });
+  const gfail = (id: string) => ({ ...fail(id), zoneId: 'gl' });
+  const IDS = ['forge.branch-rules', 'forge.codeowners', 'forge.ci', 'zone.ready-label'];
+
+  test.each([
+    ['with every page', all],
+    ['before the pages', PAGES_M45A],
+  ])('%s: no GitHub label, ruleset or github.com href, and no loop to Setup', (_n, pages) => {
+    for (const id of IDS) {
+      // Guidance for a GitLab zone can only be a mistake: it is ignored all the same.
+      for (const ctx of [
+        { zone: gl, pages },
+        { zone: gl, guidance, pages },
+      ]) {
+        const a = actionFor(gfail(id), ctx);
+        expect([id, a?.label]).not.toEqual([id, expect.stringMatching(/GitHub|ruleset/i)]);
+        expect(a?.href).toBeDefined();
+        const href = a?.href ?? '';
+        expect(href).not.toMatch(/github\.com/);
+        expect(href).not.toContain('/setup#github');
+        expect(href.startsWith(`${GL}/acme/sub/demo/`)).toBe(true);
+        expect(new URL(href).protocol).toBe('https:');
+        expect(new URL(href).search).toBe('');
+        expect(a?.artifact).toBeUndefined();
+        expect(a?.kind).toBe('forge');
+      }
+    }
+  });
+
+  test('each check opens the GitLab page that fixes it', () => {
+    const at = (id: string) => actionFor(gfail(id), { zone: gl, pages: all });
+    expect(at('forge.branch-rules')).toEqual({
+      kind: 'forge',
+      label: 'Open the protected branches on GitLab',
+      href: `${GL}/acme/sub/demo/-/settings/repository#js-protected-branches-settings`,
+    });
+    expect(at('forge.codeowners')).toEqual({
+      kind: 'forge',
+      label: 'Open the repository files on GitLab (CODEOWNERS)',
+      href: `${GL}/acme/sub/demo/-/tree/HEAD`,
+    });
+    expect(at('forge.ci')).toEqual({
+      kind: 'forge',
+      label: 'Open the merge request settings on GitLab (Pipelines must succeed)',
+      href: `${GL}/acme/sub/demo/-/settings/merge_requests`,
+    });
+    expect(at('zone.ready-label')).toEqual({
+      kind: 'forge',
+      label: 'Open the labels on GitLab',
+      href: `${GL}/acme/sub/demo/-/labels`,
+    });
+  });
+
+  test('the base URL trailing slash, a port, and odd path characters are handled', () => {
+    const z = makeZone({
+      id: 'gl2',
+      repo: 'a b/c?d',
+      forge: 'gitlab',
+      gitlab: { baseUrl: 'https://git.example.com:8443/' },
+    });
+    expect(actionFor(gfail('zone.ready-label'), { zone: z, pages: all })?.href).toBe(
+      'https://git.example.com:8443/a%20b/c%3Fd/-/labels',
+    );
+  });
+
+  test('without a usable https base URL (config refuses it) there is no link, never github.com', () => {
+    for (const gitlab of [undefined, { baseUrl: 'http://gitlab.example.com' }]) {
+      const z = makeZone({ id: 'gl3', repo: 'acme/demo', forge: 'gitlab', gitlab } as never);
+      for (const id of IDS) {
+        expect(actionFor(gfail(id), { zone: z, pages: all })).toBeUndefined();
+      }
+    }
+  });
+
+  test('forge.labels keeps its POST action', () => {
+    expect(actionFor(gfail('forge.labels'), { zone: gl, pages: all })).toEqual({
+      kind: 'app',
+      label: 'Create the missing labels',
+      href: '/api/control/zones/gl/labels',
+      method: 'POST',
+    });
+  });
+
+  test('no action for any check carries a planted gitlab-pat token value or its fingerprint', () => {
+    const token = ['glpat', 'Z'.repeat(20)].join('-');
+    const fp = fingerprintOf(token);
+    const z = makeZone({ ...gl, gitlab: { baseUrl: GL } });
+    const text = JSON.stringify(
+      CHECK_IDS.map((id) =>
+        actionFor(
+          { ...fail(id), zoneId: 'gl', summary: `s ${token}`, fix: `f ${fp}` },
+          { zone: z, pages: all },
+        ),
+      ),
+    );
+    expect(text).not.toContain(token);
+    expect(text).not.toContain(fp);
+    expect(text).not.toContain(fp.slice(0, 12));
+    expect(text).not.toMatch(/glpat-/);
+  });
 });
