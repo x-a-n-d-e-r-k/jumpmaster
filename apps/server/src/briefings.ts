@@ -4,14 +4,18 @@ import type { DropZoneConfig } from './config.js';
 import { applyCreditsEffect, CREDITS_STOP } from './credits.js';
 import { crewBodySha, liveCrewBody } from './crew/flush.js';
 import {
+  type ClosedIssue,
   COMMAND_DONE_REASON,
   type CrewIssue,
+  closedList,
+  closedWithoutMerging,
   getArbitration,
   getCrewIssue,
   getCrewRetry,
   issueArbitrationSubject,
   listCrewIssues,
   setCrewIssue,
+  type UnfinishedIssue,
   unfinishedList,
   unfinishedObjectiveIssues,
 } from './crew/store.js';
@@ -158,9 +162,14 @@ export type NewBriefing = {
   onHold?: string;
   source: BriefingSource;
   sourceRef?: string | null;
+  /**
+   * An `objective_done` briefing's why as the crew lead reported it, kept apart from the lines the
+   * server adds to `why` (`objectiveDoneWhy`, #978). Null or absent for every other briefing.
+   */
+  leadWhy?: string | null;
 };
 
-export type Briefing = Required<Omit<NewBriefing, 'sourceRef'>> & {
+export type Briefing = Required<Omit<NewBriefing, 'sourceRef' | 'leadWhy'>> & {
   id: number;
   sourceRef: string | null;
   state: BriefingState;
@@ -287,6 +296,7 @@ export function raiseBriefing(db: Db, b: NewBriefing, now: Date): number {
     onHold: b.onHold ?? '',
     source: b.source,
     sourceRef: b.sourceRef ?? null,
+    leadWhy: b.leadWhy ?? null,
     at,
   };
   return db.transaction(() => {
@@ -297,16 +307,17 @@ export function raiseBriefing(db: Db, b: NewBriefing, now: Date): number {
       db.prepare(
         `UPDATE briefings SET kind = @kind, decision = @decision, why = @why,
            options_json = @optionsJson, recommendation = @recommendation, on_hold = @onHold,
-           source = @source, source_ref = @sourceRef, updated_at = @at WHERE id = @id`,
+           source = @source, source_ref = @sourceRef, lead_why = @leadWhy, updated_at = @at
+           WHERE id = @id`,
       ).run({ ...params, id: open.id });
       return open.id;
     }
     const r = db
       .prepare(
         `INSERT INTO briefings (zone_id, kind, subject, decision, why, options_json, recommendation,
-           on_hold, source, source_ref, state, created_at, updated_at)
+           on_hold, source, source_ref, lead_why, state, created_at, updated_at)
          VALUES (@zoneId, @kind, @subject, @decision, @why, @optionsJson, @recommendation, @onHold,
-           @source, @sourceRef, 'open', @at, @at)`,
+           @source, @sourceRef, @leadWhy, 'open', @at, @at)`,
       )
       .run(params);
     return Number(r.lastInsertRowid);
@@ -966,30 +977,58 @@ export function syncParkBriefings(db: Db, zone: DropZoneConfig, now: Date): void
 export const SINCE_RAISED = 'Since this was raised, ';
 const SINCE_SEP = `\n\n${SINCE_RAISED}`;
 
-/** The why without a trailing `SINCE_RAISED` line, as the lead wrote it. */
+/** How the line naming the objective's issues closed without merging begins (#978). */
+export const CLOSED_WITHOUT_MERGING = 'Closed without merging: ';
+const CLOSED_SEP = `\n\n${CLOSED_WITHOUT_MERGING}`;
+
+/** The why without a trailing `SINCE_RAISED` line: an old briefing's lead text (#882). */
 function withoutSinceLine(why: string): string {
   const at = why.lastIndexOf(SINCE_SEP);
   return at >= 0 && !why.slice(at + SINCE_SEP.length).includes('\n') ? why.slice(0, at) : why;
 }
 
 /**
- * Keeps each open `objective_done` briefing's why honest (#882): while a crew issue of its
- * objective is unfinished (one filed after it was raised, by an audit say), the why ends with one
- * line naming them; the line changes with the list and goes once nothing is unfinished. The
- * briefing stays open and its options are untouched; Command still decides.
+ * An `objective_done` briefing's why, built afresh from the lead's text as reported (#978): the
+ * lead's text, then a line naming the issues closed without merging (if any), then a line naming
+ * the issues unfinished since it was raised (if any). Issues by number and reason or state only.
+ */
+export function objectiveDoneWhy(
+  lead: string,
+  closed: readonly ClosedIssue[],
+  unfinished: readonly UnfinishedIssue[],
+): string {
+  let why = lead;
+  if (closed.length > 0) why += `${CLOSED_SEP}${closedList(closed)}.`;
+  if (unfinished.length > 0) {
+    why += `${SINCE_SEP}${unfinished.length} issue(s) of the objective are unfinished: ${unfinishedList(unfinished)}.`;
+  }
+  return why;
+}
+
+/**
+ * Keeps each open `objective_done` briefing's why honest (#882, #978): rebuilt from the lead's
+ * text (`lead_why`; for a briefing raised before it was kept, the why without its trailing
+ * `SINCE_RAISED` line, then kept) by `objectiveDoneWhy`, so its lines change with the issues and go
+ * once none is named. The briefing stays open and its options are untouched; Command still decides.
  */
 export function syncObjectiveDoneBriefings(db: Db, zoneId: string, now: Date): void {
-  const update = db.prepare('UPDATE briefings SET why = ?, updated_at = ? WHERE id = ?');
+  const update = db.prepare(
+    'UPDATE briefings SET why = ?, lead_why = ?, updated_at = ? WHERE id = ?',
+  );
+  const keepLead = db.prepare('UPDATE briefings SET lead_why = ? WHERE id = ?');
+  const leadOf = db.prepare('SELECT lead_why AS lead FROM briefings WHERE id = ?');
   for (const b of listBriefings(db, { zoneId, state: 'open' })) {
     if (b.kind !== 'objective_done' || !b.subject.startsWith(OBJECTIVE_PREFIX)) continue;
     const objective = b.subject.slice(OBJECTIVE_PREFIX.length);
-    const unfinished = unfinishedObjectiveIssues(db, zoneId, objective);
-    const base = withoutSinceLine(b.why);
-    const why =
-      unfinished.length === 0
-        ? base
-        : `${base}${SINCE_SEP}${unfinished.length} issue(s) of the objective are unfinished: ${unfinishedList(unfinished)}.`;
-    if (why !== b.why) update.run(why, now.toISOString(), b.id);
+    const stored = (leadOf.get(b.id) as { lead: string | null }).lead;
+    const lead = stored ?? withoutSinceLine(b.why);
+    const why = objectiveDoneWhy(
+      lead,
+      closedWithoutMerging(db, zoneId, objective),
+      unfinishedObjectiveIssues(db, zoneId, objective),
+    );
+    if (why !== b.why) update.run(why, lead, now.toISOString(), b.id);
+    else if (stored === null) keepLead.run(lead, b.id);
   }
 }
 

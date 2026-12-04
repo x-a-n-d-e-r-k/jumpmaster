@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, test } from 'vitest';
 import {
+  CLOSED_WITHOUT_MERGING,
   getBriefing,
   listBriefings,
   optionsDigest,
@@ -168,13 +169,8 @@ describe('objectiveDone is refused while an issue of the objective is unfinished
     ['promoted, done merged', 'promoted', ['done', 'merged'], null],
     ['promoted, closed by Command as done', 'promoted', ['done', COMMAND_DONE_REASON], null],
     ['promoted, verified already done', 'promoted', ['done', CLAIM_DONE_REASON], null],
-    [
-      'promoted, done not planned',
-      'promoted',
-      ['done', 'issue closed as not planned'],
-      '#50 (done)',
-    ],
-    ['promoted, done with no reason', 'promoted', ['done'], '#50 (done)'],
+    ['promoted, done not planned', 'promoted', ['done', 'issue closed as not planned'], null],
+    ['promoted, done with no reason', 'promoted', ['done'], null],
   ];
   test.each(cases)('%s', (_name, state, workItem, named) => {
     crewIssue(state, 50);
@@ -319,5 +315,154 @@ describe('an open objective_done briefing names issues unfinished since it was r
     crewIssue('staged', 110);
     sync();
     expect(getBriefing(w.db, id)?.why).toBe(DONE.why);
+  });
+});
+
+describe('an issue closed without merging is named, not refused (#978)', () => {
+  const closedLine = (named: string) => `\n\n${CLOSED_WITHOUT_MERGING}${named}.`;
+  const sync = (at = plus(t0, 60_000)) => syncObjectiveDoneBriefings(w.db, 'main', at);
+  const whyOf = (id: number) => getBriefing(w.db, id)?.why;
+  const raise = (done = DONE, at = t0): number => {
+    const r = apply({ objectiveDone: done }, at);
+    expect(r.refused).toEqual([]);
+    expect(r.briefings).toHaveLength(1);
+    return r.briefings[0] ?? -1;
+  };
+
+  test.each([
+    ['issue closed', 'issue closed'],
+    ['issue closed as completed', 'issue closed as completed'],
+    ['issue closed as not planned', 'issue closed as not planned'],
+    ['already on base', 'already on base'],
+    ['rejected by Command', 'rejected by Command'],
+    ['no longer ready', 'no longer ready'],
+    ['crew issue not promoted', 'crew issue not promoted'],
+    ['needs triage', 'needs triage'],
+    ['no reason', undefined],
+  ])('done, %s: recorded, and the why names it by number and reason', (shown, reason) => {
+    crewIssue('promoted', 49);
+    item(49, 'done', 'merged');
+    crewIssue('promoted', 50);
+    item(50, 'done', reason);
+    const id = raise();
+    expect(doneOpen()).toHaveLength(1);
+    const why = whyOf(id);
+    expect(why).toBe(`${DONE.why}${closedLine(`#50 (${shown})`)}`);
+    expect(why).not.toContain('(done)');
+    expect(why).not.toContain(TITLE);
+  });
+
+  test('more than MAX_UNFINISHED_NAMED closed: the first are named and the rest counted', () => {
+    for (let n = 50; n < 57; n++) {
+      crewIssue('promoted', n);
+      item(n, 'done', 'issue closed');
+    }
+    expect(whyOf(raise())).toBe(
+      `${DONE.why}${closedLine('#50 (issue closed), #51 (issue closed), #52 (issue closed), #53 (issue closed), #54 (issue closed), and 2 more')}`,
+    );
+  });
+
+  test('a second report while it is open replaces the lead text and rebuilds the why', () => {
+    crewIssue('promoted', 50);
+    item(50, 'done', 'already on base');
+    const id = raise();
+    crewIssue('promoted', 51);
+    item(51, 'done', 'issue closed as not planned');
+    const again = raise({ key: A, why: 'New words.' }, plus(t0, 1000));
+    expect(again).toBe(id);
+    expect(whyOf(id)).toBe(
+      `New words.${closedLine('#50 (already on base), #51 (issue closed as not planned)')}`,
+    );
+    sync();
+    expect(whyOf(id)).toBe(
+      `New words.${closedLine('#50 (already on base), #51 (issue closed as not planned)')}`,
+    );
+  });
+
+  test('sync: closed after it was raised is named; back to ready it moves to the since line', () => {
+    const id = raise();
+    crewIssue('promoted', 60);
+    const it = item(60, 'done', 'issue closed as not planned');
+    sync();
+    expect(whyOf(id)).toBe(`${DONE.why}${closedLine('#60 (issue closed as not planned)')}`);
+    setWorkItemState(w.db, it, 'ready');
+    sync();
+    expect(whyOf(id)).toBe(
+      `${DONE.why}\n\n${SINCE_RAISED}1 issue(s) of the objective are unfinished: #60 (ready).`,
+    );
+  });
+
+  test('sync: both lines at once, in order, and a second sync changes nothing', () => {
+    const id = raise();
+    crewIssue('promoted', 61);
+    item(61, 'done', 'issue closed');
+    crewIssue('staged', 62);
+    sync();
+    const want = `${DONE.why}${closedLine('#61 (issue closed)')}\n\n${SINCE_RAISED}1 issue(s) of the objective are unfinished: #62 (staged).`;
+    expect(whyOf(id)).toBe(want);
+    const before = getBriefing(w.db, id);
+    sync(plus(t0, 120_000));
+    expect(getBriefing(w.db, id)).toEqual(before);
+    for (const line of (whyOf(id) ?? '').split('\n')) {
+      expect(line).not.toContain('(done)');
+      expect(line).not.toContain(TITLE);
+    }
+  });
+
+  test.each([
+    ['mid-text server words', `Read ${CLOSED_WITHOUT_MERGING}none and ${SINCE_RAISED}all good.`],
+    ['a trailing closed line', `All merged.\n\n${CLOSED_WITHOUT_MERGING}#1 (merged).`],
+    [
+      'a trailing since line',
+      `All merged.\n\n${SINCE_RAISED}1 issue(s) of the objective are unfinished: #1 (staged).`,
+    ],
+  ])("the lead's text with %s is never altered", (_name, text) => {
+    const id = raise({ key: A, why: text });
+    expect(whyOf(id)).toBe(text);
+    sync();
+    sync(plus(t0, 120_000));
+    expect(whyOf(id)).toBe(text);
+    // And with server lines added and gone again, the lead's text comes back whole.
+    crewIssue('staged', 70);
+    sync();
+    expect(whyOf(id)).toBe(
+      `${text}\n\n${SINCE_RAISED}1 issue(s) of the objective are unfinished: #70 (staged).`,
+    );
+    w.db.prepare("UPDATE crew_issues SET state = 'rejected' WHERE number = 70").run();
+    sync();
+    expect(whyOf(id)).toBe(text);
+  });
+
+  test('a briefing raised before the lead text was kept apart is synced from its why', () => {
+    const id = raise();
+    const old = `${DONE.why}\n\n${SINCE_RAISED}1 issue(s) of the objective are unfinished: #9 (staged).`;
+    w.db.prepare('UPDATE briefings SET why = ?, lead_why = NULL WHERE id = ?').run(old, id);
+    crewIssue('promoted', 80);
+    item(80, 'done', 'issue closed');
+    expect(() => sync()).not.toThrow();
+    expect(whyOf(id)).toBe(`${DONE.why}${closedLine('#80 (issue closed)')}`);
+    const before = getBriefing(w.db, id);
+    sync(plus(t0, 120_000));
+    expect(getBriefing(w.db, id)).toEqual(before);
+  });
+
+  test('an old-form briefing with no line keeps its why and sync does not fail', () => {
+    const id = raise();
+    w.db.prepare('UPDATE briefings SET lead_why = NULL WHERE id = ?').run(id);
+    sync();
+    sync();
+    expect(whyOf(id)).toBe(DONE.why);
+  });
+
+  test('no refusal names a done item bare or carries a title', () => {
+    crewIssue('promoted', 90);
+    item(90, 'done', 'issue closed');
+    crewIssue('promoted', 91);
+    item(91, 'done');
+    crewIssue('staged', 92);
+    const [refusal] = apply({ objectiveDone: DONE }).refused;
+    expect(refusal).toBe(`objectiveDone ${A}: not done: #92 (staged)`);
+    expect(refusal).not.toContain('(done)');
+    expect(refusal).not.toContain(TITLE);
   });
 });

@@ -1539,9 +1539,9 @@ test('v43 keeps every briefing and ruling (the rebuild ships as v46: v43 to v45 
   const db = openDb(f);
   expect(MIGRATIONS.some((m) => m.version === 46 && m.foreignKeysOff)).toBe(true);
   expect(maxVersion(db)).toBe(MIGRATIONS.length);
-  // v58 adds `diagnose_stale_reruns`, 0 on every older briefing.
+  // v58 adds `diagnose_stale_reruns`, 0 on every older briefing; v72 `lead_why`, null.
   expect(db.prepare('SELECT * FROM briefings ORDER BY id').all()).toEqual(
-    briefings.map((b) => ({ ...(b as object), diagnose_stale_reruns: 0 })),
+    briefings.map((b) => ({ ...(b as object), diagnose_stale_reruns: 0, lead_why: null })),
   );
   // v55 adds `via`, null on every older ruling.
   expect(db.prepare('SELECT * FROM rulings ORDER BY id').all()).toEqual(
@@ -2140,4 +2140,21 @@ describe('v70 (#943): chat ids are never reused', () => {
     });
     db.close();
   });
+});
+
+test('v72 adds lead_why to briefings: existing rows read as null (#978)', () => {
+  const f = dbAt(71, (raw) =>
+    raw.exec(
+      `INSERT INTO briefings (id, zone_id, kind, subject, decision, why, options_json,
+         recommendation, on_hold, source, state, created_at, updated_at)
+       VALUES (1, 'main', 'objective_done', 'objective:o', 'd', 'w', '[]', '', '', 'server',
+         'open', 't', 't')`,
+    ),
+  );
+  const db = openDb(f);
+  expect(maxVersion(db)).toBe(MIGRATIONS.length);
+  expect(db.prepare('SELECT id, why, state, lead_why AS l FROM briefings').all()).toEqual([
+    { id: 1, why: 'w', state: 'open', l: null },
+  ]);
+  db.close();
 });

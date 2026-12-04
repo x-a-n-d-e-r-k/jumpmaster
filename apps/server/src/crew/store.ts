@@ -230,9 +230,10 @@ export type UnfinishedIssue = { key: string; number: number | null; state: strin
 
 /**
  * The crew issues of `objective` in the zone that are unfinished, oldest first: in an open crew
- * state (`OPEN_STATES`), or `promoted` without a work item done as finished (`FINISHED_REASONS`).
- * A promoted issue with no number or no work item counts as unfinished (D2). Rejected, rejecting
- * and failed issues never count.
+ * state (`OPEN_STATES`), or `promoted` without a `done` work item. A promoted issue with no number
+ * or no work item counts as unfinished (D2). Rejected, rejecting and failed issues never count, nor
+ * does a promoted issue whose work item is `done` for a reason outside `FINISHED_REASONS`: nothing
+ * moves it on, so it is named apart (`closedWithoutMerging`, #978).
  */
 export function unfinishedObjectiveIssues(
   db: Db,
@@ -240,7 +241,6 @@ export function unfinishedObjectiveIssues(
   objective: string,
 ): UnfinishedIssue[] {
   const open = OPEN_STATES.map(() => '?').join(', ');
-  const finished = FINISHED_REASONS.map(() => '?').join(', ');
   return db
     .prepare(
       `SELECT c.key, c.number, CASE WHEN c.state = 'promoted'
@@ -250,11 +250,31 @@ export function unfinishedObjectiveIssues(
          FROM crew_issues c WHERE c.zone_id = ? AND c.objective = ?
            AND (c.state IN (${open}) OR (c.state = 'promoted' AND NOT EXISTS (
              SELECT 1 FROM work_items w WHERE w.drop_zone_id = c.zone_id
-               AND w.issue_number = c.number AND w.state = 'done'
-               AND w.reason IN (${finished}))))
+               AND w.issue_number = c.number AND w.state = 'done')))
          ORDER BY c.id`,
     )
-    .all(zoneId, objective, ...OPEN_STATES, ...FINISHED_REASONS) as UnfinishedIssue[];
+    .all(zoneId, objective, ...OPEN_STATES) as UnfinishedIssue[];
+}
+
+/**
+ * A promoted crew issue of an objective whose work item is `done` for a reason outside
+ * `FINISHED_REASONS` (#978): closed on the forge, already on base, rejected, no longer ready.
+ * Its number and that reason (null: none); never its title.
+ */
+export type ClosedIssue = { number: number; reason: string | null };
+
+/** The objective's promoted crew issues closed without merging (`ClosedIssue`), oldest first. */
+export function closedWithoutMerging(db: Db, zoneId: string, objective: string): ClosedIssue[] {
+  const finished = FINISHED_REASONS.map(() => '?').join(', ');
+  return db
+    .prepare(
+      `SELECT c.number, w.reason FROM crew_issues c
+         JOIN work_items w ON w.drop_zone_id = c.zone_id AND w.issue_number = c.number
+         WHERE c.zone_id = ? AND c.objective = ? AND c.state = 'promoted' AND w.state = 'done'
+           AND (w.reason IS NULL OR w.reason NOT IN (${finished}))
+         ORDER BY c.id`,
+    )
+    .all(zoneId, objective, ...FINISHED_REASONS) as ClosedIssue[];
 }
 
 /** The most unfinished issues a refusal or a briefing line names; the rest are counted. */
@@ -262,11 +282,19 @@ export const MAX_UNFINISHED_NAMED = 5;
 
 /** `#879 (in_flight), add-docs (staged), and 2 more`: by number, or by key before it has one. */
 export function unfinishedList(list: readonly UnfinishedIssue[]): string {
-  const named = list
-    .slice(0, MAX_UNFINISHED_NAMED)
-    .map((u) => `${u.number === null ? u.key : `#${u.number}`} (${u.state})`);
-  const more = list.length - MAX_UNFINISHED_NAMED;
-  return more > 0 ? `${named.join(', ')}, and ${more} more` : named.join(', ');
+  return namedList(list.map((u) => `${u.number === null ? u.key : `#${u.number}`} (${u.state})`));
+}
+
+/** `#50 (issue closed as not planned), #51 (no reason), and 2 more`, as `unfinishedList` counts. */
+export function closedList(list: readonly ClosedIssue[]): string {
+  return namedList(list.map((c) => `#${c.number} (${c.reason ?? 'no reason'})`));
+}
+
+/** The first `MAX_UNFINISHED_NAMED` names, then how many more. */
+function namedList(names: readonly string[]): string {
+  const named = names.slice(0, MAX_UNFINISHED_NAMED).join(', ');
+  const more = names.length - MAX_UNFINISHED_NAMED;
+  return more > 0 ? `${named}, and ${more} more` : named;
 }
 
 export function setCrewIssue(db: Db, id: number, patch: CrewIssuePatch, now: Date): void {
