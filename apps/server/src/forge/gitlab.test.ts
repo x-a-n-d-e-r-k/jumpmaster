@@ -2163,12 +2163,18 @@ describe('checks: checksFor', () => {
     ['created', 'pending'],
     ['running', 'pending'],
     ['success', 'success'],
-    ['skipped', 'success'],
   ] as const)('a pipeline with no jobs and status %s gives %s', async (status, state) => {
     const { gl, forge } = setup();
     const sha = checksRepo(gl);
     gl.seedPipeline({ sha, jobs: [], status });
     expect(await forge.checksFor(sha)).toEqual({ state, names: ['pipeline'], failed: [] });
+  });
+
+  test('a pipeline with no jobs and status skipped gives success but never names pipeline (#980)', async () => {
+    const { gl, forge } = setup();
+    const sha = checksRepo(gl);
+    gl.seedPipeline({ sha, jobs: [], status: 'skipped' });
+    expect(await forge.checksFor(sha)).toEqual({ state: 'success', names: [], failed: [] });
   });
 
   test('waiting_for_resource, preparing and scheduled jobs are pending and queued', async () => {
@@ -3152,6 +3158,65 @@ describe('required pipeline: getBranchRules and checksFor agree (#885)', () => {
     const r = await reads(forge, sha);
     expect(r.checks).toEqual({ state: 'failure', names: ['pipeline'], failed: [] });
     expect(r.satisfied).toBe(false);
+  });
+
+  test('(#980) a jobless skipped pipeline does not satisfy the required pipeline', async () => {
+    const { gl, forge, sha } = pipelineSetup();
+    gl.seedPipeline({ sha, jobs: [], status: 'skipped' });
+    const r = await reads(forge, sha);
+    expect(r.required).toEqual(['pipeline']);
+    expect(r.checks.names).not.toContain('pipeline');
+    expect(r.satisfied).toBe(false);
+  });
+
+  test('(#980) a pipeline whose jobs are all skipped does not satisfy the required pipeline', async () => {
+    const { gl, forge, sha } = pipelineSetup();
+    gl.seedPipeline({
+      sha,
+      jobs: [
+        { name: 'build', status: 'skipped' },
+        { name: 'test', status: 'skipped' },
+      ],
+    });
+    const r = await reads(forge, sha);
+    expect(r.required).toEqual(['pipeline']);
+    expect(r.checks.state).toBe('success');
+    expect([...r.checks.names].sort()).toEqual(['build', 'test']);
+    expect(r.satisfied).toBe(false);
+  });
+
+  test('(#980) all jobs skipped, one of them named pipeline: still not satisfied', async () => {
+    const { gl, forge, sha } = pipelineSetup();
+    gl.seedPipeline({ sha, jobs: [{ name: 'pipeline', status: 'skipped' }] });
+    const r = await reads(forge, sha);
+    expect(r.checks.names).toEqual([]);
+    expect(r.satisfied).toBe(false);
+  });
+
+  test('(#980) one success job and one skipped job satisfy the required pipeline', async () => {
+    const { gl, forge, sha } = pipelineSetup();
+    gl.seedPipeline({
+      sha,
+      jobs: [
+        { name: 'build', status: 'success' },
+        { name: 'deploy', status: 'skipped' },
+      ],
+    });
+    const r = await reads(forge, sha);
+    expect(r.checks.state).toBe('success');
+    expect([...r.checks.names].sort()).toEqual(['build', 'deploy', 'pipeline']);
+    expect(r.satisfied).toBe(true);
+  });
+
+  test('(#980) a skipped pipeline next to a successful one satisfies the required pipeline', async () => {
+    const { gl, forge, sha } = pipelineSetup();
+    gl.seedPipeline({ sha, jobs: [{ name: 'build', status: 'success' }] });
+    gl.seedPipeline({ sha, jobs: [], status: 'skipped' });
+    gl.seedPipeline({ sha, jobs: [{ name: 'lint', status: 'skipped' }] });
+    const r = await reads(forge, sha);
+    expect(r.checks.state).toBe('success');
+    expect([...r.checks.names].sort()).toEqual(['build', 'lint', 'pipeline']);
+    expect(r.satisfied).toBe(true);
   });
 
   test('a green external status alone never stands in for the pipeline, even one named pipeline', async () => {

@@ -1409,4 +1409,25 @@ describe('GitLab: the required pipeline (#885)', () => {
     expect(a.kind).not.toBe('merge');
     expect(a).toMatchObject({ kind: 'enqueue', role: 'heal' });
   });
+
+  test.each(['skipped', 'all-jobs-skipped'] as const)(
+    'a %s pipeline never merges (#980)',
+    async (c) => {
+      const s = await gitlabSnap(c, { headFirstSeenAt: minutesAgo(46) });
+      expect(s.zone.ciRequired).toBe(true);
+      expect(s.requiredChecks).toEqual(['pipeline']);
+      expect(decide(s).kind).not.toBe('merge');
+    },
+  );
+
+  test.each(['skipped', 'all-jobs-skipped'] as const)(
+    'a %s pipeline waits, then parks naming the missing pipeline (#980)',
+    async (c) => {
+      expect(decide(await gitlabSnap(c))).toEqual({ kind: 'wait', on: 'ci' });
+      expect(decide(await gitlabSnap(c, { headFirstSeenAt: minutesAgo(46) }))).toEqual({
+        kind: 'park',
+        reason: 'no CI result: missing pipeline',
+      });
+    },
+  );
 });
