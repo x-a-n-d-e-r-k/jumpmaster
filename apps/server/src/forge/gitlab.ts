@@ -217,6 +217,7 @@
 // error carries the token, a redirect's Location, the request headers, a fetch failure's cause, a
 // request body (a commit message, say) or GitLab's response text: only the HTTP status.
 import { isGitLabProjectPath, stripTrailingSlashes } from '@jumpmaster/protocol';
+import { tlsCodeOf } from '../reach.js';
 import {
   type BlockedByList,
   type BranchRulesRead,
@@ -254,13 +255,18 @@ export class GitLabUnsupportedError extends Error {
   }
 }
 
-/** A failed GitLab request: `status` is GitLab's HTTP status (0 when none came). */
+/**
+ * A failed GitLab request: `status` is GitLab's HTTP status (0 when none came), and `tls` is true
+ * when no answer came because the server does not trust the GitLab host's certificate.
+ */
 export class GitLabForgeError extends Error {
   readonly status: number;
-  constructor(message: string, status = 0) {
+  readonly tls: boolean;
+  constructor(message: string, status = 0, opts: { tls?: boolean } = {}) {
     super(message);
     this.name = 'GitLabForgeError';
     this.status = status;
+    this.tls = opts.tls === true;
   }
 }
 
@@ -441,8 +447,12 @@ export class GitLabForge implements Forge {
         ...(signal ? { signal } : {}),
       });
       text = await res.text();
-    } catch {
-      // The cause may echo the request; it is not reported.
+    } catch (e) {
+      // The cause may echo the request or a CA bundle: only its kind is reported.
+      if (tlsCodeOf(e) !== null)
+        throw new GitLabForgeError(`GitLabForge: ${what} failed: TLS certificate not trusted`, 0, {
+          tls: true,
+        });
       throw new GitLabForgeError(`GitLabForge: ${what} failed: network error`);
     }
     if (res.status === 401) this.provider.invalidate?.();

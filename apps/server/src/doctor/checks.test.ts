@@ -24,7 +24,7 @@ import {
   setZoneMode,
   stampStick,
 } from '../db/repo.js';
-import { GitLabForge } from '../forge/gitlab.js';
+import { GitLabForge, GitLabForgeError } from '../forge/gitlab.js';
 import { InstallationCheckError } from '../forge/installation-verifier.js';
 import { ScrubSet } from '../forge/scrub-set.js';
 import { APP_MANIFEST_PERMISSIONS } from '../github/app-manifest.js';
@@ -4531,13 +4531,15 @@ describe('forge.author and forge.reviewer on a GitLab zone (issue #778)', () => 
       authorUnknown?: boolean;
       /** Answers the author forge's requests whose path ends with a key; the rest go to the fake. */
       authorStub?: Record<string, () => Response>;
+      /** The zone's gitlab.caCert. */
+      caCert?: string;
     } = {},
   ) {
     const w = world({
       zone: {
         repo: PATH,
         forge: 'gitlab',
-        gitlab: { baseUrl: GL },
+        gitlab: { baseUrl: GL, ...(o.caCert ? { caCert: o.caCert } : {}) },
         ...(o.starter ? { identity: 'starter' as const } : {}),
       },
     });
@@ -4666,6 +4668,61 @@ describe('forge.author and forge.reviewer on a GitLab zone (issue #778)', () => 
     });
     expect(down.author.status).toBe('warn');
     expect(down.author.summary).toContain('no HTTP answer');
+  });
+
+  // A fetch failure as undici gives it when the GitLab host's certificate is not trusted.
+  const untrusted = () => {
+    throw new TypeError('fetch failed', {
+      cause: Object.assign(new Error('self-signed certificate in certificate chain'), {
+        code: 'SELF_SIGNED_CERT_IN_CHAIN',
+      }),
+    });
+  };
+  const CA_PEM = '-----BEGIN CERTIFICATE-----\nQ0FDQUNBQ0FDQUNB\n-----END CERTIFICATE-----\n';
+
+  for (const path of ['/user', `/projects/${encodeURIComponent(PATH)}`])
+    test(`warns that the certificate is not trusted when ${path} fails TLS, and points to gitlab.caCert`, async () => {
+      const { author, zone } = await run({ authorStub: { [path]: untrusted } });
+      expect(author.status).toBe('warn');
+      expect(author.summary).toContain(
+        "the server does not trust the certificate of the zone's GitLab host",
+      );
+      expect(author.summary).toContain(GL);
+      expect(author.fix).toContain(`jumpmaster ctl zones set ${zone} gitlab.caCert=<json>`);
+      expect(author.fix).not.toContain('Check the server can reach');
+      expect(`${author.summary}\n${author.fix}`).not.toContain('self-signed');
+    });
+
+  test('with gitlab.caCert set, a TLS failure says the stored certificate does not verify the host', async () => {
+    const { author } = await run({ authorStub: { '/user': untrusted }, caCert: CA_PEM });
+    expect(author.status).toBe('warn');
+    expect(author.summary).toContain(
+      "the server does not trust the certificate of the zone's GitLab host",
+    );
+    expect(author.fix).toContain('stored');
+    expect(author.fix).toContain('does not verify');
+    expect(author.fix).toContain('gitlab.caCert');
+    expect(author.fix).not.toContain('ctl zones set');
+    const text = JSON.stringify(author);
+    expect(text).not.toContain('BEGIN CERTIFICATE');
+    expect(text).not.toContain('Q0FDQUNB');
+  });
+
+  test('a plain network failure keeps the old reach wording, not the certificate one', async () => {
+    const { author } = await run({
+      authorStub: {
+        '/user': () => {
+          throw new TypeError('fetch failed', {
+            cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }),
+          });
+        },
+      },
+    });
+    expect(author.status).toBe('warn');
+    expect(author.summary).toBe(
+      'could not read its own user (GET /user) with the author token: no HTTP answer; the check did not run',
+    );
+    expect(author.fix).toBe(`Check the server can reach ${GL}, then run the doctor again.`);
   });
 
   test('fails an empty scope list as lacking api, naming it none', async () => {
@@ -5712,6 +5769,59 @@ describe('forge.labels on a GitLab zone (issue #812)', () => {
     expect(c.summary).toContain('not a member of the project');
     expect(c.fix).toContain('member');
     expect(c.fix).toContain(`gitlab-pat/${zone.id}/author`);
+  });
+
+  test('a listing that fails TLS warns that the certificate is not trusted, by gitlab.caCert', async () => {
+    const tls = {
+      listLabels: async () => {
+        throw new GitLabForgeError(
+          'GitLabForge: GET labels failed: TLS certificate not trusted',
+          0,
+          {
+            tls: true,
+          },
+        );
+      },
+    } as unknown as Parameters<typeof labelsCheckOn>[1];
+    const without = makeZone({ repo: PATH, forge: 'gitlab', gitlab: { baseUrl: GL } });
+    const c = await labelsCheckOn(without, tls);
+    expect(c.status).toBe('warn');
+    expect(c.summary).toContain(
+      "the server does not trust the certificate of the zone's GitLab host",
+    );
+    expect(c.fix).toContain(`jumpmaster ctl zones set ${without.id} gitlab.caCert=<json>`);
+    const pem = '-----BEGIN CERTIFICATE-----\nWldaWldaWldaWlda\n-----END CERTIFICATE-----\n';
+    const withCa = makeZone({
+      repo: PATH,
+      forge: 'gitlab',
+      gitlab: { baseUrl: GL, caCert: pem },
+    });
+    const d = await labelsCheckOn(withCa, tls);
+    expect(d.status).toBe('warn');
+    expect(d.fix).toContain('stored');
+    expect(d.fix).toContain('does not verify');
+    expect(d.fix).not.toContain('ctl zones set');
+    const text = JSON.stringify([c, d]);
+    expect(text).not.toContain('BEGIN CERTIFICATE');
+    expect(text).not.toContain('WldaWlda');
+    expect(text).not.toMatch(/GitHub|JM_GITHUB_/);
+  });
+
+  test('a listing with no answer keeps the reach wording', async () => {
+    const down = {
+      listLabels: async () => {
+        throw new GitLabForgeError('GitLabForge: GET labels failed: network error');
+      },
+    } as unknown as Parameters<typeof labelsCheckOn>[1];
+    const c = await labelsCheckOn(
+      makeZone({ repo: PATH, forge: 'gitlab', gitlab: { baseUrl: GL } }),
+      down,
+    );
+    expect(c.status).toBe('warn');
+    expect(c.summary).toBe(
+      'could not list the labels with the author token: no HTTP answer; the check did not run',
+    );
+    expect(c.fix).toBe(`Check the server can reach ${GL}, then run the doctor again.`);
   });
 
   test('a rate-limited listing warns, in GitLab words', async () => {

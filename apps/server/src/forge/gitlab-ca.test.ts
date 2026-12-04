@@ -91,6 +91,44 @@ describe('gitlabFetchFor', () => {
     expect(all).not.toContain('QUFBQUFB');
   });
 
+  it('keeps a TLS failure a TLS failure: the fixed message and its code, and no PEM text', async () => {
+    const { deps } = fakeDeps();
+    deps.fetch = (async () => {
+      throw new TypeError(`fetch failed: ${BUNDLE}`, {
+        cause: Object.assign(new Error(`self-signed certificate in chain ${CERT_A}`), {
+          code: 'SELF_SIGNED_CERT_IN_CHAIN',
+        }),
+      });
+    }) as never;
+    const err = (await gitlabFetchFor(
+      BUNDLE,
+      deps,
+    )('https://gitlab.example.com/').catch((e: unknown) => e)) as Error & { code?: string };
+    expect(err.message).toBe('GitLab request failed');
+    expect(err.code).toBe('SELF_SIGNED_CERT_IN_CHAIN');
+    expect(err.cause).toBeUndefined();
+    const seen = JSON.stringify(err, Object.getOwnPropertyNames(err));
+    const all = `${String(err)} ${err.stack} ${seen} ${String(err.cause)}`;
+    expect(all).not.toContain('BEGIN CERTIFICATE');
+    expect(all).not.toContain('QUFBQUFB');
+    expect(all).not.toContain('self-signed');
+  });
+
+  it('marks no other failure as TLS', async () => {
+    const { deps } = fakeDeps();
+    deps.fetch = (async () => {
+      throw new TypeError('fetch failed', {
+        cause: Object.assign(new Error('connect refused'), { code: 'ECONNREFUSED' }),
+      });
+    }) as never;
+    const err = (await gitlabFetchFor(
+      BUNDLE,
+      deps,
+    )('https://gitlab.example.com/').catch((e: unknown) => e)) as Error & { code?: string };
+    expect(err.message).toBe('GitLab request failed');
+    expect(err.code).toBeUndefined();
+  });
+
   it('keeps an abort an abort', async () => {
     const { deps } = fakeDeps();
     deps.fetch = (async () => {

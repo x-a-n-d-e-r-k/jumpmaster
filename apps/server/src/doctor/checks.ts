@@ -326,6 +326,8 @@ type Failed = {
   message: string;
   accepted: string | null;
   rateLimited: boolean;
+  /** No answer came because the server does not trust the host's certificate (GitLab only). */
+  tls: boolean;
 };
 type Read<T> = { ok: true; value: T } | Failed;
 
@@ -336,6 +338,7 @@ async function attempt<T>(fn: () => Promise<T>): Promise<Read<T>> {
     const e = err as {
       status?: unknown;
       message?: unknown;
+      tls?: unknown;
       response?: { headers?: Record<string, unknown> };
     };
     const accepted = e.response?.headers?.['x-accepted-github-permissions'];
@@ -345,6 +348,7 @@ async function attempt<T>(fn: () => Promise<T>): Promise<Read<T>> {
       message: String(e.message ?? err).split('\n')[0] ?? '',
       accepted: typeof accepted === 'string' ? accepted : null,
       rateLimited: isRateLimited(err),
+      tls: e.tls === true,
     };
   }
 }
@@ -367,7 +371,7 @@ function readFailed(
   what: string,
   permission: string,
   r: Failed,
-  gitlab?: { zoneId: string; baseUrl: string },
+  gitlab?: GitLabTarget,
 ): DoctorCheck {
   if (gitlab) return gitlabReadFailed(base, who, what, r, gitlab);
   const v = TOKEN_VAR[who];
@@ -404,6 +408,35 @@ function readFailed(
   };
 }
 
+/** A GitLab zone, as `gitlabReadFailed` names it: never the CA's PEM, only whether there is one. */
+type GitLabTarget = { zoneId: string; baseUrl: string; hasCaCert: boolean };
+
+function gitlabTarget(zone: DropZoneConfig): GitLabTarget {
+  return {
+    zoneId: zone.id,
+    baseUrl: zone.gitlab?.baseUrl ?? 'the GitLab instance',
+    hasCaCert: Boolean(zone.gitlab?.caCert),
+  };
+}
+
+/**
+ * A GitLab read that got no answer because the server does not trust the GitLab host's
+ * certificate: a private CA to set in `gitlab.caCert`, or a stored one that does not verify it.
+ */
+function gitlabTlsUntrusted(
+  who: Identity,
+  what: string,
+  gitlab: GitLabTarget,
+): Pick<DoctorCheck, 'status' | 'summary' | 'fix'> {
+  return {
+    status: 'warn',
+    summary: `could not ${what} with the ${who} token: the server does not trust the certificate of the zone's GitLab host (${gitlab.baseUrl}); the check did not run`,
+    fix: gitlab.hasCaCert
+      ? `The certificate stored in the zone's gitlab.caCert does not verify ${gitlab.baseUrl}: check it is the certificate of the CA that issued the host's certificate (with any intermediate), then run the doctor again.`
+      : `If ${gitlab.baseUrl} has a certificate from a private (company) CA, set that CA's certificate in gitlab.caCert with jumpmaster ctl zones set ${gitlab.zoneId} gitlab.caCert=<json> (the PEM as a JSON string), then run the doctor again.`,
+  };
+}
+
 /**
  * `readFailed` for a GitLab zone: the token is a `gitlab-pat` vault entry, and a 403 is the token's
  * scope (every read the doctor makes needs `api`). No line holds a token.
@@ -413,8 +446,9 @@ function gitlabReadFailed(
   who: Identity,
   what: string,
   r: Failed,
-  gitlab: { zoneId: string; baseUrl: string },
+  gitlab: GitLabTarget,
 ): DoctorCheck {
+  if (r.tls) return { ...base, ...gitlabTlsUntrusted(who, what, gitlab) };
   const entry = `gitlab-pat/${gitlab.zoneId}/${who}`;
   const newToken = `Create a GitLab personal access token for the ${who} bot user with the api scope (and neither sudo nor admin_mode), then store it in the vault entry ${entry} (under System, Credentials, or with jumpmaster ctl secrets set ${entry}).`;
   if (r.status === 401)
@@ -1307,12 +1341,15 @@ async function gitlabIdentityCheck(
   const project = `GitLab project ${zone.repo}`;
   const store = `store it in the vault entry ${entry} (under System, Credentials, or with jumpmaster ctl secrets set ${entry})`;
   const newToken = `Create a GitLab personal access token for the ${who} bot user with the api scope (and neither sudo nor admin_mode), then ${store}.`;
-  const unreachable = (what: string, f: Failed): DoctorCheck => ({
-    ...base,
-    status: 'warn',
-    summary: `could not ${what} with the ${who} token: ${f.rateLimited ? "GitLab's rate limit refused the read" : f.status === null || f.status === 0 ? 'no HTTP answer' : `HTTP ${f.status}`}; the check did not run`,
-    fix: `Check the server can reach ${zone.gitlab?.baseUrl ?? 'the GitLab instance'}, then run the doctor again.`,
-  });
+  const unreachable = (what: string, f: Failed): DoctorCheck =>
+    f.tls
+      ? { ...base, ...gitlabTlsUntrusted(who, what, gitlabTarget(zone)) }
+      : {
+          ...base,
+          status: 'warn',
+          summary: `could not ${what} with the ${who} token: ${f.rateLimited ? "GitLab's rate limit refused the read" : f.status === null || f.status === 0 ? 'no HTTP answer' : `HTTP ${f.status}`}; the check did not run`,
+          fix: `Check the server can reach ${zone.gitlab?.baseUrl ?? 'the GitLab instance'}, then run the doctor again.`,
+        };
   const rejected = (what: string): DoctorCheck => ({
     ...base,
     status: 'fail',
@@ -2740,7 +2777,7 @@ function gitlabCodeownersFindings(
  */
 async function gitlabCodeownersCheck(zone: DropZoneConfig, r: ZoneReads): Promise<DoctorCheck> {
   const base = { id: 'forge.codeowners', zoneId: zone.id, doc: doc('branch-rules') };
-  const gitlab = { zoneId: zone.id, baseUrl: zone.gitlab?.baseUrl ?? 'the GitLab instance' };
+  const gitlab = gitlabTarget(zone);
   const rules = await r.rules();
   const required = [rules.author, rules.reviewer].some(
     (x) => x?.kind === 'ok' && x.rules.requireCodeOwnerReview === true,
@@ -2940,7 +2977,7 @@ const PIPELINES_SETTING = 'Settings → Merge requests → Pipelines must succee
  */
 async function gitlabCiCheck(zone: DropZoneConfig, r: ZoneReads): Promise<DoctorCheck> {
   const base = { id: 'forge.ci', zoneId: zone.id, doc: doc('ci') };
-  const gitlab = { zoneId: zone.id, baseUrl: zone.gitlab?.baseUrl ?? 'the GitLab instance' };
+  const gitlab = gitlabTarget(zone);
   const branch = await r.branch();
   const root = await attempt(() => r.pair.author.listDir(branch, ''));
   if (!root.ok)
@@ -3080,9 +3117,7 @@ export async function labelsCheckOn(zone: DropZoneConfig, author: Forge): Promis
       'list the labels',
       'Issues: read',
       got,
-      gitlab
-        ? { zoneId: zone.id, baseUrl: zone.gitlab?.baseUrl ?? 'the GitLab instance' }
-        : undefined,
+      gitlab ? gitlabTarget(zone) : undefined,
     );
   const want = wantedLabels(zone);
   const have = new Set(got.value.map((l) => l.toLowerCase()));
@@ -3288,10 +3323,14 @@ async function gitlabPrivateCloneCheck(
     };
   const access = await r.access.author();
   if (!access.ok)
-    return readFailed(base, 'author', `read the project ${zone.repo}`, 'the api scope', access, {
-      zoneId: zone.id,
-      baseUrl,
-    });
+    return readFailed(
+      base,
+      'author',
+      `read the project ${zone.repo}`,
+      'the api scope',
+      access,
+      gitlabTarget(zone),
+    );
   return {
     ...base,
     status: 'pass',
