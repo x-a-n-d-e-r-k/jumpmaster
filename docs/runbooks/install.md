@@ -1115,12 +1115,7 @@ over. A `gitlab.baseUrl` on an IP address cannot push or clone while egress is o
 stick, and the server log names the host to add. A stick's ceiling must list the host too (below).
 
 A GitLab host whose certificate is issued by a private (company) CA needs that CA's certificate
-in the zone's `gitlab.caCert`: run `jumpmaster ctl zones set <zone> gitlab.caCert=<json>`, with
-the PEM (the CA's certificate and any intermediate) as a JSON string. Adding it is a
-[guarded change](operate.md#guarded-changes-and-the-confirmation-page). The server trusts it for
-its own calls to the host, and sends it in the zone's push and clone grants so the drops' git
-trusts it too, with egress on or off. The zone's drops then need a stick that advertises
-`gitlab-ca-v1`; an older stick is passed over, and the zone's status names what it lacks.
+in the zone's `gitlab.caCert`: see [A GitLab host under a private CA](#a-gitlab-host-under-a-private-ca).
 
 A self-managed GitLab host on a private-network address is refused by the proxy unless the
 zone lists it in `egress.private`, a guarded setting: only on a GitLab zone, only the host of
@@ -1132,6 +1127,60 @@ with `egress-private-v1`.
 Egress rules cover what a drop's containers reach, not how their images arrive: pulling the
 trooper's image or a service's is done by the Docker engine or the stick itself, outside any
 drop network, and no allow list or ceiling applies to it.
+
+### A GitLab host under a private CA
+
+A self-managed GitLab host whose certificate is issued by a private (company) certificate
+authority is not trusted by the system roots, so the server's calls to it and the drops' git
+refuse it. Give the zone that CA's certificate in its `gitlab.caCert` setting:
+
+- **What it holds.** PEM certificates: the CA's certificate, and any intermediate that issued the
+  host's certificate. It must hold 1 to 16 certificates, be at most 64 KiB, have only whitespace
+  outside its `-----BEGIN CERTIFICATE-----` blocks, and hold no other PEM block (never a private
+  key). The config refuses anything else, and its message names the fault, never the text.
+- **Where.** It is valid only on a GitLab zone, as `gitlab.caCert` next to `gitlab.baseUrl`; a
+  GitHub zone has no `gitlab` object to put it in.
+- **Guarded.** Adding a certificate is a
+  [guarded change](operate.md#guarded-changes-and-the-confirmation-page): from the browser it asks
+  for confirmation, naming each certificate the zone did not already trust by its subject and
+  SHA-256 fingerprint (never its PEM); removing one does not. As for every guarded setting, a
+  change made with `ctl` or in the config file applies directly, and is audited.
+- **How to set it.** From a terminal, with the whole PEM as one JSON string (`\n` for each line
+  break):
+
+  ```sh
+  docker compose exec jumpmaster jumpmaster ctl zones set <zone> gitlab.caCert='"-----BEGIN CERTIFICATE-----\nMIIB...\n-----END CERTIFICATE-----\n"'
+  ```
+
+  That is `jumpmaster ctl zones set <zone> gitlab.caCert=<json>`, the form of every
+  `ctl zones set`. In file mode, put the same string in the zone's `gitlab` object in
+  `config/jumpmaster.config.json` and run `jumpmaster ctl config reload`; in db mode, a
+  `ctl config import` of a file that holds it does the same ([Config as code](#config-as-code)).
+  To stop trusting the CA, remove the key from the zone's `gitlab` object (in the file, or with
+  an import), or set a bundle without that certificate.
+
+**What trusts it.** Each of these trusts the zone's certificates in addition to the system roots,
+never in place of them, and only for the zone's GitLab origin (the scheme, host and port of
+`gitlab.baseUrl`): no other host is trusted under the CA.
+
+- The server's GitLab REST calls for the zone, so its doctor checks (the zone's credential and
+  project checks) and the forge's calls (issues, merge requests, pipelines, labels).
+- The clone container's fetch ([GitLab drops: the clone container](#gitlab-drops-the-clone-container)):
+  the server puts the certificates in the zone's clone grant.
+- The push container's push: the server puts them in the zone's push grant.
+
+Agent containers make no remote call to GitLab (the agent reads the mirror) and are not given the
+CA. This holds with egress on or off.
+
+**`gitlab-ca-v1`.** Such a zone's drops need a stick that advertises `gitlab-ca-v1`; an older stick
+is passed over. A stick advertises it with `clone-v1` when its trooper image carries the label
+`org.jumpmaster.trooper.ca=1` (the release's trooper image does). Until a live stick advertises
+it, the zone's drops stay queued, and [`stick.capabilities`](#stickcapabilities) names the missing
+capability (`gitlab-ca-v1`). A zone without `gitlab.caCert` does not need it.
+
+When the server does not trust the host's certificate, the doctor's GitLab checks say so and point
+to `gitlab.caCert`: to set it when the zone has none, or, when it has one, to check that it is the
+certificate of the CA that issued the host's (with any intermediate).
 
 ### The stick's egress ceiling
 
@@ -1346,6 +1395,7 @@ The proxy refuses a GitLab host on a private address unless the zone lists that 
 | GitLab refuses the token | The drop fails with that reason, and the zone's credential check reports it (a doctor drop reports it instead) |
 | The GitLab host is outside the zone's egress or the stick's ceiling | Nothing starts; the host is named |
 | The GitLab host resolves to a private address and is not in `egress.private` | The drop fails, and the reason names the host and `egress.private`: list the host there ([Egress](#egress), the `egress.private` paragraph) |
+| The GitLab host's certificate does not verify: the zone has no `gitlab.caCert`, or the wrong one | The drop fails with `clone fetch failed:` and git's certificate error; the doctor's GitLab checks say the server does not trust the host's certificate. Set the CA's certificate in `gitlab.caCert` ([A GitLab host under a private CA](#a-gitlab-host-under-a-private-ca)) |
 | The clone runs over 15 minutes, or over the size limit | The container is killed, its volume removed, and the drop fails |
 | The kill switch fires mid-clone | The container is killed at once and its volume removed |
 | The stick dies mid-clone | The drop is lost and a new drop is made; the old volume is swept |

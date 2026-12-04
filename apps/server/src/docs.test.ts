@@ -321,3 +321,72 @@ describe('runbooks after the New issue split (#581)', () => {
     expect(read('install.md')).toContain('**Resume** on `/projects`');
   });
 });
+
+describe('install runbook: a GitLab host under a private CA (issue #950)', () => {
+  const dir = new URL('../../../docs/runbooks/', import.meta.url);
+  const install = readFileSync(new URL('install.md', dir), 'utf8');
+
+  /** The text from a heading line to the next heading of the same or a higher level. */
+  const sectionOf = (heading: string): string => {
+    const start = install.indexOf(`\n${heading}\n`);
+    if (start < 0) return '';
+    const level = heading.split(' ')[0] as string;
+    const rest = install.slice(start + heading.length + 2);
+    const next = rest.search(new RegExp(`^#{1,${level.length}} `, 'm'));
+    return heading + '\n' + (next < 0 ? rest : rest.slice(0, next));
+  };
+
+  /** GitHub's heading anchors in a markdown file. */
+  const anchorsOf = (text: string): Set<string> => {
+    const out = new Set<string>();
+    for (const m of text.matchAll(/^#{1,6} (.+)$/gm)) {
+      out.add(
+        (m[1] as string)
+          .trim()
+          .toLowerCase()
+          .replace(/[^\p{L}\p{N} _-]/gu, '')
+          .replace(/ /g, '-'),
+      );
+    }
+    return out;
+  };
+
+  test('a subsection explains gitlab.caCert, its bounds, the guard and how to set it', () => {
+    // Line breaks fall anywhere in prose: compare with runs of whitespace as one space.
+    const text = sectionOf('### A GitLab host under a private CA').replace(/\s+/g, ' ');
+    expect(text).not.toBe('');
+    expect(text).toContain('`gitlab.caCert`');
+    expect(text).toContain('jumpmaster ctl zones set <zone> gitlab.caCert=<json>');
+    expect(text).toContain('`config/jumpmaster.config.json`');
+    expect(text).toMatch(/64 KiB/);
+    expect(text).toMatch(/1 to 16 certificates/);
+    expect(text).toMatch(/only on a GitLab zone/);
+    expect(text).toMatch(/removing one does not/);
+    expect(text).toContain('`gitlab-ca-v1`');
+    expect(text).toContain('[`stick.capabilities`](#stickcapabilities)');
+    expect(text).toContain('an older stick is passed over');
+    expect(text).toMatch(/agent containers? make no remote call/i);
+    for (const what of ['REST calls', 'clone container', 'push container']) {
+      expect(text).toContain(what);
+    }
+  });
+
+  test('the clone-container failures table has a row for a certificate that does not verify', () => {
+    const text = sectionOf('### GitLab drops: the clone container');
+    const row = text.split('\n').find((l) => l.startsWith('|') && /certificate/.test(l));
+    expect(row).toBeDefined();
+    expect(row).toContain('clone fetch failed');
+    expect(row).toContain('`gitlab.caCert`');
+  });
+
+  test('every in-page anchor in install.md resolves, and its operate.md anchors too', () => {
+    const own = anchorsOf(install);
+    const operate = anchorsOf(readFileSync(new URL('operate.md', dir), 'utf8'));
+    const broken: string[] = [];
+    for (const m of install.matchAll(/\]\((operate\.md)?#([^)\s]+)\)/g)) {
+      const set = m[1] ? operate : own;
+      if (!set.has(m[2] as string)) broken.push(m[0]);
+    }
+    expect(broken).toEqual([]);
+  });
+});
