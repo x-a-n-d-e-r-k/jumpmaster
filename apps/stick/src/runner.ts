@@ -834,7 +834,9 @@ async function prepareAndRun(
       await fail(`mirror volume failed: ${message(e)}`);
       return;
     }
-    // runClone removes the volume on every outcome but success. Its output is never posted.
+    // runClone removes the volume on every outcome but success once its container is confirmed
+    // gone, and succeeds only then: nothing below starts beside a live clone container. Its
+    // output is never posted.
     const outcome = await runClone(
       { dropId, epoch, volume: created },
       {

@@ -604,6 +604,36 @@ describe('runClone', () => {
     expect(s.d.order).not.toContain(`removeVolume ${VOLUME}`);
   });
 
+  test('a cloned result whose container is not confirmed gone is not a success', async () => {
+    const s = setup({ before: [READY_LINE], after: [CLONED] });
+    s.d.driver.removeAndWait = async () => {
+      throw new Error('container not removed');
+    };
+    const out = await s.run();
+    expect(out).toMatchObject({ ok: false });
+    // The container may still hold the volume: it is kept for the sweep.
+    expect(s.d.order).not.toContain(`removeVolume ${VOLUME}`);
+  });
+
+  test('an unconfirmed removal after a cloned result fails retryably, cleaning up the rest', async () => {
+    const s = setup({ before: [READY_LINE], after: [CLONED] }, { plan: EGRESS_PLAN });
+    s.d.driver.removeAndWait = async (name) => {
+      s.d.order.push(`removeAndWait ${name}`);
+      throw new Error('container not removed: jumpmaster-clone-d1-3');
+    };
+    expect(await s.run()).toEqual({
+      ok: false,
+      reason: 'clone container not confirmed gone',
+      retryable: true,
+    });
+    expect(s.d.order).not.toContain(`removeVolume ${VOLUME}`);
+    expect(s.d.order).toContain('proxy stop');
+    expect(s.d.order).toContain('teardown jm-clone-d1-3');
+    expect(s.active.has('jm-clone-d1-3')).toBe(false);
+    expect(s.logs.some((l) => l.includes('mirror volume kept'))).toBe(true);
+    expect(s.logs.some((l) => l.includes('"what":"cloned"'))).toBe(false);
+  });
+
   describe('the planted token never leaks', () => {
     const forms = [
       ['plain', GRANT, TOKEN],
@@ -652,6 +682,26 @@ describe('runClone', () => {
       expect(s.logs.join('\n')).toContain('[REDACTED]');
       for (const text of [reason, ...s.logs]) expect(text).not.toContain(leaked);
     });
+    test.each(forms)(
+      '%s, on a cloned result whose container is not confirmed gone',
+      async (_n, grant, leaked) => {
+        const s = setup(
+          { before: [READY_LINE], after: [CLONED], stderr: `fatal: ${leaked}` },
+          { grant: { grant } },
+        );
+        s.d.driver.removeAndWait = async () => {
+          throw new Error(`container not removed: ${leaked}`);
+        };
+        const r = await s.run();
+        expect(r).toMatchObject({ ok: false });
+        const reason = r !== 'stale' && !r.ok ? r.reason : '';
+        for (const text of [reason, ...s.logs]) {
+          expect(text).not.toContain(leaked);
+          expect(text).not.toContain(TOKEN);
+          expect(text).not.toContain('other-secret-value');
+        }
+      },
+    );
     test('a token cut by the stderr truncation does not leak its tail', async () => {
       const stderr = `fatal: ${TOKEN}${'x'.repeat(1990)}`;
       const s = setup({ before: [READY_LINE], after: [], stderr });

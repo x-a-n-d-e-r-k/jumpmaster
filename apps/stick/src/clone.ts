@@ -45,6 +45,8 @@ export const CLONE_TIMEOUT_MS = 15 * 60_000;
 /** How often `halted()` is asked while a clone runs. */
 export const CLONE_HALT_POLL_MS = 1_000;
 const STOP_GRACE_MS = 10_000;
+/** The reason when the engine does not confirm the clone container gone. */
+export const NOT_GONE = 'clone container not confirmed gone';
 const STDERR_LOG_CHARS = 2_000;
 
 export type CloneDeps = {
@@ -101,9 +103,11 @@ const STOP_REASON: Record<Stop, string> = { timeout: 'clone timed out', halted: 
  * One drop's clone container, end to end: plan, its own network and proxy under egress, the
  * stick's own trooper image in the `clone` role, ready, grant, result. The grant is written only
  * to the container this call started, and only after it printed `READY_LINE`. The container's
- * output is never returned or posted. Every path removes the container (confirmed), the proxy
- * and the network before this returns; on any outcome but success the mirror volume goes too,
- * once the container is confirmed gone.
+ * output is never returned or posted. Every path removes the container, the proxy and the
+ * network before this returns. Success is returned only once the container is confirmed gone: a
+ * `cloned` result whose container the engine does not confirm removed fails (`NOT_GONE`,
+ * retryable). On any outcome but success the mirror volume goes too, once the container is
+ * confirmed gone; otherwise it is kept for the sweep.
  */
 export async function runClone(
   drop: { dropId: string; epoch: number; volume: string },
@@ -126,7 +130,8 @@ export async function runClone(
     reason: scrub(reason),
     retryable,
   });
-  // A halt or timeout is never the GitLab host's fault: its reason is never extended.
+  // A halt, a timeout or an unconfirmed removal is never the GitLab host's fault: its reason is
+  // never extended.
   const halts = new WeakSet<object>();
   const stopOutcome = (why: Stop): CloneOutcome => {
     const o = fail(STOP_REASON[why], false);
@@ -270,6 +275,14 @@ export async function runClone(
       gone = false;
       say('clone container not removed', { error: message(e) });
     });
+    if (!gone && typeof outcome === 'object' && outcome.ok) {
+      // A container that may still exist (token in hand, volume mounted read-write) is never
+      // handed over: the agent does not start. Retryable: a slow engine is no operator's fault,
+      // and a retry runs under a new epoch, so a new container name and volume.
+      const notGone = fail(NOT_GONE, true);
+      if (typeof notGone === 'object') halts.add(notGone);
+      outcome = notGone;
+    }
     if (session) {
       // Stopped, then its last lines read (bounded), so its refusals are known before the reason.
       await session.finish().catch(() => {});
