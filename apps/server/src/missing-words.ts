@@ -1,6 +1,6 @@
 // What a stick lacks for a zone, in words (#780): the `missing` items `missingFor` gives, as the
 // status, the doctor and the pages show them. Every item but an `egress-ceiling:` one, `clone-v1`,
-// `egress-private-v1` and `egress-ports-v1` stays as it is.
+// `egress-private-v1`, `egress-ports-v1` and `gitlab-ca-v1` stays as it is.
 
 /** The prefix of the `missing` item a stick's egress ceiling adds. */
 export const CEILING_MISSING = 'egress-ceiling:';
@@ -35,11 +35,16 @@ const EGRESS_PRIVATE_WORDS = `${EGRESS_PRIVATE_CAP} (reaching the project's GitL
 export const EGRESS_PORTS_CAP = 'egress-ports-v1';
 const EGRESS_PORTS_WORDS = `${EGRESS_PORTS_CAP} (reaching the project's GitLab host on a port other than 443)`;
 
+/** The capability a GitLab zone with `gitlab.caCert` needs (#931), and what it is for. */
+export const GITLAB_CA_CAP = 'gitlab-ca-v1';
+const GITLAB_CA_WORDS = `${GITLAB_CA_CAP} (trusting the private CA certificates of the project's GitLab host)`;
+
 /** One `missing` item in words. */
 export function missingWords(item: string): string {
   if (item === CLONE_CAP) return CLONE_WORDS;
   if (item === EGRESS_PRIVATE_CAP) return EGRESS_PRIVATE_WORDS;
   if (item === EGRESS_PORTS_CAP) return EGRESS_PORTS_WORDS;
+  if (item === GITLAB_CA_CAP) return GITLAB_CA_WORDS;
   if (item === CEILING_MODE)
     return "egress set to enforce (the stick's JM_EGRESS_CEILING requires it)";
   const hosts = ceilingHosts(item);

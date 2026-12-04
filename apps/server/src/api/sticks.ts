@@ -285,6 +285,15 @@ const gitlabRemote = (zone: DropZoneConfig) => ({
   projectPath: zone.repo,
 });
 
+/**
+ * The `caCert` key a GitLab zone's push and clone grants carry (#931): the zone's `gitlab.caCert`
+ * when it has one, else nothing, so a grant without it is as it was. A GitHub zone never gets it.
+ * The PEM is not a secret, but it goes in the grant only: never an audit row, a log line or a
+ * refusal.
+ */
+const caCertFor = (zone: DropZoneConfig): { caCert?: string } =>
+  forgeKind(zone) === 'gitlab' && zone.gitlab?.caCert ? { caCert: zone.gitlab.caCert } : {};
+
 /** The result body without its push request, when it has one (to tell a refused push from junk). */
 function withoutPush(body: unknown): { body: unknown; hadPush: boolean } {
   if (typeof body !== 'object' || body === null) return { body, hadPush: false };
@@ -1042,6 +1051,7 @@ export function registerStickRoutes(app: FastifyInstance, deps: StickRouteDeps):
                 origin: new URL(zone.gitlab?.baseUrl ?? '').origin,
                 projectPath: zone.repo,
               },
+              ...caCertFor(zone),
             }
           : {}),
         branch: checked.branch,
@@ -1181,6 +1191,7 @@ export function registerStickRoutes(app: FastifyInstance, deps: StickRouteDeps):
         token,
         ...(read ? { username: read.username } : {}),
         forge: gitlabRemote(zone),
+        ...caCertFor(zone),
         secrets,
       };
       markCloneMinted(db, drop.id, drop.epoch, at);

@@ -510,6 +510,49 @@ describe('clone-token (#840)', () => {
   });
 });
 
+describe("clone-token carries the zone's gitlab.caCert (#931)", () => {
+  // The grant schema reads PEM blocks without parsing the certificates in them.
+  const PEM = '-----BEGIN CERTIFICATE-----\nTUlJQlBsYW50ZWRDYUNlcnQ=\n-----END CERTIFICATE-----\n';
+  const MARK = 'TUlJQlBsYW50ZWRDYUNlcnQ=';
+  const withCa = () =>
+    gitlabZone({ gitlab: { baseUrl: 'https://gitlab.example.com', caCert: PEM } });
+
+  test('a zone with gitlab.caCert: the grant carries it, and no audit or log line does', async () => {
+    const w = await setup({ zone: withCa() });
+    const res = await grant(w.stickToken);
+    expect(res.statusCode).toBe(200);
+    const g = CloneGrantSchema.parse(res.json().grant);
+    expect(g.caCert).toBe(PEM);
+    const kept = JSON.stringify(listAudit(w.db)) + w.logs.join('\n');
+    expect(kept).not.toContain(MARK);
+    expect(kept).not.toContain('BEGIN CERTIFICATE');
+  });
+
+  test('a zone without it: no caCert key, the grant as before', async () => {
+    const w = await setup();
+    const res = await grant(w.stickToken);
+    expect(res.statusCode).toBe(200);
+    expect(res.json().grant).not.toHaveProperty('caCert');
+    expect(Object.keys(res.json().grant).sort()).toEqual(['forge', 'secrets', 'token']);
+  });
+
+  test('a refusal holds no PEM text', async () => {
+    const w = await setup({ zone: withCa(), pats: {} });
+    const res = await grant(w.stickToken);
+    expect(res.statusCode).toBe(403);
+    expect(res.body + JSON.stringify(listAudit(w.db)) + w.logs.join('\n')).not.toContain(MARK);
+  });
+
+  test('a GitHub zone with a stray gitlab block is refused as forge, with no PEM text', async () => {
+    const w = await setup({
+      zone: { ...baseZone, gitlab: { baseUrl: 'https://gitlab.example.com', caCert: PEM } },
+    });
+    const res = await grant(w.stickToken);
+    expect(res.json()).toEqual({ refused: 'forge', retryable: false });
+    expect(res.body).not.toContain(MARK);
+  });
+});
+
 describe('clone grant bookkeeping (#840)', () => {
   test("posting the drop's result revokes its live clone grant", async () => {
     const w = await setup({ state: 'running' });

@@ -20,6 +20,12 @@ describe('missingWords (#871)', () => {
     );
   });
 
+  test('gitlab-ca-v1 names the capability and says what it is for (#931)', () => {
+    expect(missingWords('gitlab-ca-v1')).toBe(
+      "gitlab-ca-v1 (trusting the private CA certificates of the project's GitLab host)",
+    );
+  });
+
   test('every other item reads as before', () => {
     expect(missingWords('egress-v1')).toBe('egress-v1');
     expect(missingWords('image-verify-v1')).toBe('image-verify-v1');
