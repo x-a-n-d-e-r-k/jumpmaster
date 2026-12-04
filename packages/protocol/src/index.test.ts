@@ -1290,6 +1290,19 @@ describe('egress-ports-v1 (#914)', () => {
   });
 });
 
+describe('gitlab-ca-v1 (#930)', () => {
+  test('STICK_CAPABILITIES names gitlab-ca-v1 and stays sorted', () => {
+    expect(STICK_CAPABILITIES).toContain('gitlab-ca-v1');
+    expect([...STICK_CAPABILITIES]).toEqual([...STICK_CAPABILITIES].sort());
+  });
+
+  test('StickInfoSchema accepts it', () => {
+    expect(
+      StickInfoSchema.parse({ capabilities: ['clone-v1', 'gitlab-ca-v1'] }).capabilities,
+    ).toEqual(['clone-v1', 'gitlab-ca-v1']);
+  });
+});
+
 describe('grant caCert (#947)', () => {
   const forge = {
     kind: 'gitlab' as const,

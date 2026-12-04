@@ -352,6 +352,9 @@ describe('stack presets', () => {
       .map((i) => i.args)
       .join(' ');
     expect(labels).toMatch(/(^|\s)org\.jumpmaster\.trooper\.ca="1"(\s|$)/);
+    const stick = read('apps/stick/src/clone.ts');
+    expect(stick).toContain("TROOPER_CA_LABEL = 'org.jumpmaster.trooper.ca'");
+    expect(stick).toContain("TROOPER_CA_VERSION = '1'");
     // The presets build FROM the trooper and must not reset the label.
     for (const file of Object.values(PRESET_FILES)) {
       expect(read(file), file).not.toMatch(/org\.jumpmaster\.trooper\.ca\b/);
