@@ -307,6 +307,40 @@ describe('global checks', () => {
     });
   });
 
+  describe('a GitLab zone with gitlab.caCert needs gitlab-ca-v1 (#931)', () => {
+    const zone = {
+      forge: 'gitlab' as const,
+      gitlab: {
+        baseUrl: 'https://gitlab.example.com',
+        caCert: '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n',
+      },
+      egress: { mode: 'enforce' as const, allow: ['gitlab.example.com'] },
+    };
+    const stampCaps = (w: ReturnType<typeof world>, capabilities: string[]) =>
+      stampStick(
+        w.db,
+        's1',
+        { capabilities, imagePolicy: 'signed', version: '0.5.0', pinnedImages: [] },
+        ago(10_000),
+      );
+
+    test('stick.capabilities fails when the only live stick lacks gitlab-ca-v1, with its fix', async () => {
+      const w = world({ zone });
+      stampCaps(w, ['egress-v1', 'image-verify-v1', 'push-v1', 'clone-v1']);
+      const c = one(await w.run(), 'stick.capabilities');
+      expect(c).toMatchObject({ status: 'fail', zoneId: 'main' });
+      expect(c.summary).toContain(
+        "stick-1 lacks gitlab-ca-v1 (trusting the private CA certificates of the project's GitLab host)",
+      );
+      expect(c.fix).toBe(
+        "gitlab-ca-v1: run a stick from a release whose trooper image trusts a project's CA certificates, or remove gitlab.caCert if the host's certificate is publicly trusted",
+      );
+      expect(JSON.stringify(c)).not.toContain('BEGIN CERTIFICATE');
+      stampCaps(w, ['egress-v1', 'gitlab-ca-v1', 'image-verify-v1', 'push-v1', 'clone-v1']);
+      expect(one(await w.run(), 'stick.capabilities').status).toBe('pass');
+    });
+  });
+
   describe("a stick's egress ceiling (#780)", () => {
     // The world's zone runs the node preset under enforce; this ceiling covers its hosts.
     const NODE = [

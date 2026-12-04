@@ -846,6 +846,8 @@ const LACK_FIX: Record<string, string> = {
     "run a stick from a release with private egress hosts, or remove the host from the project's egress.private",
   'egress-ports-v1':
     "run a stick from a release whose egress proxy allows other ports, or move the project's GitLab host to port 443",
+  'gitlab-ca-v1':
+    "run a stick from a release whose trooper image trusts a project's CA certificates, or remove gitlab.caCert if the host's certificate is publicly trusted",
   'image-verify-v1': 'run a stick from a release that verifies image signatures (M4 or later)',
   'image-policy:signed':
     'set JM_IMAGE_POLICY=signed on the stick (the published stick image sets it), or drop requireSignedImages from the config',

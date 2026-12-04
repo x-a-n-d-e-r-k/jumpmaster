@@ -95,7 +95,9 @@ const gb = (bytes: number): string => `${(bytes / 1_000_000_000).toFixed(1)} GB 
 /**
  * Its health from its advert: the Docker version, egress-v1, image-verify-v1, clone-v1 (which a
  * GitLab project's drops need), egress-private-v1 (which a zone's egress.private needs),
- * egress-ports-v1 (which a GitLab host on a port other than 443 needs) and free disk.
+ * egress-ports-v1 (which a GitLab host on a port other than 443 needs), free disk, then
+ * gitlab-ca-v1 (which a zone's gitlab.caCert needs, #931). It comes last so the line up to free
+ * disk reads as it did for a stick from before it.
  */
 export function healthLine(st: StickRow): string {
   const has = (c: string) => `${c} ${st.capabilities.includes(c) ? 'yes' : 'no'}`;
@@ -107,6 +109,7 @@ export function healthLine(st: StickRow): string {
     has('egress-private-v1'),
     has('egress-ports-v1'),
     st.freeBytes === null || st.freeBytes === undefined ? 'free disk unmeasured' : gb(st.freeBytes),
+    has('gitlab-ca-v1'),
   ].join(', ');
 }
 

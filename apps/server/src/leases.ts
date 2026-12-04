@@ -89,15 +89,20 @@ export type ZoneRequirements = {
  * by the zone itself), and `clone-v1` for a GitLab zone, whose drops say `repo.mirror: provided`
  * (ruling 121: the stick's clone container fills the mirror), and `egress-private-v1` when egress is
  * on and the zone lists `egress.private` hosts (#897), and `egress-ports-v1` when egress is on and
- * the zone's GitLab host (`gitlab.baseUrl`) is on a port other than 443 (#915). `egress` is what
- * the drops are given, judged against a stick's ceiling.
+ * the zone's GitLab host (`gitlab.baseUrl`) is on a port other than 443 (#915), and `gitlab-ca-v1`
+ * for a GitLab zone with a `gitlab.caCert`, egress on or off (#931). `egress` is what the drops are
+ * given, judged against a stick's ceiling.
  */
 export function zoneRequirements(
   zone: Pick<DropZoneConfig, 'egress' | 'requireSignedImages' | 'preset' | 'forge' | 'gitlab'>,
   config: Pick<Config, 'requireSignedImages'>,
 ): ZoneRequirements {
   const caps = new Set<StickCapability>();
-  if (forgeKind(zone) === 'gitlab') caps.add('clone-v1');
+  if (forgeKind(zone) === 'gitlab') {
+    caps.add('clone-v1');
+    // An older stick strips the grants' `caCert`, and its git refuses the host's certificate (#931).
+    if (zone.gitlab?.caCert) caps.add('gitlab-ca-v1');
+  }
   if ((zone.egress?.mode ?? 'off') !== 'off') {
     caps.add('egress-v1');
     // An older stick strips the payload's `private`, and its proxy refuses the host (#897).

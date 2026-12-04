@@ -1741,6 +1741,68 @@ describe('push container routes', () => {
       expect(everything).not.toContain(GL_REVIEWER);
     });
 
+    describe("the zone's gitlab.caCert (#931)", () => {
+      const PEM = '-----BEGIN CERTIFICATE-----\nUGxhbnRlZFB1c2hDYQ==\n-----END CERTIFICATE-----\n';
+      const MARK = 'UGxhbnRlZFB1c2hDYQ==';
+      const withCa = (forge: 'gitlab' | 'github'): Config => ({
+        ...config,
+        dropZones: [
+          {
+            ...config.dropZones[0]!,
+            forge,
+            gitlab: { baseUrl: 'https://gitlab.example.com', caCert: PEM },
+          },
+        ],
+      });
+
+      test('a GitLab zone with it: the grant carries it, and no audit or log line does', async () => {
+        const logs: string[] = [];
+        const { db } = setup({
+          queued: false,
+          config: withCa('gitlab'),
+          logs,
+          resolvedGitlabPats: pats(),
+        });
+        const { stickId, stickToken } = await enroll();
+        pending(db, stickId);
+        const res = await grant(stickToken);
+        expect(res.statusCode).toBe(200);
+        expect(PushGrantSchema.parse(res.json().grant).caCert).toBe(PEM);
+        const kept = JSON.stringify(listAudit(db)) + logs.join('\n');
+        expect(kept).not.toContain(MARK);
+        expect(kept).not.toContain('BEGIN CERTIFICATE');
+      });
+
+      test('a GitLab zone without it: no caCert key', async () => {
+        const { db } = setup({ queued: false, config: glConfig(), resolvedGitlabPats: pats() });
+        const { stickId, stickToken } = await enroll();
+        pending(db, stickId);
+        const res = await grant(stickToken);
+        expect(res.statusCode).toBe(200);
+        expect(res.json().grant).not.toHaveProperty('caCert');
+      });
+
+      test('a refusal holds no PEM text', async () => {
+        const logs: string[] = [];
+        const { db } = setup({ queued: false, config: withCa('gitlab'), logs });
+        const { stickId, stickToken } = await enroll();
+        pending(db, stickId);
+        const res = await grant(stickToken);
+        expect(res.statusCode).toBe(403);
+        expect(res.body + JSON.stringify(listAudit(db)) + logs.join('\n')).not.toContain(MARK);
+      });
+
+      test('a GitHub zone never gets it, even with a stray gitlab block', async () => {
+        const { db } = setup({ queued: false, config: withCa('github') });
+        const { stickId, stickToken } = await enroll();
+        pending(db, stickId);
+        const res = await grant(stickToken);
+        expect(res.statusCode).toBe(200);
+        expect(res.json().grant).not.toHaveProperty('caCert');
+        expect(res.body).not.toContain(MARK);
+      });
+    });
+
     test.each([
       ['https://gitlab.example.com/', 'https://gitlab.example.com'],
       ['https://GitLab.Example.com', 'https://gitlab.example.com'],

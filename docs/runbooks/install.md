@@ -1114,6 +1114,14 @@ and stay on 443). Such a zone's drops need a stick with `egress-ports-v1`; an ol
 over. A `gitlab.baseUrl` on an IP address cannot push or clone while egress is on. Until the host is allowed, each push is refused (`egress`) and retried; the work waits on the
 stick, and the server log names the host to add. A stick's ceiling must list the host too (below).
 
+A GitLab host whose certificate is issued by a private (company) CA needs that CA's certificate
+in the zone's `gitlab.caCert`: run `jumpmaster ctl zones set <zone> gitlab.caCert=<json>`, with
+the PEM (the CA's certificate and any intermediate) as a JSON string. Adding it is a
+[guarded change](operate.md#guarded-changes-and-the-confirmation-page). The server trusts it for
+its own calls to the host, and sends it in the zone's push and clone grants so the drops' git
+trusts it too, with egress on or off. The zone's drops then need a stick that advertises
+`gitlab-ca-v1`; an older stick is passed over, and the zone's status names what it lacks.
+
 A self-managed GitLab host on a private-network address is refused by the proxy unless the
 zone lists it in `egress.private`, a guarded setting: only on a GitLab zone, only the host of
 `gitlab.baseUrl`, and only when the zone's `egress.allow` allows it. The server then sends that

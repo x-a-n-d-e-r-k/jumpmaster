@@ -753,6 +753,89 @@ describe('stick capabilities, per zone', () => {
     });
   });
 
+  describe('a GitLab zone with gitlab.caCert needs gitlab-ca-v1 (#931)', () => {
+    const PEM = '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n';
+    const at = (mode: 'off' | 'monitor' | 'enforce', caCert?: string) =>
+      makeZone({
+        forge: 'gitlab',
+        gitlab: {
+          baseUrl: 'https://gitlab.example.com',
+          ...(caCert === undefined ? {} : { caCert }),
+        },
+        egress: { mode, allow: ['gitlab.example.com'] },
+      });
+    const caps = (z: Parameters<typeof zoneRequirements>[0]) =>
+      [...zoneRequirements(z, {}).caps].sort();
+
+    test('required with egress off', () => {
+      expect(caps(at('off', PEM))).toEqual(['clone-v1', 'gitlab-ca-v1']);
+    });
+
+    test.each(['monitor', 'enforce'] as const)('required with egress %s', (mode) => {
+      expect(caps(at(mode, PEM))).toEqual(['clone-v1', 'egress-v1', 'gitlab-ca-v1']);
+    });
+
+    test('without the setting, and for a GitHub zone, the requirements are as before', () => {
+      expect(caps(at('off'))).toEqual(['clone-v1']);
+      expect(caps(at('enforce'))).toEqual(['clone-v1', 'egress-v1']);
+      expect(caps(at('enforce', ''))).toEqual(['clone-v1', 'egress-v1']);
+      expect(caps(makeZone())).toEqual([]);
+      expect(caps(makeZone({ egress: { mode: 'enforce', allow: [] } }))).toEqual(['egress-v1']);
+      // A GitHub zone never needs it, even with a stray gitlab block.
+      expect(
+        caps(
+          makeZone({
+            forge: 'github',
+            gitlab: { baseUrl: 'https://gitlab.example.com', caCert: PEM },
+          }),
+        ),
+      ).toEqual([]);
+    });
+
+    test('a stick without gitlab-ca-v1 is passed over and leased no drop of the zone', () => {
+      const need = zoneRequirements(at('off', PEM), {});
+      const older = { capabilities: ['clone-v1'], imagePolicy: 'allowlist' as const };
+      expect(missingFor(older, need)).toEqual(['gitlab-ca-v1']);
+      expect(missingFor({ ...older, capabilities: ['clone-v1', 'gitlab-ca-v1'] }, need)).toEqual(
+        [],
+      );
+      upsertDropZone(db, { id: 'ca', repo: 'grp/proj', defaultBranch: 'main', configJson: '{}' });
+      const w = upsertWorkItem(db, {
+        dropZoneId: 'ca',
+        issueNumber: 31,
+        title: 't',
+        body: 'b',
+        author: 'a',
+        priority: 0,
+        isFix: false,
+        issueCreatedAt: t0.toISOString(),
+      });
+      insertDrop(db, {
+        id: 'ca-1',
+        dropZoneId: 'ca',
+        workItemId: w.id,
+        role: 'implement',
+        state: 'queued',
+        createdAt: plus(t0, -60_000).toISOString(),
+      });
+      db.prepare("UPDATE drops SET state = 'succeeded' WHERE id = 'd1'").run();
+      const zones = [
+        { id: 'ca', z: { ...at('off', PEM), id: 'ca' } },
+        { id: 'main', z: makeZone() },
+      ];
+      const excluded = (st: typeof older) =>
+        zones
+          .filter(({ z }) => missingFor(st, zoneRequirements(z, {})).length > 0)
+          .map((z) => z.id);
+      expect(excluded(older)).toEqual(['ca']);
+      expect(leaseNextDrop(db, 's1', t0, 'open', excluded(older))).toBeNull();
+      expect(getDrop(db, 'ca-1')?.state).toBe('queued');
+      const able = { ...older, capabilities: ['clone-v1', 'gitlab-ca-v1'] };
+      expect(excluded(able)).toEqual([]);
+      expect(leaseNextDrop(db, 's1', t0, 'open', excluded(able))?.dropId).toBe('ca-1');
+    });
+  });
+
   function secondZone() {
     upsertDropZone(db, {
       id: 'locked',
