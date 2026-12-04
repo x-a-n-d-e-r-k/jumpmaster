@@ -28,6 +28,7 @@ import type {
 import { ACTIVE_DROP_STATES } from '../db/repo.js';
 import { CHECK_IDS, type DoctorAction } from '../doctor/checks.js';
 import { fableWindow, isFableWindow, modelFamily, PER_MODEL_WINDOWS } from '../fable.js';
+import { forgeKind } from '../forge/kind.js';
 import type { GoalChange, GoalChangeWithStanding } from '../goal-change.js';
 import { currentObjective, type GoalRow } from '../goals.js';
 import { forgetSubmitKey, submitKey } from '../intake.js';
@@ -2563,6 +2564,8 @@ export function renderDoctor(
   const head = `${systemNav('health')}<h2>Health</h2>`;
   const zoneProblems = problems ? zoneProblemsSection(problems, zones) : '';
   const name = zoneNamer(zones);
+  // A GitLab project's Setup section sends the operator here for its fixes: no link back (#976).
+  const github = zones.filter((z) => forgeKind(z) === 'github');
   // One doctor drop button per project, as a list under its explanation.
   const drops = zones
     .map(
@@ -2570,7 +2573,7 @@ export function renderDoctor(
         `<li><button data-doctor="/api/control/doctor/drop" data-body="${escapeHtml(JSON.stringify({ zone: z.id }))}">Doctor drop: ${name(z.id)}</button></li>`,
     )
     .join('');
-  const controls = `<p><button data-doctor="/api/control/doctor">Run the doctor</button></p><p>A doctor drop proves the Claude token, the clone, services and gates on a stick; it spends one turn of usage.</p>${drops ? `<ul class="doctor-drops">${drops}</ul>` : ''}${zones.length > 0 ? `<p>GitHub setup (token links, the ruleset file, CODEOWNERS): ${zones.map((z) => `<a href="${escapeHtml(githubSetupHref(z.id))}">${name(z.id)}</a>`).join(', ')}</p>` : ''}`;
+  const controls = `<p><button data-doctor="/api/control/doctor">Run the doctor</button></p><p>A doctor drop proves the Claude token, the clone, services and gates on a stick; it spends one turn of usage.</p>${drops ? `<ul class="doctor-drops">${drops}</ul>` : ''}${github.length > 0 ? `<p>GitHub setup (token links, the ruleset file, CODEOWNERS): ${github.map((z) => `<a href="${escapeHtml(githubSetupHref(z.id))}">${name(z.id)}</a>`).join(', ')}</p>` : ''}`;
   if (!run)
     return page(
       `${head}<p>No doctor run has finished yet. Run one here or with <code>jumpmaster ctl doctor</code>.</p>${controls}${zoneProblems}${DOCTOR_SCRIPT}`,

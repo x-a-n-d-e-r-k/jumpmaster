@@ -23,6 +23,7 @@ import { STARTER_WARNING } from '../config.js';
 import { type CrewIssue, getCrewIssue, insertCrewIssue, setCrewIssue } from '../crew/store.js';
 import type { Drop, StoredEvent, UsageWindowRow, WorkItem } from '../db/repo.js';
 import { insertDrop, setKilled, updateDrop, upsertDropZone, upsertWorkItem } from '../db/repo.js';
+import { actionFor } from '../doctor/actions.js';
 import type { CrewProposalStanding, GoalChange, GoalChangeWithStanding } from '../goal-change.js';
 import type { GoalRow } from '../goals.js';
 import { forgetSubmitKey, submitKey } from '../intake.js';
@@ -4011,5 +4012,49 @@ describe('every chrome page (#628)', () => {
     expect(n).toBeGreaterThan(0);
     for (const url of ['/', '/chat', '/system'])
       expect(badge((await h.view(url)).body), url).toContain(`>${n}<`);
+  });
+});
+
+describe('renderDoctor for a GitLab project (#976)', () => {
+  test('a failing forge.branch-rules links into the project on GitLab, never to GitHub or back to Setup', () => {
+    const GL = 'https://gitlab.example.com';
+    const gl = makeZone({ id: 'gl', repo: 'acme/demo', forge: 'gitlab', gitlab: { baseUrl: GL } });
+    const gh = makeZone({ id: 'main', repo: 'octo/demo' });
+    const pages = { zones: true, settings: true, credentials: true };
+    const check = (zone: DropZoneConfig) => {
+      const c = {
+        id: 'forge.branch-rules',
+        zoneId: zone.id,
+        status: 'fail' as const,
+        summary: 's',
+      };
+      const action = actionFor(c, { zone, pages });
+      return action ? { ...c, action } : c;
+    };
+    const html = renderDoctor({ id: 1, finishedAt: 't', checks: [check(gl), check(gh)] }, [gl, gh]);
+    const rows = [...html.matchAll(/<tr class="fail">([\s\S]*?)<\/tr>/g)].map(
+      (m) => m[1] as string,
+    );
+    const glRow = rows.find((r) => r.includes('data-focus-zone="gl"')) ?? '';
+    expect(glRow).toContain(
+      `<a href="${GL}/acme/demo/-/settings/repository#js-protected-branches-settings"`,
+    );
+    const links = (text: string) =>
+      [...text.matchAll(/<a href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/g)].map((m) => ({
+        href: m[1] as string,
+        text: m[2] as string,
+      }));
+    for (const l of links(glRow)) {
+      expect(l.text).not.toMatch(/GitHub|ruleset/i);
+      expect(l.href).not.toMatch(/github\.com/);
+    }
+    // No link anywhere on the page leads the GitLab project back to its Setup section.
+    expect(html).not.toContain('href="/projects/gl/setup#github"');
+    // The GitHub project's row and Setup link are as they were.
+    const ghRow = rows.find((r) => r.includes('data-focus-zone="main"')) ?? '';
+    expect(ghRow).toContain(
+      '<a href="/projects/main/setup#github">Get the ruleset file for main</a>',
+    );
+    expect(html).toContain('href="/projects/main/setup#github"');
   });
 });

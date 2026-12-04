@@ -1,5 +1,7 @@
-import { describe, expect, test } from 'vitest';
+import nock from 'nock';
+import { afterAll, afterEach, beforeAll, describe, expect, test } from 'vitest';
 import { secretList } from '../config.js';
+import { GitLabForge } from '../forge/gitlab.js';
 import { serverScrubSet } from '../forge/scrub-set.js';
 import { zoneGuidance } from '../github/guidance.js';
 import {
@@ -9,8 +11,11 @@ import {
   REVIEWER_TOKEN,
   world,
 } from '../test/doctorWorld.js';
+import { ACCESS, type FakeGitLab, fakeGitLab } from '../test/fake-gitlab.js';
 import { FORGE_WRITES } from '../test/fakes.js';
 import { makeZone } from '../test/fixtures.js';
+import { fingerprintOf } from '../vault/vault.js';
+import type { DoctorCheck } from './checks.js';
 import { DoctorBusyError, latestDoctorRun, runDoctor, summarize } from './run.js';
 
 describe('runDoctor', () => {
@@ -173,5 +178,104 @@ describe('actions on a run (Task 8)', () => {
     }[];
     for (const text of [JSON.stringify(run), ...stored.map((s) => s.r)])
       for (const secret of secretList(w.config.secrets)) expect(text).not.toContain(secret);
+  });
+});
+
+describe('a GitLab zone in a run (#976)', () => {
+  const GL = 'https://gitlab.example.com';
+  const PATH = 'acme/demo';
+  // Made-up tokens, built at run time so no token-shaped literal sits in the tracked file.
+  const glpat = (c: string) => ['glpat', c.repeat(20)].join('-');
+  const A_TOKEN = glpat('A');
+  const R_TOKEN = glpat('R');
+  let gl: FakeGitLab | undefined;
+
+  beforeAll(() => nock.disableNetConnect());
+  afterEach(() => {
+    gl?.stop();
+    gl = undefined;
+    nock.cleanAll();
+  });
+  afterAll(() => nock.enableNetConnect());
+
+  test('its fails carry GitLab links, and only the GitHub zone has its guidance read', async () => {
+    const w = world();
+    // The GitHub zone `main`: no rules, so forge.branch-rules fails and wants its guidance.
+    w.f.state.rules = { author: { kind: 'none' }, reviewer: { kind: 'none' } };
+    const glZone = makeZone({
+      ...w.zone,
+      id: 'gl',
+      repo: PATH,
+      forge: 'gitlab',
+      gitlab: { baseUrl: GL },
+      ciRequired: true,
+      egress: { mode: 'enforce', allow: ['gitlab.example.com'] },
+    });
+    w.config.dropZones = [w.zone, glZone];
+    gl = fakeGitLab({
+      baseUrl: GL,
+      project: {
+        id: 7,
+        path: PATH,
+        visibility: 'private',
+        onlyAllowMergeIfPipelineSucceeds: false,
+      },
+    });
+    for (const [username, token] of [
+      ['jm-author', A_TOKEN],
+      ['jm-reviewer', R_TOKEN],
+    ] as const)
+      gl.addUser({ username, token, accessLevel: ACCESS.developer, scopes: ['api'] });
+    // No .gitlab-ci.yml, no protected branch, Pipelines must succeed off.
+    gl.seedCommit({ branch: 'main', message: 'init', files: { 'README.md': 'hi\n' } });
+    const github = w.deps.forges;
+    w.deps.forges = (zoneId) =>
+      zoneId === 'gl'
+        ? {
+            author: new GitLabForge(GL, PATH, A_TOKEN),
+            reviewer: new GitLabForge(GL, PATH, R_TOKEN),
+          }
+        : github(zoneId);
+    const asked: string[] = [];
+    w.deps.guidance = async (zoneId) => {
+      asked.push(zoneId);
+      return zoneGuidance(
+        w.zone,
+        { defaultBranch: 'main', ciJobs: [], ownerType: 'User', visibility: 'public' },
+        { reviewer: 'jm-reviewer' },
+      );
+    };
+    const run = await runDoctor(w.deps);
+    const of = (zoneId: string, id: string) =>
+      run.checks.find((c) => c.zoneId === zoneId && c.id === id);
+    for (const id of ['forge.ci', 'forge.branch-rules']) {
+      const c = of('gl', id);
+      expect([id, c?.status]).not.toEqual([id, 'pass']);
+      expect(c?.action?.href.startsWith(`${GL}/${PATH}/-/`)).toBe(true);
+    }
+    const stored = w.db
+      .prepare('SELECT results_json AS r FROM doctor_runs ORDER BY id DESC LIMIT 1')
+      .get() as { r: string };
+    const storedChecks = JSON.parse(stored.r) as DoctorCheck[];
+    const glActions = [...run.checks, ...storedChecks]
+      .filter((c) => c.zoneId === 'gl' && c.action)
+      .map((c) => c.action);
+    expect(glActions.length).toBeGreaterThan(1);
+    const text = JSON.stringify(glActions);
+    const named = ['forge.branch-rules', 'forge.codeowners', 'forge.ci', 'zone.ready-label'];
+    const fixes = [...run.checks, ...storedChecks].filter(
+      (c) => c.zoneId === 'gl' && named.includes(c.id) && c.action,
+    );
+    expect(fixes.length).toBeGreaterThanOrEqual(4);
+    expect(JSON.stringify(fixes.map((c) => c.action))).not.toMatch(
+      /github\.com|setup#github|GitHub|ruleset/,
+    );
+    for (const t of [A_TOKEN, R_TOKEN, fingerprintOf(A_TOKEN), fingerprintOf(R_TOKEN)])
+      expect(text).not.toContain(t);
+    // No guidance read for the GitLab zone; the GitHub zone's still happens (once, shared).
+    expect(asked).toEqual(['main']);
+    expect(of('main', 'forge.branch-rules')?.action?.artifact).toBeDefined();
+    // Never gitlab.com: every request went to the fake on the zone's own host.
+    expect(gl.requests.length).toBeGreaterThan(0);
   });
 });

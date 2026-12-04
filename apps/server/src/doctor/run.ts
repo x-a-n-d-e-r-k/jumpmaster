@@ -2,6 +2,7 @@ import { lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { redact } from '@jumpmaster/protocol';
 import type { Db } from '../db/open.js';
+import { forgeKind } from '../forge/kind.js';
 import type { ZoneGuidance } from '../github/guidance.js';
 import { redactionList } from '../scrub.js';
 import { APP_ENTRY_DIR } from '../vault/github-app-entries.js';
@@ -81,7 +82,11 @@ async function withActions(d: DoctorDeps, checks: DoctorCheck[]): Promise<Doctor
     checks.map(async (c) => {
       if (c.status === 'pass' || c.status === 'skip') return c;
       const zone = c.zoneId ? d.config.dropZones.find((z) => z.id === c.zoneId) : undefined;
-      const g = zone && NEEDS_GUIDANCE.has(c.id) ? await guidanceOf(zone.id) : undefined;
+      // A GitLab zone's links need no GitHub files: its guidance read could only fail (#976).
+      const g =
+        zone && forgeKind(zone) === 'github' && NEEDS_GUIDANCE.has(c.id)
+          ? await guidanceOf(zone.id)
+          : undefined;
       const action = actionFor(c, {
         pages,
         ...(zone ? { zone } : {}),

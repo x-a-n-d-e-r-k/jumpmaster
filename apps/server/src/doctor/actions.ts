@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import type { DropZoneConfig } from '../config.js';
+import { forgeKind, isHttpsOrigin } from '../forge/kind.js';
 import {
   PAT_EXPIRATION_DAYS,
   patTemplateUrl,
@@ -111,6 +112,45 @@ const githubPage = (ctx: ActionCtx, what: string): Action | undefined =>
 
 type Rule = (check: DoctorCheck, ctx: ActionCtx) => Action | undefined;
 
+/**
+ * A page of a GitLab zone's project (#976), built only from its stored `gitlab.baseUrl` (an https
+ * origin) and project path: never github.com, never the Setup section (which sends the operator
+ * here), never a query. Undefined when the zone has no https base URL to build it on.
+ */
+export function gitlabProjectPage(zone: DropZoneConfig, page: string): string | undefined {
+  const base = zone.gitlab?.baseUrl;
+  if (typeof base !== 'string' || !isHttpsOrigin(base)) return undefined;
+  const path = zone.repo.split('/').map(encodeURIComponent).join('/');
+  return `${new URL(base).origin}/${path}/${page}`;
+}
+
+/** The GitLab project page that fixes each GitHub-worded check, with the label that names it. */
+const GITLAB_PAGES: Record<string, { label: string; page: string }> = {
+  'forge.branch-rules': {
+    label: 'Open the protected branches on GitLab',
+    page: '-/settings/repository#js-protected-branches-settings',
+  },
+  'forge.codeowners': {
+    label: 'Open the repository files on GitLab (CODEOWNERS)',
+    page: '-/tree/HEAD',
+  },
+  'forge.ci': {
+    label: 'Open the merge request settings on GitLab (Pipelines must succeed)',
+    page: '-/settings/merge_requests',
+  },
+  'zone.ready-label': { label: 'Open the labels on GitLab', page: '-/labels' },
+};
+
+/**
+ * For a GitLab zone, the check's GitLab project page. A zone with no https base URL (which config
+ * refuses) gets no link: the runbook is on github.com, and the GitHub rules would loop to Setup.
+ */
+const gitlabAction = (check: DoctorCheck, zone: DropZoneConfig): Action | undefined => {
+  const target = GITLAB_PAGES[check.id];
+  const href = target && gitlabProjectPage(zone, target.page);
+  return target && href ? { kind: 'forge', label: target.label, href } : undefined;
+};
+
 const TABLE: Record<string, Rule> = {
   'config.listen': settings(SYSTEM_SERVER_HREF, 'Open System, Server'),
   'server.public-url': settings(SYSTEM_OTHER_MACHINES_HREF, 'Open System, Server, Other machines'),
@@ -216,6 +256,8 @@ export const ACTION_IDS = Object.keys(TABLE);
 /** The action for a fail or a warn; a pass or a skip has none. */
 export function actionFor(check: DoctorCheck, ctx: ActionCtx): Action | undefined {
   if (check.status === 'pass' || check.status === 'skip') return undefined;
+  if (ctx.zone && forgeKind(ctx.zone) === 'gitlab' && check.id in GITLAB_PAGES)
+    return gitlabAction(check, ctx.zone);
   const rule = TABLE[check.id];
   return rule ? rule(check, ctx) : docs(check);
 }
