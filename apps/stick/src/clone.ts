@@ -27,6 +27,13 @@ import { MIRROR_MOUNT, REMOVE_TIMEOUT_MS } from './volumes.js';
 export const TROOPER_CLONE_LABEL = 'org.jumpmaster.trooper.clone';
 export const TROOPER_CLONE_VERSION = '1';
 
+/**
+ * Every trooper image whose git trusts a grant's `caCert` for the zone's GitLab origin (#947)
+ * carries it. With the clone label it lets the stick advertise `gitlab-ca-v1` (#930).
+ */
+export const TROOPER_CA_LABEL = 'org.jumpmaster.trooper.ca';
+export const TROOPER_CA_VERSION = '1';
+
 export const cloneNetwork = (dropId: string, epoch: number) => `jm-clone-${dropId}-${epoch}`;
 export const cloneContainer = (dropId: string, epoch: number) =>
   `jumpmaster-clone-${dropId}-${epoch}`;

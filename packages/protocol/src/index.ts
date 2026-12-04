@@ -72,6 +72,7 @@ export const STICK_CAPABILITIES = [
   'egress-ports-v1',
   'egress-private-v1',
   'egress-v1',
+  'gitlab-ca-v1',
   'image-verify-v1',
   'push-v1',
   'upgrade-v1',
