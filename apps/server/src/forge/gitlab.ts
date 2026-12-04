@@ -115,12 +115,19 @@
 //     result `none`.
 //   - The required check and the names (#885): `getBranchRules` maps "Pipelines must succeed" to
 //     the one required check `pipeline` (PIPELINE_CHECK), so the operator names no job anywhere.
-//     `checksFor` puts `pipeline` in `names` whenever at least one pipeline ran on the commit
-//     (jobless ones included), and the result's `state` (every pipeline's jobs, jobless pipelines'
-//     own status and the external statuses) says whether it passed. So a green pipeline with jobs
-//     of any name satisfies the required check; no pipeline leaves it missing (the flow waits,
-//     then parks "no CI result: missing pipeline"); a pending or failed one is named but not
-//     `success`. An external status named `pipeline` still counts in `state` and `failed` but
+//     `checksFor` puts `pipeline` in `names` whenever at least one pipeline that was not skipped
+//     ran on the commit (jobless ones included), and the result's `state` (every pipeline's jobs,
+//     jobless pipelines' own status and the external statuses) says whether it passed. So a green
+//     pipeline with jobs of any name satisfies the required check; no pipeline leaves it missing
+//     (the flow waits, then parks "no CI result: missing pipeline"); a pending or failed one is
+//     named but not `success`.
+//   - A skipped pipeline (#980) never satisfies the required check: one whose own status is
+//     `skipped`, or whose current jobs are all `skipped` (a `[skip ci]` commit, say), does not
+//     name `pipeline` (nor does a job of that name in it), so the flow waits and then parks "no CI
+//     result: missing pipeline", whatever the project's `allow_merge_on_skipped_pipeline`
+//     ("Skipped pipelines are considered successful") says: the adapter does not read it. A
+//     pipeline with one job that ran and the rest `skipped` (a `deploy` skipped by rules) is not
+//     skipped, and a skipped pipeline beside one that ran leaves `pipeline` named by that one. An external status named `pipeline` still counts in `state` and `failed` but
 //     never puts the name in `names`: only a GitLab pipeline does. `failed`, `queued` and
 //     `rerunFailedChecks` keep naming real jobs and statuses.
 //   - Then the commit's external statuses (`GET repository/commits/:sha/statuses`, newest per
@@ -1182,14 +1189,14 @@ export class GitLabForge implements Forge {
    */
   private async pipelineJobs(
     sha: string,
-  ): Promise<{ pipeline: RawPipeline; jobs: RawJob[]; jobless: boolean }[]> {
+  ): Promise<{ pipeline: RawPipeline; jobs: RawJob[]; jobless: boolean; skipped: boolean }[]> {
     const pipelines = await this.list<RawPipeline>('listing pipelines', '/pipelines', {
       sha,
       order_by: 'id',
       sort: 'desc',
     });
     const seen = new Set<string>();
-    const out: { pipeline: RawPipeline; jobs: RawJob[]; jobless: boolean }[] = [];
+    const out: { pipeline: RawPipeline; jobs: RawJob[]; jobless: boolean; skipped: boolean }[] = [];
     for (const pipeline of pipelines) {
       const current = await this.list<RawJob>(
         `listing the jobs of pipeline ${pipeline.id}`,
@@ -1197,7 +1204,11 @@ export class GitLabForge implements Forge {
       );
       const jobs = current.filter((j) => !seen.has(j.name));
       for (const j of jobs) seen.add(j.name);
-      out.push({ pipeline, jobs, jobless: current.length === 0 });
+      // Skipped (#980): the pipeline ran nothing, by its own status or every current job's.
+      const skipped =
+        pipeline.status === 'skipped' ||
+        (current.length > 0 && current.every((j) => j.status === 'skipped'));
+      out.push({ pipeline, jobs, jobless: current.length === 0, skipped });
     }
     return out;
   }
@@ -1214,12 +1225,14 @@ export class GitLabForge implements Forge {
     const jobNames = new Set(jobs.map((j) => j.name));
     // Real GitLab lists CI jobs among a commit's statuses too: a job's name is counted once.
     const external = statuses.filter((s) => !jobNames.has(s.name));
-    // The required check `pipeline` (Pipelines must succeed, `getBranchRules`) is named once any
-    // pipeline runs on `sha`; `state` says whether it passed. An external status never names it.
+    // The required check `pipeline` (Pipelines must succeed, `getBranchRules`) is named once a
+    // pipeline that was not skipped runs on `sha` (#980); `state` says whether it passed. Neither
+    // an external status nor a job named `pipeline` names it by itself.
+    const ran = pipelines.some((p) => !p.skipped);
     const names = [
       ...new Set([
-        ...(pipelines.length > 0 ? [PIPELINE_CHECK] : []),
-        ...jobs.map((j) => j.name),
+        ...(ran ? [PIPELINE_CHECK] : []),
+        ...jobs.map((j) => j.name).filter((n) => ran || n !== PIPELINE_CHECK),
         ...external.map((s) => s.name).filter((n) => n !== PIPELINE_CHECK),
       ]),
     ];

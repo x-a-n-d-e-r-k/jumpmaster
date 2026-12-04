@@ -570,11 +570,15 @@ describe('checksPass on GitLab reads (#885)', () => {
     expect(checksPass(zone, r.requiredChecks, r.checks)).toBe(true);
   });
 
-  test.each(['none', 'running', 'failed', 'jobless-failed'] as const)(
-    'a GitLab head with pipeline %s does not pass',
-    async (c) => {
-      const r = await gitlabPipelineReads(c);
-      expect(checksPass(zone, r.requiredChecks, r.checks)).toBe(false);
-    },
-  );
+  test.each([
+    'none',
+    'running',
+    'failed',
+    'jobless-failed',
+    'skipped',
+    'all-jobs-skipped',
+  ] as const)('a GitLab head with pipeline %s does not pass', async (c) => {
+    const r = await gitlabPipelineReads(c);
+    expect(checksPass(zone, r.requiredChecks, r.checks)).toBe(false);
+  });
 });

@@ -9,7 +9,14 @@ const GITLAB = 'https://gitlab.example.com';
 // A made-up token, built at run time so no token-shaped literal sits in the tracked file.
 const TOKEN = ['glpat', 'P'.repeat(20)].join('-');
 
-export type GitLabPipelineCase = 'green' | 'none' | 'running' | 'failed' | 'jobless-failed';
+export type GitLabPipelineCase =
+  | 'green'
+  | 'none'
+  | 'running'
+  | 'failed'
+  | 'jobless-failed'
+  | 'skipped'
+  | 'all-jobs-skipped';
 
 export async function gitlabPipelineReads(
   c: GitLabPipelineCase,
@@ -29,6 +36,15 @@ export async function gitlabPipelineReads(
     const sha = gl.seedCommit({ branch: 'main', files: { a: '1' }, message: 'a' });
     const job = { green: 'success', running: 'running', failed: 'failed' } as const;
     if (c === 'jobless-failed') gl.seedPipeline({ sha, jobs: [], status: 'failed' });
+    else if (c === 'skipped') gl.seedPipeline({ sha, jobs: [], status: 'skipped' });
+    else if (c === 'all-jobs-skipped')
+      gl.seedPipeline({
+        sha,
+        jobs: [
+          { name: 'build', status: 'skipped' },
+          { name: 'test', status: 'skipped' },
+        ],
+      });
     else if (c !== 'none')
       gl.seedPipeline({
         sha,
