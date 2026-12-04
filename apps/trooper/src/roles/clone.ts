@@ -1,4 +1,12 @@
-import { closeSync, lstatSync, openSync, readdirSync, readlinkSync, readSync } from 'node:fs';
+import {
+  closeSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readlinkSync,
+  readSync,
+  type Stats,
+} from 'node:fs';
 import { join, relative } from 'node:path';
 import type { Readable } from 'node:stream';
 import {
@@ -74,7 +82,14 @@ const CHUNK = 1024 * 1024;
 /** True when the regular file at `path` holds any of `needles`, read in `chunk`-byte pieces. */
 function fileHolds(path: string, needles: Buffer[], chunk: number): boolean {
   const longest = Math.max(...needles.map((b) => b.length));
-  const fd = openSync(path, 'r');
+  let fd: number;
+  try {
+    fd = openSync(path, 'r');
+  } catch (e) {
+    // Gone since its listing (a lock file): it holds nothing now.
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw e;
+  }
   try {
     // Keep the last `longest - 1` bytes of each piece, so a needle split across two is found.
     let carry = Buffer.alloc(0);
@@ -101,10 +116,12 @@ export function mirrorHolds(root: string, needles: string[], chunk = CHUNK): boo
   if (wanted.length === 0) return false;
   const bytes = wanted.map((s) => Buffer.from(s));
   const walk = (dir: string): boolean => {
-    for (const name of readdirSync(dir)) {
+    for (const name of readdirOrEmpty(dir)) {
       const path = join(dir, name);
       if (wanted.some((s) => relative(root, path).includes(s))) return true;
-      const st = lstatSync(path);
+      // Gone since the listing (a lock file): it holds nothing now.
+      const st = lstatOrNull(path);
+      if (st === null) continue;
       if (st.isDirectory()) {
         if (walk(path)) return true;
       } else if (st.isSymbolicLink()) {
@@ -118,14 +135,44 @@ export function mirrorHolds(root: string, needles: string[], chunk = CHUNK): boo
   return walk(root);
 }
 
+/**
+ * Config for the clone's fetch: no `gc --auto` or `maintenance --auto` after it. A newer git runs
+ * them detached once a fetch ends; they write and remove lock files (and may repack) under the
+ * mirror while the role measures and scans it, which made the size and the scan race them.
+ */
+export const NO_AUTO_MAINTENANCE: readonly [string, string][] = [
+  ['maintenance.auto', 'false'],
+  ['gc.auto', '0'],
+];
+
+/** `lstat`, or null when the entry went away between its listing and now. */
+function lstatOrNull(path: string): Stats | null {
+  try {
+    return lstatSync(path);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw e;
+  }
+}
+
+/** `readdir`, or empty when the directory went away between its listing and now. */
+function readdirOrEmpty(dir: string): string[] {
+  try {
+    return readdirSync(dir);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw e;
+  }
+}
+
 /** The total size of the regular files under `root`, never following a link. */
 function treeBytes(root: string): number {
   let total = 0;
-  for (const name of readdirSync(root)) {
+  for (const name of readdirOrEmpty(root)) {
     const path = join(root, name);
-    const st = lstatSync(path);
-    if (st.isDirectory()) total += treeBytes(path);
-    else if (st.isFile()) total += st.size;
+    const st = lstatOrNull(path);
+    if (st?.isDirectory()) total += treeBytes(path);
+    else if (st?.isFile()) total += st.size;
   }
   return total;
 }
@@ -202,7 +249,7 @@ export async function runClone(_payload: ClonePayload, deps: CloneDeps): Promise
           {
             ...(grant.username !== undefined ? { username: grant.username } : {}),
             refuseRedirects: true,
-            ...(ca ? { extraConfig: ca.config } : {}),
+            extraConfig: [...NO_AUTO_MAINTENANCE, ...(ca ? ca.config : [])],
             ...(maxBytes !== undefined ? { maxBytes } : {}),
           },
         );

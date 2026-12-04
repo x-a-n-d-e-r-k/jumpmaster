@@ -25,7 +25,14 @@ import {
 } from '@jumpmaster/protocol';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'vitest';
 import { initBare, mirrorFetch, setSpawn, setSystemCaBundle, setWorkRoot } from '../git.js';
-import { CLONE_MIRROR_DIR, type CloneDeps, cloneMaxBytes, mirrorHolds, runClone } from './clone.js';
+import {
+  CLONE_MIRROR_DIR,
+  type CloneDeps,
+  cloneMaxBytes,
+  mirrorHolds,
+  NO_AUTO_MAINTENANCE,
+  runClone,
+} from './clone.js';
 
 const TOKEN = 'dtok-Zx9plain0123456789ab';
 const USER = 'gitlab+deploy-token-7';
@@ -193,7 +200,12 @@ describe('the recorded fetch for a GitLab forge', () => {
       expect(c.env.GIT_CONFIG_VALUE_0).toBe(`AUTHORIZATION: basic ${b64(`${as}:${TOKEN}`)}`);
       expect(c.env.GIT_CONFIG_KEY_1).toBe('http.followRedirects');
       expect(c.env.GIT_CONFIG_VALUE_1).toBe('false');
-      expect(c.env.GIT_CONFIG_COUNT).toBe('2');
+      // No background maintenance after the fetch (`NO_AUTO_MAINTENANCE`).
+      expect(c.env.GIT_CONFIG_KEY_2).toBe('maintenance.auto');
+      expect(c.env.GIT_CONFIG_VALUE_2).toBe('false');
+      expect(c.env.GIT_CONFIG_KEY_3).toBe('gc.auto');
+      expect(c.env.GIT_CONFIG_VALUE_3).toBe('0');
+      expect(c.env.GIT_CONFIG_COUNT).toBe('4');
       expect(c.argv).toContain('https://git.example.internal:8443/group/project.git');
       expect(c.argv).toContain('+refs/heads/*:refs/heads/*');
       expect(c.argv).toContain('core.hooksPath=/dev/null');
@@ -316,7 +328,9 @@ describe('a grant with caCert (#947)', () => {
 
   type Seen = { config?: [string, string][]; body?: string; dirMode?: number; fileMode?: number };
   const watchFetch = (seen: Seen) => (opts: Parameters<typeof mirrorFetch>[4]) => {
-    seen.config = opts?.extraConfig;
+    // Only the CA entries: the role always adds `NO_AUTO_MAINTENANCE` (tested on its own).
+    const ca = opts?.extraConfig?.filter(([k]) => k.endsWith('.sslCAInfo'));
+    seen.config = ca?.length ? ca : undefined;
     const file = opts?.extraConfig?.find(([k]) => k === KEY)?.[1];
     if (!file) return;
     seen.body = readFileSync(file, 'utf8');
@@ -420,6 +434,22 @@ describe("the size limit: the plan's maxBytes, from the container's env (#972)",
       reason: cloneTooLarge(size - 1),
       retryable: false,
     });
+  });
+
+  test('the mirror fetch starts no background maintenance that could change the mirror after it', async () => {
+    // A newer git runs `maintenance --auto` detached after a fetch: it writes and removes
+    // `objects/maintenance.lock` (and may repack) while the role measures and scans the mirror.
+    const seen: ([string, string][] | undefined)[] = [];
+    await run({ onFetch: (o) => void seen.push(o?.extraConfig) });
+    await run({
+      grant: grant({ caCert: undefined }),
+      onFetch: (o) => void seen.push(o?.extraConfig),
+    });
+    for (const c of seen) {
+      expect(c).toEqual(expect.arrayContaining([...NO_AUTO_MAINTENANCE]));
+      expect(new Map(c).get('maintenance.auto')).toBe('false');
+      expect(new Map(c).get('gc.auto')).toBe('0');
+    }
   });
 
   test('the role passes the limit to the mirror fetch, and none without it', async () => {
