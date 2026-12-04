@@ -60,7 +60,14 @@ import type { AppEntryRead } from '../vault/github-app-entries.js';
 import type { ResolvedApps } from '../vault/resolution.js';
 import { fingerprintOf, openVault } from '../vault/vault.js';
 import { parseProjectRef } from '../zones/project-ref.js';
-import { type ControlDeps, registerControlRoutes, removalNote } from './control.js';
+import {
+  type ControlDeps,
+  egressOffAdoptError,
+  registerControlRoutes,
+  removalNote,
+  repoTakenError,
+  zoneIdTakenError,
+} from './control.js';
 import { guidanceFor, recommendFor } from './github.js';
 
 const TOKEN = 'o'.repeat(32);
@@ -2288,6 +2295,24 @@ describe('detect and zone add routes', () => {
     expect(r2.statusCode, r2.body).toBe(200);
     expect(s2.current().dropZones[0]).toMatchObject({ id: 'x', egress: { mode: 'off' } });
     expect(seen.calls).toEqual([]);
+  });
+
+  test("POST /api/control/zones's two 409s: the API keeps its words, built by the exported builders a page converts (#969)", async () => {
+    zoneApp();
+    expect((await post('/api/control/zones', { zone: { repo: 'octo/demo' } })).statusCode).toBe(
+      200,
+    );
+    const repo = await post('/api/control/zones', { zone: { repo: 'octo/demo', id: 'two' } });
+    expect(repo.statusCode).toBe(409);
+    expect(repo.json()).toEqual({ error: repoTakenError('octo/demo', 'demo') });
+    expect(repo.json().error).toBe('octo/demo is already zone demo: a repository has one zone');
+    const id = await post('/api/control/zones', { zone: { repo: 'octo/other', id: 'demo' } });
+    expect(id.statusCode).toBe(409);
+    expect(id.json()).toEqual({ error: zoneIdTakenError('demo') });
+    expect(id.json().error).toBe('zone demo exists: pick another id');
+    expect(egressOffAdoptError('b')).toBe(
+      'egress is off for zone b: set it to monitor or enforce first, so the allow list is used',
+    );
   });
 
   test('adding a zone whose repo is already in another zone is refused, and an id with history is refused without resume', async () => {

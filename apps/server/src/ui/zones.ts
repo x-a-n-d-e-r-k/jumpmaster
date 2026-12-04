@@ -174,7 +174,7 @@ const STOP_SCRIPT = `${ISSUES_SCRIPT}for (const b of document.querySelectorAll('
   // 200: removed now; 202: stopping, removed by the server once drained.
   if (r.status === 200) { location.href = ${scriptJson(PROJECTS_HREF)}; return; }
   if (r.status === 202) { location.reload(); return; }
-  document.getElementById('stop-out').textContent = b.dataset.name + ': ' + (j.error || jmIssuesText(j.issues) || ('refused (' + r.status + ')'));
+  document.getElementById('stop-out').textContent = b.dataset.name + ': ' + ((j.error && projectWords(j.error)) || jmIssuesText(j.issues) || ('refused (' + r.status + ')'));
 });`;
 
 const FORBIDDEN_NOTE = 'set with <code>jumpmaster ctl</code> or in the config file';
@@ -221,7 +221,7 @@ for (const b of document.querySelectorAll('button.mode')) b.addEventListener('cl
   const r = await jmFetch('/api/control/zones/' + encodeURIComponent(b.dataset.zone), { mode: b.dataset.mode });
   if (r.ok) { location.reload(); return; }
   const j = await r.json().catch(() => ({}));
-  document.getElementById('mode-out').textContent = b.dataset.name + ': ' + (j.error || ('refused (' + r.status + ')'));
+  document.getElementById('mode-out').textContent = b.dataset.name + ': ' + ((j.error && projectWords(j.error)) || ('refused (' + r.status + ')'));
 });
 </script>`,
   );
@@ -287,7 +287,7 @@ document.getElementById('setup-jump').addEventListener('change', (e) => { locati
  * schema's issues beside their fields; and the Danger zone's typed-name guard. A guarded change
  * goes to the confirmation page with the form untouched.
  */
-function setupScript(o: {
+export function setupScript(o: {
   revision: number;
   index: number;
   id: string;
@@ -377,7 +377,7 @@ async function save() {
   if (r.status === 409 && j.conflict) { out.textContent = 'The config changed since this page was drawn: reload it and make the change again.'; return; }
   if (r.status === 403 && j.sessionForbidden) { out.innerHTML = 'Not from the browser: ${FORBIDDEN_NOTE.replaceAll("'", "\\'")}. '; const c = document.createElement('code'); c.textContent = j.sessionForbidden.join(', '); out.append(c); return; }
   if (j.issues) { showIssues(j.issues); return; }
-  out.textContent = j.error || ('Refused (' + r.status + ')');
+  out.textContent = (j.error && projectWords(j.error)) || ('Refused (' + r.status + ')');
 }
 form.addEventListener('input', refresh);
 form.addEventListener('change', refresh);
@@ -406,7 +406,7 @@ if (adopt) adopt.addEventListener('click', async () => {
   const j = await r.json().catch(() => ({}));
   if (r.ok) { location.reload(); return; }
   if (r.status === 409 && j.needsConfirmation) { location.href = j.confirm; return; }
-  said.textContent = j.error || jmIssuesText(j.issues) || ('Refused (' + r.status + ')');
+  said.textContent = (j.error && projectWords(j.error)) || jmIssuesText(j.issues) || ('Refused (' + r.status + ')');
 });
 // Danger zone: Stop managing waits for the repository's exact name.
 const typed = document.getElementById('stop-confirm');
@@ -424,7 +424,7 @@ if (typed && stop) {
     if (r.status === 200) { location.href = ${scriptJson(PROJECTS_HREF)}; return; }
     if (r.status === 202) { location.reload(); return; }
     sync();
-    document.getElementById('stop-out').textContent = REPO + ': ' + (j.error || jmIssuesText(j.issues) || ('refused (' + r.status + ')'));
+    document.getElementById('stop-out').textContent = REPO + ': ' + ((j.error && projectWords(j.error)) || jmIssuesText(j.issues) || ('refused (' + r.status + ')'));
   });
 }
 refresh();
@@ -441,7 +441,7 @@ refresh();
 function backlogSection(id: string, repo: string): string {
   return `<section id="backlog"><h3>Backlog</h3><p>Issues with no Jumpmaster label. Work on it puts the ready label on.</p><p id="backlog-out" role="status">Loading…</p><table><tbody id="backlog-rows"></tbody></table></section>
 <script id="backlog-script">
-(() => {
+${PROJECT_WORDS_FN}(() => {
   const ZONE = ${scriptJson(id)};
   const REPO = ${scriptJson(repo)};
   const base = '/api/control/zones/'+encodeURIComponent(ZONE);
@@ -454,7 +454,7 @@ function backlogSection(id: string, repo: string): string {
     const r = await jmFetch(base+'/queue', { issue: n });
     const j = await r.json().catch(() => ({}));
     if (r.ok) { b.remove(); status.textContent = 'Queued: the next pass picks it up'; return; }
-    status.textContent = j.error || ('Refused ('+r.status+')');
+    status.textContent = (j.error && projectWords(j.error)) || ('Refused ('+r.status+')');
   }
   function row(i) {
     const tr = document.createElement('tr');
@@ -481,7 +481,7 @@ function backlogSection(id: string, repo: string): string {
   (async () => {
     const r = await fetch(base+'/backlog', { headers: { accept: 'application/json' } }).catch(() => undefined);
     const j = r ? await r.json().catch(() => ({})) : {};
-    if (!r || !r.ok) { out.textContent = j.error || ('The backlog could not be read'+(r ? ' ('+r.status+')' : '')); return; }
+    if (!r || !r.ok) { out.textContent = (j.error && projectWords(j.error)) || ('The backlog could not be read'+(r ? ' ('+r.status+')' : '')); return; }
     const issues = j.issues || [];
     out.textContent = issues.length ? '' : 'Nothing in the backlog.';
     for (const i of issues) rows.append(row(i));

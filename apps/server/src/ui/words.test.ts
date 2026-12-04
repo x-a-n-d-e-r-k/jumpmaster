@@ -1,5 +1,6 @@
 import vm from 'node:vm';
 import { describe, expect, test, vi } from 'vitest';
+import { egressOffAdoptError, repoTakenError, zoneIdTakenError } from '../api/control.js';
 import { neededCredentialError } from '../api/secrets.js';
 import { raiseBriefing } from '../briefings.js';
 import { recordCard } from '../chat/cards.js';
@@ -27,7 +28,7 @@ import { CONFIG_ANSWER_FN } from './setting-controls.js';
 import { CREDENTIALS_SCRIPT, HISTORY_SCRIPT, OTHER_MACHINES_SCRIPT } from './settings.js';
 import { fixHtml, projectBody } from './setup.js';
 import { projectWords } from './zone-name.js';
-import { ISSUES_SCRIPT } from './zones.js';
+import { ISSUES_SCRIPT, setupScript } from './zones.js';
 
 export { visibleText };
 
@@ -995,6 +996,97 @@ describe('refusals a page script prints say project', () => {
     expect(text).toContain('Resume brings back its history (paused)');
     expect(text).toContain('Resume old');
     expect(offenders(text), text).toEqual([]);
+  });
+
+  test("the wizard's project step: a repository or id already in use says project (#969)", async () => {
+    const html = projectBody('two-bot', { returnTo: '/r', cancelTo: '/c', done: '/d' });
+    const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/gi)]
+      .map((m) => m[1] as string)
+      .find((s) => s.includes('async function createZone')) as string;
+    expect(script).toBeDefined();
+    const run = async (error: string): Promise<string> => {
+      // Non-vacuous: the API's words say zone.
+      expect(offenders(error)).not.toEqual([]);
+      const els: Record<string, El> = {};
+      const ctx = vm.createContext({
+        document: {
+          getElementById: (id: string) => {
+            els[id] ??= fakeEl();
+            return els[id];
+          },
+          createElement: () => fakeEl(),
+          querySelector: () => fakeEl(),
+          querySelectorAll: () => [],
+        },
+        location: { href: '' },
+        URLSearchParams,
+        JSON,
+        jmFetch: answer(409, { error }),
+      });
+      vm.runInContext(script, ctx);
+      const out = fakeEl();
+      await (ctx.createZone as (...a: unknown[]) => Promise<void>)(
+        { repo: 'octo/demo', id: 'demo' },
+        false,
+        out,
+      );
+      return shown(out);
+    };
+    for (const error of [repoTakenError('octo/demo', 'demo'), zoneIdTakenError('demo')]) {
+      const text = await run(error);
+      expect(text).toContain('demo');
+      expect(offenders(text), text).toEqual([]);
+    }
+    expect(await run(repoTakenError('octo/demo', 'demo'))).toContain(
+      'octo/demo is already project demo: a repository has one project',
+    );
+    expect(await run(zoneIdTakenError('demo'))).toContain('project demo exists: pick another id');
+    // An id or repository named zone is shown as it is.
+    expect(await run(repoTakenError('octo/zone', 'zone'))).toContain(
+      'octo/zone is already project zone: a repository has one project',
+    );
+    expect(await run(zoneIdTakenError('zone'))).toContain('project zone exists: pick another id');
+  });
+
+  test("a project's Setup page, Adopt with egress off: the refusal says project (#969)", async () => {
+    const run = async (id: string): Promise<string> => {
+      const error = egressOffAdoptError(id);
+      expect(offenders(error)).not.toEqual([]);
+      const els: Record<string, El> = { 'setup-form': fakeEl({ elements: [] }) };
+      const byId = (k: string) => {
+        els[k] ??= fakeEl();
+        return els[k];
+      };
+      const ctx = vm.createContext({
+        document: {
+          getElementById: byId,
+          createElement: () => fakeEl(),
+          querySelector: () => null,
+          querySelectorAll: (sel: string) =>
+            sel.includes('name=adopt') ? [{ value: 'x.example.com' }] : [],
+        },
+        window: { addEventListener: () => {} },
+        location: { href: '', reload: () => {} },
+        encodeURIComponent,
+        JSON,
+        jmFetch: answer(409, { error }),
+      });
+      vm.runInContext(
+        body(setupScript({ revision: 1, index: 0, id, repo: 'octo/demo', base: '/b' })).replace(
+          /^<script[^>]*>/i,
+          '',
+        ),
+        ctx,
+      );
+      for (const fn of byId('adopt-ticked').listeners.click ?? []) await fn({});
+      return shown(byId('adopt-out'));
+    };
+    const text = await run('demo');
+    expect(text).toContain(
+      'egress is off for project demo: set it to monitor or enforce first, so the allow list is used',
+    );
+    expect(offenders(text), text).toEqual([]);
+    expect(await run('zone')).toContain('egress is off for project zone:');
   });
 
   test("the project Setup form's issues and the stop and adopt lines", () => {
