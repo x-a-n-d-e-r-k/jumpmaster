@@ -905,6 +905,39 @@ describe('edges, through an injected fetch', () => {
     expect(err.message).not.toContain(AGENT);
   });
 
+  // A fetch that rejects as undici does: a TypeError whose cause carries the code and a message.
+  const failing = (code: string) =>
+    (async () => {
+      throw new TypeError('fetch failed', {
+        cause: Object.assign(new Error(`secret-cause-text ${AGENT} for ${code}`), { code }),
+      });
+    }) as unknown as typeof fetch;
+
+  for (const code of ['SELF_SIGNED_CERT_IN_CHAIN', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE'])
+    test(`a fetch failing with ${code} says the TLS certificate is not trusted, and marks it`, async () => {
+      const forge = new GitLabForge(GITLAB, PROJECT.path, AGENT, { fetch: failing(code) });
+      const err = (await forge.getDefaultBranch().catch((e: unknown) => e)) as GitLabForgeError;
+      expect(err).toBeInstanceOf(GitLabForgeError);
+      expect(err.message).toMatch(/failed: TLS certificate not trusted$/);
+      expect(err.tls).toBe(true);
+      expect(err.status).toBe(0);
+      expect(err.message).not.toContain('secret-cause-text');
+      expect(err.message).not.toContain(AGENT);
+      expect(err.cause).toBeUndefined();
+    });
+
+  test('a fetch failing with another code is still a network error, with no TLS marker', async () => {
+    const forge = new GitLabForge(GITLAB, PROJECT.path, AGENT, {
+      fetch: failing('ECONNREFUSED'),
+    });
+    const err = (await forge.getDefaultBranch().catch((e: unknown) => e)) as GitLabForgeError;
+    expect(err).toBeInstanceOf(GitLabForgeError);
+    expect(err.message).toMatch(/failed: network error$/);
+    expect(err.tls).toBe(false);
+    expect(err.message).not.toContain('secret-cause-text');
+    expect(err.cause).toBeUndefined();
+  });
+
   test('a response that is not JSON is an error', async () => {
     const { forge } = stubbed([{ body: '<html>' }]);
     await expect(forge.getDefaultBranch()).rejects.toThrow(/not JSON/);

@@ -11,6 +11,7 @@
 import { createHash } from 'node:crypto';
 import { rootCertificates } from 'node:tls';
 import { Agent, type Dispatcher, fetch as undiciFetch } from 'undici';
+import { tlsCodeOf } from '../reach.js';
 
 /** What the CA's Agent is built from: the system roots and the zone's certificates. */
 export type GitlabCaAgentOptions = { connect: { ca: string[] } };
@@ -81,11 +82,15 @@ function caFetch(caCert: string, deps: GitlabCaDeps): typeof fetch {
 
 /**
  * The error to rethrow, never the original: its message or cause (undici's TLS error included)
- * could quote the bundle. An abort or timeout keeps its name, as callers tell those apart by it.
+ * could quote the bundle. An abort or timeout keeps its name, as callers tell those apart by it. A
+ * TLS failure keeps its innermost cause's `code` (a fixed identifier such as
+ * `SELF_SIGNED_CERT_IN_CHAIN`, never text), so `GitLabForge` can say the certificate is not trusted.
  */
 function scrubbed(e: unknown): Error {
-  const err = new TypeError(FAILED);
+  const err: TypeError & { code?: string } = new TypeError(FAILED);
   if (e instanceof Error && (e.name === 'AbortError' || e.name === 'TimeoutError'))
     err.name = e.name;
+  const tls = tlsCodeOf(e);
+  if (tls !== null) err.code = tls;
   return err;
 }

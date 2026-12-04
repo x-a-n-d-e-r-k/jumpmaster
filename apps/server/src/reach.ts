@@ -76,7 +76,9 @@ export type ReachDeps = {
   timeoutMs?: number;
 };
 
-const TLS_CODE = /^(CERT_|ERR_TLS_|ERR_SSL_|UNABLE_TO_|DEPTH_ZERO_|SELF_SIGNED_|HOSTNAME_MISMATCH)/;
+/** The `code` of a TLS failure: an untrusted, expired or mismatched certificate, or a handshake error. */
+export const TLS_CODE =
+  /^(CERT_|ERR_TLS_|ERR_SSL_|UNABLE_TO_|DEPTH_ZERO_|SELF_SIGNED_|HOSTNAME_MISMATCH)/;
 const DNS_CODES = new Set(['ENOTFOUND', 'EAI_AGAIN', 'EAI_FAIL', 'EAI_NONAME']);
 
 /** The innermost cause of a fetch failure, with its code when it has one. */
@@ -88,6 +90,15 @@ function rootCause(err: unknown): { code?: string; message: string } {
     ...(typeof e?.code === 'string' ? { code: e.code } : {}),
     message: String(e?.message ?? err),
   };
+}
+
+/**
+ * The TLS `code` of a fetch failure's innermost cause, or null when it is not a TLS failure. Only
+ * the code, a fixed identifier, is returned: never the cause's message.
+ */
+export function tlsCodeOf(err: unknown): string | null {
+  const { code } = rootCause(err);
+  return code !== undefined && TLS_CODE.test(code) ? code : null;
 }
 
 /**
