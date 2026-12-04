@@ -188,6 +188,12 @@ describe("a crew issue never copies Command's ruling note (#893)", () => {
       'soft hyphens and full-width letters',
       'tell the plat\u00ADform \uFF54\uFF45\uFF41\uFF4D before the March move',
     ],
+    ['a bidi isolate', 'tell the pla\u2066tform team before the March move'],
+    ['a variation selector', 'tell the platform\uFE0F team before the March move'],
+    ['an Arabic letter mark', 'tell the plat\u061Cform team before the March move'],
+    ['a tag character', 'tell the pla\u{E0061}tform team before the March move'],
+    ['a Mongolian variation selector', 'tell the pla\u180Btform team before the March move'],
+    ['a Hangul filler', 'tell the pla\u3164tform team before the March move'],
   ])('evasion by %s is still refused', (_, line) => {
     const n = rule(NOTE);
     const r = fileOne(withLine(line));
@@ -261,6 +267,11 @@ describe("a crew issue never copies Command's ruling note (#893)", () => {
       'platform',
       'team',
     ]);
+    expect(
+      noteWords(
+        'tell\u2066 the platform\uFE0F te\u061Cam be\u{E0061}fore the\u180B Ma\u3164rch move',
+      ),
+    ).toEqual(noteWords('tell the platform team before the March move'));
   });
 });
 

@@ -172,13 +172,18 @@ export const NOTE_MIN_WORDS = 3;
 /** How many of the zone's latest non-empty ruling notes are checked. */
 export const NOTE_WINDOW = 50;
 
-/** Characters that render as nothing: zero-width spaces and joiners, the soft hyphen, the BOM. */
-const INVISIBLE = /[\u00AD\u034F\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\uFEFF]/g;
+/**
+ * Characters that render as nothing: every Unicode default-ignorable code point (zero-width
+ * spaces and joiners, the soft hyphen, the BOM, bidi controls and isolates, variation
+ * selectors, Hangul fillers, tag characters, ...), so no one of them can split or alter a word.
+ */
+const INVISIBLE = /\p{Default_Ignorable_Code_Point}/gu;
 
 /**
- * A text's words as a note copy is judged: compatibility-normalised, invisible characters
- * dropped, lower-cased, and split on anything that is not a letter, mark or digit, so case,
- * punctuation, line breaks and Markdown emphasis between words change nothing.
+ * A text's words as a note copy is judged: compatibility-normalised, default-ignorable
+ * characters dropped (after NFKC, which can turn a filler into one), lower-cased, and split on
+ * anything that is not a letter, mark or digit, so case, punctuation, line breaks, Markdown
+ * emphasis and invisible characters between or inside words change nothing.
  */
 export function noteWords(text: string): string[] {
   return text
