@@ -3113,6 +3113,32 @@ describe('a provided mirror: the clone container before the agent (issue #860)',
     });
   }
 
+  test('a clone container not confirmed gone starts no network or agent and fails the drop', async () => {
+    const w = world([DONE]);
+    const remove = w.d.driver.removeAndWait.bind(w.d.driver);
+    w.d.driver.removeAndWait = async (name, ms) => {
+      await remove(name, ms);
+      if (name === 'jumpmaster-clone-d1-3') throw new Error(`container not removed: ${name}`);
+    };
+    await runDrop(enforce(implement), w.deps);
+    expect(w.client.results).toHaveLength(1);
+    expect(w.client.result).toMatchObject({
+      status: 'failed',
+      reason: 'clone container not confirmed gone',
+    });
+    expect(w.d.order).toEqual([
+      `volume ${MIRROR_VOL}`,
+      'plan',
+      'clone',
+      'grant',
+      'removeAndWait jumpmaster-clone-d1-3',
+      'result',
+    ]);
+    expect(w.d.started).toBeUndefined();
+    expect(w.d.net).toBeUndefined();
+    expect(w.pending.size()).toBe(0);
+  });
+
   test('a failed clone fails the doctor role too', async () => {
     const doctor = mirrored(
       DropPayloadSchema.parse({
