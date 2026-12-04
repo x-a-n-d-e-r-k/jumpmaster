@@ -1073,7 +1073,7 @@ describe('refusals a page script prints say project', () => {
       });
       vm.runInContext(
         body(setupScript({ revision: 1, index: 0, id, repo: 'octo/demo', base: '/b' })).replace(
-          /^<script[^>]*>/,
+          /^<script[^>]*>/i,
           '',
         ),
         ctx,
