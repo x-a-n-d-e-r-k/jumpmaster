@@ -268,6 +268,19 @@ export interface ControlDeps {
   appGrants?: Pick<AppTokenSource, 'grant'>;
 }
 
+/*
+ * Refusals the API, ctl and the log keep saying "zone" in; a page prints them through
+ * `projectWords`, which leaves the id and the repository as they are (#969).
+ */
+/** `POST /api/control/zones`, 409: the repository is already managed. */
+export const repoTakenError = (repo: string, id: string): string =>
+  `${repo} is already zone ${id}: a repository has one zone`;
+/** `POST /api/control/zones`, 409: the id is in use. */
+export const zoneIdTakenError = (id: string): string => `zone ${id} exists: pick another id`;
+/** `POST /api/control/zones/:id/egress/adopt`, 409: egress is off, so no allow list is used. */
+export const egressOffAdoptError = (id: string): string =>
+  `egress is off for zone ${id}: set it to monitor or enforce first, so the allow list is used`;
+
 /** A setup mode whose codes go to stderr, alone on their line (main.ts passes its own). */
 export function stderrSetupMode(listen: Config['listen']): SetupMode {
   return new SetupMode((code) => process.stderr.write(`${setupCodeLine(code, listen)}\n`));
@@ -1567,10 +1580,10 @@ function registerConfigRoutes(
     const sameRepo = config.dropZones.find((z) => sameProject(z, where));
     if (sameRepo)
       return reply.code(409).send({
-        error: `${repo} is already zone ${sameRepo.id}: a repository has one zone`,
+        error: repoTakenError(repo, sameRepo.id),
       });
     if (config.dropZones.some((z) => z.id === id))
-      return reply.code(409).send({ error: `zone ${id} exists: pick another id` });
+      return reply.code(409).send({ error: zoneIdTakenError(id) });
     if (zone.preset !== undefined && !(PRESETS as readonly unknown[]).includes(zone.preset))
       return reply.code(400).send({
         issues: [
@@ -1760,7 +1773,7 @@ function registerConfigRoutes(
       // Adopting never turns egress on: with it off, no allow list is used at all.
       if ((egressNow.mode ?? 'off') === 'off')
         return reply.code(409).send({
-          error: `egress is off for zone ${req.params.id}: set it to monitor or enforce first, so the allow list is used`,
+          error: egressOffAdoptError(req.params.id),
         });
       const bad = hosts.flatMap((h, i) =>
         validAllowEntry(h)

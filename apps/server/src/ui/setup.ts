@@ -561,7 +561,7 @@ document.getElementById('detect').addEventListener('submit', async (e) => {
   const r = await jmFetch('/api/control/detect', { project });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) {
-    out.textContent = (j.error || ('Not read (' + r.status + ')')) + ' ';
+    out.textContent = (j.error ? projectWords(j.error) : ('Not read (' + r.status + ')')) + ' ';
     // The author app is not installed on the repository: its install link, not the GitHub step.
     if (r.status === 409 && typeof j.installUrl === 'string' && j.installUrl.startsWith('https://github.com/apps/')) { const a = document.createElement('a'); a.href = j.installUrl; a.className = 'button primary'; a.textContent = 'Install the author app'; out.append(a); }
     else if (r.status === 409) { const a = document.createElement('a'); a.href = '/setup/forge'; a.className = 'button primary'; a.textContent = 'Go to the GitHub step'; out.append(a); }
@@ -634,8 +634,9 @@ async function createZone(zone, resume, out) {
   if (r.ok) { location.href = ${scriptJson(opts.done)}; return; }
   // A guarded add (every new project, from a browser): the confirmation page, then on.
   if (r.status === 409 && j.needsConfirmation) { location.href = j.confirm; return; }
-  // Store and validator issues keep "zone" in the API; the page says project (#872).
-  out.textContent = j.error || (j.issues || []).map((i) => (i.path ? i.path + ': ' : '') + projectWords(i.message)).join('; ') || ('Refused (' + r.status + ')');
+  // Store and validator issues and the 409s (already managed, id in use) keep "zone" in the API;
+  // the page says project (#872, #969).
+  out.textContent = (j.error && projectWords(j.error)) || (j.issues || []).map((i) => (i.path ? i.path + ': ' : '') + projectWords(i.message)).join('; ') || ('Refused (' + r.status + ')');
   // An id with history: what Resume brings back, and the button to bring it back (paused).
   if (j.history) {
     const h = j.history;
