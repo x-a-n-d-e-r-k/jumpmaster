@@ -1,4 +1,5 @@
 import {
+  CLONE_MAX_BYTES_ENV,
   type CloneGrant,
   type ClonePayload,
   ClonePayloadSchema,
@@ -6,6 +7,7 @@ import {
   type CloneResult,
   CloneResultSchema,
   ceilingRefusal,
+  cloneTooLarge,
   gitlabBasicAuth,
   gitlabBasicAuthAs,
   READY_LINE,
@@ -251,6 +253,9 @@ export async function runClone(
         labels,
         ...(net ? { network, egress: net } : {}),
         ...(ok.limits ? { limits: ok.limits } : {}),
+        // The size limit rides in the env, not the strict payload or grant, which an older trooper
+        // would reject with a new key. The trooper kills its fetch past it.
+        env: { [CLONE_MAX_BYTES_ENV]: String(ok.maxBytes) },
         clone: true,
         mirror: { volume, target: MIRROR_MOUNT },
         holdStdin: true,
@@ -260,7 +265,7 @@ export async function runClone(
         await handle.kill().catch(() => {});
         return stopOutcome(stopped);
       }
-      return await drive(handle);
+      return await drive(handle, ok.maxBytes);
     })();
   } catch (e) {
     say('clone failed', { error: message(e) });
@@ -312,7 +317,7 @@ export async function runClone(
   return outcome;
 
   /** Reads the container through ready, the grant and its result. */
-  async function drive(h: ContainerHandle): Promise<CloneOutcome> {
+  async function drive(h: ContainerHandle, maxBytes: number): Promise<CloneOutcome> {
     const it = h.logs()[Symbol.asyncIterator]();
     /** The next line that matters (ready or a result), the end of the logs, a timeout or a stop. */
     const next = async (
@@ -361,6 +366,9 @@ export async function runClone(
     const finish = (line: string): Promise<CloneOutcome> | CloneOutcome => {
       const r = resultOf(line);
       if (!r) return noResult();
+      // An older trooper gets no limit and fetches it all: past the plan's limit it still fails,
+      // final, and the volume goes with it.
+      if (r.status === 'cloned' && r.bytes > maxBytes) return fail(cloneTooLarge(maxBytes), false);
       if (r.status === 'cloned') return { ok: true, bytes: r.bytes };
       return fail(r.reason, r.retryable);
     };

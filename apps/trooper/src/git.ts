@@ -461,6 +461,9 @@ export async function initBare(gitDir: string): Promise<void> {
   rmSync(join(gitDir, 'hooks'), { recursive: true, force: true });
 }
 
+/** The message a mirror fetch fails with once its mirror passes its `maxBytes`. */
+export const MIRROR_TOO_LARGE = 'mirror fetch too large';
+
 /**
  * Root, in the mirror only: refresh `refs/heads/<ref>` (`*` for all heads) from the remote, and
  * each of `extraRefs` (`pull/7/head`) as `refs/<ref>`. `depth` makes the fetch shallow.
@@ -480,9 +483,12 @@ export async function mirrorFetch(
     refuseRedirects?: boolean;
     /** Extra env-carried config (a grant's `sslCAInfo`, `writeGrantCa`). */
     extraConfig?: [string, string][];
+    /** Past this many bytes under `mirrorDir`, the fetch is killed with `MIRROR_TOO_LARGE`. */
+    maxBytes?: number;
   } = {},
 ): Promise<void> {
   const url = remoteUrl(target);
+  const maxBytes = o.maxBytes;
   const fetched = runGit(
     undefined,
     [
@@ -507,6 +513,9 @@ export async function mirrorFetch(
       ...(o.username !== undefined ? { username: o.username } : {}),
       ...(o.refuseRedirects ? { refuseRedirects: true } : {}),
       ...(o.extraConfig?.length ? { extraConfig: o.extraConfig } : {}),
+      ...(maxBytes !== undefined
+        ? { watch: () => (dirSize(mirrorDir) > maxBytes ? MIRROR_TOO_LARGE : null) }
+        : {}),
     },
   );
   try {

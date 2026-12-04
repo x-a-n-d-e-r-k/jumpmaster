@@ -1364,7 +1364,9 @@ public ones.
    ask the server for the token and hand it over.
 3. **Fetch.** The clone container fetches the project (all branches, no checkout, no submodules,
    no hooks, redirects to another host refused, under a size limit) into a mirror volume, checks
-   that the token was not written into it, and exits.
+   that the token was not written into it, and exits. The size limit is the server's (4 GiB of
+   mirror on disk); the stick passes it to the clone container, whose fetch stops as soon as the
+   mirror grows past it.
 4. **Hand-over.** The stick confirms the clone container is gone and removes its network. Only then
    does it create the drop network, the services and the agent's container, which gets the mirror
    **read-only** at `/jm/mirror`. The agent's container makes no call to GitLab: it reads the
@@ -1396,7 +1398,8 @@ The proxy refuses a GitLab host on a private address unless the zone lists that 
 | The GitLab host is outside the zone's egress or the stick's ceiling | Nothing starts; the host is named |
 | The GitLab host resolves to a private address and is not in `egress.private` | The drop fails, and the reason names the host and `egress.private`: list the host there ([Egress](#egress), the `egress.private` paragraph) |
 | The GitLab host's certificate does not verify: the zone has no `gitlab.caCert`, or the wrong one | The drop fails with `clone fetch failed:` and git's certificate error; the doctor's GitLab checks say the server does not trust the host's certificate. Set the CA's certificate in `gitlab.caCert` ([A GitLab host under a private CA](#a-gitlab-host-under-a-private-ca)) |
-| The clone runs over 15 minutes, or over the size limit | The container is killed, its volume removed, and the drop fails |
+| The clone runs over 15 minutes | The container is killed, its volume removed, and the drop fails |
+| The mirror grows past the size limit | The clone container stops its fetch, the container and its volume are removed, and the drop fails with `clone too large: the mirror passed the size limit of … bytes`. It is not retried: a project that large needs no new drop. A trooper image without the limit (older than the stick) fetches it all, and the drop fails the same way when the clone ends |
 | The kill switch fires mid-clone | The container is killed at once and its volume removed |
 | The stick dies mid-clone | The drop is lost and a new drop is made; the old volume is swept |
 

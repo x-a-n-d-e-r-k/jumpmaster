@@ -812,6 +812,28 @@ test('a clone start keeps the memory settings', async () => {
   expect(hc.PidsLimit).toBe(64);
 });
 
+test("a start's env becomes the container's Env; without one, none is set", async () => {
+  const withEnv = stdinDocker();
+  await new DockerDriver(withEnv.docker as never).start({
+    image: 'i',
+    name: 'n',
+    labels: {},
+    payload: '{}',
+    env: { JM_CLONE_MAX_BYTES: '4294967296' },
+    mirror: { volume: 'jm-mirror-d1-3-0123abcd', target: '/jm/mirror' },
+    clone: true,
+  });
+  expect(withEnv.created[0]?.Env).toEqual(['JM_CLONE_MAX_BYTES=4294967296']);
+  const without = stdinDocker();
+  await new DockerDriver(without.docker as never).start({
+    image: 'i',
+    name: 'n',
+    labels: {},
+    payload: '{}',
+  });
+  expect(without.created[0]?.Env).toBeUndefined();
+});
+
 test('a clone start with a repo mount, or with no mirror, is refused and creates no container', async () => {
   const withMount = stdinDocker();
   await expect(
