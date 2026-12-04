@@ -20,7 +20,13 @@ import {
   TrooperEventSchema,
 } from '@jumpmaster/protocol';
 import type { Ack, CloneClient, DropClient } from './client.js';
-import { runClone, TROOPER_CLONE_LABEL, TROOPER_CLONE_VERSION } from './clone.js';
+import {
+  runClone,
+  TROOPER_CA_LABEL,
+  TROOPER_CA_VERSION,
+  TROOPER_CLONE_LABEL,
+  TROOPER_CLONE_VERSION,
+} from './clone.js';
 import type { ContainerDriver, DropNet, VolumeInfo } from './driver.js';
 import {
   type EgressSession,
@@ -124,9 +130,15 @@ export const SELFCHECK_LABEL = 'jumpmaster.selfcheck';
 /**
  * The latest volume self-check. `freeBytes` is null when it couldn't be measured, which counts as
  * below the floor. `clone`: the base trooper image carries the clone label (read in the same
- * inspection as the push label), so it can run a drop's clone container.
+ * inspection as the push label), so it can run a drop's clone container. `ca`: it carries the ca
+ * label too (same inspection), so its git trusts a grant's `caCert` (#930).
  */
-export type VolumeHealth = { selfCheck: boolean; freeBytes: number | null; clone: boolean };
+export type VolumeHealth = {
+  selfCheck: boolean;
+  freeBytes: number | null;
+  clone: boolean;
+  ca: boolean;
+};
 
 /** The latest verdict on the stick's own trooper image (Ruling 17). */
 export type BaseVerdict = { ok: true } | { ok: false; reason: string };
@@ -148,10 +160,12 @@ export async function volumeSelfCheck(
   const name = `jm-selfcheck-${stickId}-${randomBytes(4).toString('hex')}`;
   const labels = { [STICK_LABEL]: stickId, [SELFCHECK_LABEL]: '1' };
   let clone = false;
+  let ca = false;
   try {
     const imageLabels = await driver.imageLabels(image).catch(() => ({}) as Record<string, string>);
     const pushLabel = imageLabels[TROOPER_PUSH_LABEL] === TROOPER_PUSH_VERSION;
     clone = imageLabels[TROOPER_CLONE_LABEL] === TROOPER_CLONE_VERSION;
+    ca = imageLabels[TROOPER_CA_LABEL] === TROOPER_CA_VERSION;
     await driver.createVolume(name, labels);
     try {
       const init = await driver
@@ -164,13 +178,14 @@ export async function volumeSelfCheck(
         selfCheck: pushLabel && init === 0 && probe?.writable === true,
         freeBytes: probe?.freeBytes ?? null,
         clone,
+        ca,
       };
     } finally {
       // A leaked self-check volume is the sweep's to remove.
       await driver.removeVolume(name).catch(() => {});
     }
   } catch {
-    return { selfCheck: false, freeBytes: null, clone };
+    return { selfCheck: false, freeBytes: null, clone, ca };
   }
 }
 
@@ -184,7 +199,7 @@ export async function stickHealth(
   o: { image: string; stickId: string; trust: ImageTrust; log: (line: string) => void },
 ): Promise<StickHealth> {
   const base = await verifyBaseImage(o.image, { trust: o.trust, driver, log: o.log });
-  if (!base.ok) return { selfCheck: false, freeBytes: null, clone: false, base };
+  if (!base.ok) return { selfCheck: false, freeBytes: null, clone: false, ca: false, base };
   return { ...(await volumeSelfCheck(driver, o.image, o.stickId)), base };
 }
 
@@ -198,6 +213,7 @@ export class HealthMonitor {
     selfCheck: false,
     freeBytes: null,
     clone: false,
+    ca: false,
     base: { ok: false, reason: 'base image not checked yet' },
   };
   private inFlight: Promise<StickHealth> | undefined;

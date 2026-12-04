@@ -1170,6 +1170,7 @@ describe('volume self-check', () => {
       selfCheck: true,
       freeBytes: 42 * 2 ** 30,
       clone: false,
+      ca: false,
     });
     expect(w.log).toEqual([
       'createVolume jm-selfcheck-s1',
@@ -1198,6 +1199,7 @@ describe('volume self-check', () => {
       selfCheck: false,
       freeBytes: null,
       clone: false,
+      ca: false,
     });
     const dead: ContainerDriver = {
       ...broken.driver,
@@ -1209,6 +1211,7 @@ describe('volume self-check', () => {
       selfCheck: false,
       freeBytes: null,
       clone: false,
+      ca: false,
     });
   });
 });
@@ -1304,6 +1307,7 @@ describe('startup recovery and health', () => {
       selfCheck: false,
       freeBytes: null,
       clone: false,
+      ca: false,
       base: {
         ok: false,
         reason: 'base image jumpmaster-trooper:dev: image not allowed: jumpmaster-trooper:dev',
@@ -1322,6 +1326,7 @@ describe('startup recovery and health', () => {
       selfCheck: true,
       freeBytes: 100 * 2 ** 30,
       clone: false,
+      ca: false,
       base: { ok: true },
     });
   });
@@ -1338,6 +1343,7 @@ describe('startup recovery and health', () => {
       selfCheck: true,
       freeBytes: 100 * 2 ** 30,
       clone: true,
+      ca: false,
       base: { ok: true },
     });
     // The same inspection as the push label: the image is read once.
@@ -1367,6 +1373,61 @@ describe('startup recovery and health', () => {
     expect(monitor.latest().clone).toBe(false);
     await monitor.check();
     expect(monitor.latest().clone).toBe(true);
+  });
+
+  test('the health records the ca label from the base image, and none from a refused one (#930)', async () => {
+    const CURRENT = {
+      'org.jumpmaster.trooper.push': '1',
+      'org.jumpmaster.trooper.clone': '1',
+      'org.jumpmaster.trooper.ca': '1',
+    };
+    const trusted = { policy: 'allowlist' as const, allowed: new Set(['jumpmaster-trooper:dev']) };
+    const o = { image: 'jumpmaster-trooper:dev', stickId: 's1', log: () => {} };
+    const w = volumeWorld([], { labels: CURRENT });
+    expect(await stickHealth(w.driver, { ...o, trust: trusted })).toEqual({
+      selfCheck: true,
+      freeBytes: 100 * 2 ** 30,
+      clone: true,
+      ca: true,
+      base: { ok: true },
+    });
+    expect((await volumeSelfCheck(w.driver, 'trooper@x', 's1')).ca).toBe(true);
+    // The same inspection as the push and clone labels: the image is read once.
+    const inspected: string[] = [];
+    const counting: ContainerDriver = {
+      ...w.driver,
+      async imageLabels(i) {
+        inspected.push(i);
+        return CURRENT;
+      },
+    };
+    await volumeSelfCheck(counting, 'trooper@x', 's1');
+    expect(inspected).toEqual(['trooper@x']);
+    // An image without the label (a pre-#947 trooper) does not carry it.
+    const { 'org.jumpmaster.trooper.ca': _ca, ...noCa } = CURRENT;
+    const absent = volumeWorld([], { labels: noCa });
+    expect(await stickHealth(absent.driver, { ...o, trust: trusted })).toMatchObject({
+      clone: true,
+      ca: false,
+    });
+    expect((await volumeSelfCheck(absent.driver, 'trooper@x', 's1')).ca).toBe(false);
+    // A wrong value is no label.
+    const wrong = volumeWorld([], { labels: { ...CURRENT, 'org.jumpmaster.trooper.ca': '2' } });
+    expect((await stickHealth(wrong.driver, { ...o, trust: trusted })).ca).toBe(false);
+    // A refused base image reads as not carrying it, and nothing is inspected.
+    const refusedWorld = volumeWorld([], { labels: CURRENT });
+    const refused = await stickHealth(refusedWorld.driver, {
+      ...o,
+      trust: { policy: 'allowlist', allowed: new Set(['other:1']) },
+    });
+    expect(refused.ca).toBe(false);
+    expect(refused.base.ok).toBe(false);
+    expect(refusedWorld.log).toEqual([]);
+    // Before the first check: no ca label.
+    const monitor = new HealthMonitor(w.driver, { ...o, trust: trusted });
+    expect(monitor.latest().ca).toBe(false);
+    await monitor.check();
+    expect(monitor.latest().ca).toBe(true);
   });
 
   test('a sweep never removes the volume of a self-check in flight', async () => {

@@ -106,13 +106,14 @@ const DIGEST_REF = /@sha256:[0-9a-f]{64}$/;
  * `image-verify-v1` only under the signed policy (a stick that doesn't verify
  * signatures must never lease a drop from a zone that requires signed images), and `push-v1`
  * while the latest volume self-check passed above the free floor. `clone-v1` when `clone` (see
- * `leaseTerms`). `upgrade-v1` when `upgrade` (see `canUpgrade`) and the policy is signed.
+ * `leaseTerms`), with `gitlab-ca-v1` right after it when `ca` as well (#930). `upgrade-v1` when `upgrade` (see `canUpgrade`) and the policy is signed.
  */
 export function advertisedCapabilities(o: {
   egress: boolean;
   policy: ImagePolicy;
   push?: boolean;
   clone?: boolean;
+  ca?: boolean;
   upgrade?: boolean;
 }): StickCapability[] {
   return [
@@ -120,6 +121,7 @@ export function advertisedCapabilities(o: {
     ...(o.policy === 'signed' ? (['image-verify-v1'] as const) : []),
     ...(o.push ? (['push-v1'] as const) : []),
     ...(o.clone ? (['clone-v1'] as const) : []),
+    ...(o.clone && o.ca ? (['gitlab-ca-v1'] as const) : []),
     ...(o.upgrade && o.policy === 'signed' ? (['upgrade-v1'] as const) : []),
   ];
 }
@@ -155,7 +157,8 @@ export function freeSpace(h: VolumeHealth): 'unmeasured' | 'below' | 'ok' {
  * What the next lease says, from the latest health check. A measured value below the free floor:
  * null (the stick doesn't lease at all). Unmeasured: a lease without push-v1 (non-pushing roles
  * still run). At or above the floor: push-v1 when the self-check passed, and clone-v1 when, as
- * well, the base image's verdict is ok and it carries the clone label. `noPush` at
+ * well, the base image's verdict is ok and it carries the clone label, and gitlab-ca-v1 with clone-v1
+ * when it carries the ca label too. `noPush` at
  * `MAX_PENDING_PUSHES`.
  */
 export function leaseTerms(o: {
@@ -170,11 +173,13 @@ export function leaseTerms(o: {
   const space = freeSpace(o.health);
   if (space === 'below') return null;
   const push = space === 'ok' && o.health.selfCheck;
+  const clone = push && o.health.base?.ok === true && o.health.clone;
   const capabilities = advertisedCapabilities({
     egress: o.egress,
     policy: o.policy,
     push,
-    clone: push && o.health.base?.ok === true && o.health.clone,
+    clone,
+    ca: clone && o.health.ca,
     ...(o.upgrade ? { upgrade: true } : {}),
   });
   return o.pending >= MAX_PENDING_PUSHES ? { capabilities, noPush: true } : { capabilities };
