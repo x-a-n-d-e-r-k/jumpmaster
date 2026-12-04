@@ -2527,6 +2527,27 @@ describe("each GitLab zone's gitlab-pat entries on the Credentials tab (#821, sp
         expect(r.token.value).toBe('');
       });
 
+      test('a request that throws still clears both fields', async () => {
+        const ctx = vm.createContext({
+          document: { addEventListener: () => {}, querySelectorAll: () => [] },
+          encodeURIComponent,
+          jmFetch: async () => {
+            throw new TypeError('network down');
+          },
+        });
+        vm.runInContext(CREDENTIALS_SCRIPT.replace(/^<script>|<\/script>$/gi, ''), ctx);
+        const username = { value: D_USER };
+        const token = { value: D_TOKEN };
+        const status = stubStatus();
+        const fn = ctx.jmSetGitlabRead as (...a: unknown[]) => Promise<string>;
+        await expect(
+          fn({ zone: 'gl', username, token }, { sudo: true, passphrase: '' }, status),
+        ).rejects.toThrow('network down');
+        expect(username.value).toBe('');
+        expect(token.value).toBe('');
+        for (const t of [D_USER, D_TOKEN]) expect(status.textContent).not.toContain(t);
+      });
+
       test('the page wires the read form', () => {
         expect(CREDENTIALS_SCRIPT).toContain("querySelectorAll('form.gitlab-read-set')");
       });

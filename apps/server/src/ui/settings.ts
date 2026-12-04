@@ -506,11 +506,14 @@ function jmSetGitlabPat(c, state, status) { return jmGitlabPat('set', c, state, 
 async function jmSetGitlabRead(c, state, status) {
   if (!c.username.value || !c.token.value) { status.textContent = 'Enter the deploy token username and token first.'; return 'empty'; }
   const field = { value: c.username.value + ':' + c.token.value };
-  const outcome = await jmGitlabPat('set', { zone: c.zone, role: 'read', field }, state, status);
-  // jmGitlabPat clears the joined value once its request is made: then clear what was typed too.
-  if (field.value === '') { c.username.value = ''; c.token.value = ''; }
-  field.value = '';
-  return outcome;
+  try {
+    return await jmGitlabPat('set', { zone: c.zone, role: 'read', field }, state, status);
+  } finally {
+    // jmGitlabPat clears the joined value once its request is made, even one that throws: then
+    // clear what was typed too.
+    if (field.value === '') { c.username.value = ''; c.token.value = ''; }
+    field.value = '';
+  }
 }
 function jmTestGitlabPat(c, state, status) { return jmGitlabPat('test', c, state, status); }
 function jmRemoveGitlabPat(c, state, status) { return jmGitlabPat('remove', c, state, status); }
