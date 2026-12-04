@@ -1,5 +1,5 @@
 import { type CrewLeadOutput, protectedPathMatches } from '@jumpmaster/protocol';
-import { OBJECTIVE_PREFIX, raiseBriefing } from '../briefings.js';
+import { OBJECTIVE_PREFIX, objectiveDoneWhy, raiseBriefing } from '../briefings.js';
 import type { DropZoneConfig } from '../config.js';
 import type { Db } from '../db/open.js';
 import { getZoneMode, isKilled } from '../db/repo.js';
@@ -10,6 +10,7 @@ import { placementPaths } from '../scheduler.js';
 import { crewBodySha } from './flush.js';
 import {
   type CrewIssue,
+  closedWithoutMerging,
   commandRejection,
   getCrewIssueByKey,
   insertCrewIssue,
@@ -377,6 +378,7 @@ const sourceRefOf = (s: CrewSource): string => (s.kind === 'drop' ? s.dropId : S
  * only for the zone's current objective; a second report while it is open updates the briefing.
  * The server checks the claim (#882): it is refused while any crew issue of the objective is
  * unfinished (`unfinishedObjectiveIssues`), read in the transaction that records the briefing.
+ * Issues closed without merging do not refuse it; the why names them for Command (#978).
  */
 function objectiveDoneBriefing(
   db: Db,
@@ -397,7 +399,8 @@ function objectiveDoneBriefing(
       kind: 'objective_done',
       subject: `${OBJECTIVE_PREFIX}${current.key}`,
       decision: `Mark objective "${current.title}" done?`,
-      why: done.why,
+      why: objectiveDoneWhy(done.why, closedWithoutMerging(db, zone.id, current.key), []),
+      leadWhy: done.why,
       options: [
         { id: 'done', label: 'Mark it done', effect: 'advance_objective' },
         { id: 'keep', label: 'Keep it open', effect: 'none' },

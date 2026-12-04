@@ -1896,6 +1896,15 @@ const V71_SQL = `
 ALTER TABLE work_items ADD COLUMN comments_json TEXT;
 `;
 
+/**
+ * v72 (#978): an `objective_done` briefing's why as the crew lead reported it, kept apart from the
+ * lines the server adds (`objectiveDoneWhy`); null for every other briefing, and for one raised
+ * before this column.
+ */
+const V72_SQL = `
+ALTER TABLE briefings ADD COLUMN lead_why TEXT;
+`;
+
 export const MIGRATIONS: Migration[] = [
   { version: 1, sql: M0_SCHEMA_SQL },
   { version: 2, sql: V2_SQL },
@@ -1968,6 +1977,7 @@ export const MIGRATIONS: Migration[] = [
   { version: 69, sql: V69_SQL, foreignKeysOff: true },
   { version: 70, sql: V70_SQL, foreignKeysOff: true, after: afterV70 },
   { version: 71, sql: V71_SQL },
+  { version: 72, sql: V72_SQL },
 ];
 
 /**
