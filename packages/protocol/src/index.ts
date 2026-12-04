@@ -1137,6 +1137,16 @@ export const ClonePlanSchema = z
   .strict();
 export type ClonePlan = z.infer<typeof ClonePlanSchema>;
 
+/**
+ * The clone container's env var that carries the plan's `maxBytes`. An env var, not a payload or
+ * grant key: those schemas are strict, and an older trooper ignores an env var it does not know.
+ */
+export const CLONE_MAX_BYTES_ENV = 'JM_CLONE_MAX_BYTES';
+
+/** The reason a clone fails when its mirror grows past the plan's `maxBytes`. Never retryable. */
+export const cloneTooLarge = (maxBytes: number): string =>
+  `clone too large: the mirror passed the size limit of ${maxBytes} bytes`;
+
 /** The read credential for one clone, handed over only after the container reports ready. */
 export const CloneGrantSchema = z
   .object({

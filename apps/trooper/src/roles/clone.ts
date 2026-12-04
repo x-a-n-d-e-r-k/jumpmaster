@@ -2,9 +2,11 @@ import { closeSync, lstatSync, openSync, readdirSync, readlinkSync, readSync } f
 import { join, relative } from 'node:path';
 import type { Readable } from 'node:stream';
 import {
+  CLONE_MAX_BYTES_ENV,
   type CloneGrant,
   type ClonePayload,
   type CloneResult,
+  cloneTooLarge,
   gitlabBasicAuthAs,
   READY_LINE,
   RESULT_PREFIX,
@@ -13,6 +15,7 @@ import {
 import {
   type GrantCa,
   type initBare,
+  MIRROR_TOO_LARGE,
   type mirrorFetch,
   PROVIDED_MIRROR_DIR,
   writeGrantCa,
@@ -33,6 +36,19 @@ export interface CloneDeps {
   /** The bare mirror's directory: `CLONE_MIRROR_DIR` in production. */
   mirrorDir: string;
   git: { initBare: typeof initBare; mirrorFetch: typeof mirrorFetch };
+  /** The plan's `maxBytes`, from `cloneMaxBytes`; absent (an older stick): no limit. */
+  maxBytes?: number;
+}
+
+/**
+ * The plan's `maxBytes`, as the stick passes it in the container's env (`CLONE_MAX_BYTES_ENV`):
+ * a positive decimal integer, else undefined (no limit, as before #972).
+ */
+export function cloneMaxBytes(env: NodeJS.ProcessEnv): number | undefined {
+  const raw = env[CLONE_MAX_BYTES_ENV];
+  if (raw === undefined || !/^[1-9][0-9]*$/.test(raw)) return undefined;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) ? n : undefined;
 }
 
 const REASON_MAX = 2000;
@@ -133,7 +149,8 @@ const message = (e: unknown): string => (e instanceof Error ? e.message : String
  *    system roots and the grant's certificates to a file outside the mirror (removed after);
  * 3. fetch every head from the grant's GitLab project: no checkout, no submodules, the auth header
  *    only on `<origin>/`, as the grant's username (else `oauth2`), redirects refused, and the CA
- *    file (if any) trusted for `<origin>/` only;
+ *    file (if any) trusted for `<origin>/` only; past `maxBytes` the fetch is killed and the clone
+ *    fails for good (`cloneTooLarge`), as it does when the finished mirror is over it;
  * 4. search every path and file under the mirror for the token's forms; a hit fails the clone.
  *
  * Prints exactly one result line, redacted of the token in every form.
@@ -156,6 +173,10 @@ export async function runClone(_payload: ClonePayload, deps: CloneDeps): Promise
     }
     secrets = cloneGrantSecrets(grant);
     const mirror = deps.mirrorDir;
+    const maxBytes = deps.maxBytes;
+    const over = () => maxBytes !== undefined && treeBytes(mirror) > maxBytes;
+    const tooLarge = (e: unknown) =>
+      maxBytes !== undefined && (message(e) === MIRROR_TOO_LARGE || over());
     // A private CA: the system roots plus the grant's certificates, for the origin only, in a
     // file outside the mirror (an agent mounts it later). No fallback when it can't be written.
     let ca: GrantCa | null = null;
@@ -182,15 +203,21 @@ export async function runClone(_payload: ClonePayload, deps: CloneDeps): Promise
             ...(grant.username !== undefined ? { username: grant.username } : {}),
             refuseRedirects: true,
             ...(ca ? { extraConfig: ca.config } : {}),
+            ...(maxBytes !== undefined ? { maxBytes } : {}),
           },
         );
       } catch (e) {
+        // Over the limit: final, or a project too large would loop through new drops. The git
+        // error is not kept: the reason names only the limit.
+        if (tooLarge(e)) return fail(cloneTooLarge(maxBytes as number), false);
         // A network fault or a refused credential: the server may retry with a fresh grant.
         return fail(`clone fetch failed: ${message(e)}`, true);
       }
     } finally {
       ca?.remove();
     }
+    // The watch polls: a fetch can finish past the limit before it looks.
+    if (over()) return fail(cloneTooLarge(maxBytes as number), false);
     // Removes nothing: the stick drops the whole volume with the failed drop.
     if (mirrorHolds(mirror, cloneTokenForms(grant.token, grant.username))) {
       return fail(LEAK_REASON, false);

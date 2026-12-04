@@ -1,8 +1,11 @@
 import {
+  CLONE_MAX_BYTES_ENV,
   type CloneGrant,
+  CloneGrantSchema,
   ClonePayloadSchema,
   type ClonePlan,
   type CloneResult,
+  cloneTooLarge,
   gitlabBasicAuth,
   gitlabBasicAuthAs,
   READY_LINE,
@@ -731,6 +734,119 @@ describe('runClone', () => {
     const before = s.d.order.length;
     expect(await sweepDropNetworks(s.d.driver, 's1', s.active)).toBe(1);
     expect(s.d.order.slice(before)).toEqual(['teardown jm-clone-d1-3']);
+  });
+});
+
+describe("the size limit: the plan's maxBytes (#972)", () => {
+  const USER = 'gitlab+deploy-token-7';
+  const FORMS = [TOKEN, `${USER}:${TOKEN}`, gitlabBasicAuthAs(USER, TOKEN), gitlabBasicAuth(TOKEN)];
+  const torn = (s: ReturnType<typeof setup>) => {
+    expect(s.d.order).toContain('removeAndWait jumpmaster-clone-d1-3');
+    expect(s.d.order).toContain('proxy stop');
+    expect(s.d.order).toContain('teardown jm-clone-d1-3');
+    expect(s.d.order).toContain(`removeVolume ${VOLUME}`);
+    expect(s.active.has('jm-clone-d1-3')).toBe(false);
+  };
+
+  test.each([1_000_000, 4 * 1024 ** 3])(
+    'the container gets the plan maxBytes (%d) in its env, not in its payload or grant',
+    async (maxBytes) => {
+      const s = setup(
+        { before: [READY_LINE], after: [CLONED] },
+        {
+          plan: { ...EGRESS_PLAN, maxBytes },
+          grant: {
+            grant: {
+              token: TOKEN,
+              username: USER,
+              forge: {
+                kind: 'gitlab',
+                origin: 'https://gitlab.example.com',
+                projectPath: 'group/proj',
+              },
+              secrets: [],
+            },
+          },
+        },
+      );
+      expect(await s.run()).toEqual({ ok: true, bytes: 4242 });
+      const started = s.d.starts[0];
+      expect(started?.env).toEqual({ [CLONE_MAX_BYTES_ENV]: String(maxBytes) });
+      // Today's strict schemas, as an older trooper parses them: no new key.
+      const payload = JSON.parse(started?.payload ?? '');
+      expect(ClonePayloadSchema.parse(payload)).toEqual(payload);
+      const sent = JSON.parse(s.d.writes[0] ?? '');
+      expect(CloneGrantSchema.parse(sent)).toEqual(sent);
+      expect(started?.payload).not.toContain(String(maxBytes));
+    },
+  );
+
+  test("the trooper's size-limit failure is final; container, proxy, network and volume go", async () => {
+    const s = setup(
+      {
+        before: [READY_LINE],
+        after: [
+          resultLine({ status: 'failed', reason: cloneTooLarge(1_000_000), retryable: false }),
+        ],
+      },
+      { plan: EGRESS_PLAN },
+    );
+    expect(await s.run()).toEqual({
+      ok: false,
+      reason: cloneTooLarge(1_000_000),
+      retryable: false,
+    });
+    torn(s);
+  });
+
+  test('a size-limit failure holding the token in any form is redacted, reason and log', async () => {
+    const s = setup(
+      {
+        before: [READY_LINE],
+        after: [
+          resultLine({
+            status: 'failed',
+            reason: `${cloneTooLarge(1_000_000)}: ${FORMS.join(' ')}`,
+            retryable: false,
+          }),
+        ],
+        stderr: FORMS.join(' '),
+      },
+      { plan: EGRESS_PLAN, grant: { grant: { ...GRANT, username: USER } } },
+    );
+    const r = await s.run();
+    expect(r).toMatchObject({ ok: false, retryable: false });
+    if (typeof r !== 'object' || r.ok) throw new Error('not failed');
+    expect(r.reason).toContain(cloneTooLarge(1_000_000));
+    for (const f of FORMS) {
+      expect(r.reason).not.toContain(f);
+      for (const l of s.logs) expect(l).not.toContain(f);
+    }
+    torn(s);
+  });
+
+  test('a cloned result past maxBytes (a trooper that got no limit) fails final', async () => {
+    const s = setup(
+      { before: [READY_LINE], after: [CLONED] },
+      { plan: { ...EGRESS_PLAN, maxBytes: 4241 } },
+    );
+    expect(await s.run()).toEqual({ ok: false, reason: cloneTooLarge(4241), retryable: false });
+    torn(s);
+  });
+
+  test('the same mirror passes at exactly maxBytes and fails one byte under it', async () => {
+    const at = setup(
+      { before: [READY_LINE], after: [CLONED] },
+      { plan: { ...PLAN, maxBytes: 4242 } },
+    );
+    expect(await at.run()).toEqual({ ok: true, bytes: 4242 });
+    expect(at.d.order).not.toContain(`removeVolume ${VOLUME}`);
+    const under = setup(
+      { before: [READY_LINE], after: [CLONED] },
+      { plan: { ...PLAN, maxBytes: 4241 } },
+    );
+    expect(await under.run()).toEqual({ ok: false, reason: cloneTooLarge(4241), retryable: false });
+    expect(under.d.order).toContain(`removeVolume ${VOLUME}`);
   });
 });
 

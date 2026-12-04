@@ -907,6 +907,7 @@ export class DockerDriver implements ContainerDriver, ImageLoader, ImageGcDriver
       AttachStdout: true,
       AttachStderr: true,
       Tty: false,
+      ...(o.env ? { Env: Object.entries(o.env).map(([k, v]) => `${k}=${v}`) } : {}),
       HostConfig: {
         AutoRemove: true,
         // An init as PID 1 forwards the stop signal to the trooper, which checkpoints on it.

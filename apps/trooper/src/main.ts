@@ -30,7 +30,7 @@ import {
   trooperIdentities,
 } from './privilege.js';
 import { redact } from './redact.js';
-import { CLONE_MIRROR_DIR, runClone } from './roles/clone.js';
+import { CLONE_MIRROR_DIR, cloneMaxBytes, runClone } from './roles/clone.js';
 import { runCrew } from './roles/crew.js';
 import { runDoctorRole } from './roles/doctor.js';
 import { runHeal } from './roles/heal.js';
@@ -265,11 +265,14 @@ async function main(): Promise<void> {
   // stdin once it has the payload.
   if (payload.role === 'clone') {
     applyPushEgress(payload);
+    const cloneMax = cloneMaxBytes(process.env);
     const result = await runClone(payload, {
       stdin: process.stdin,
       emit: (l) => process.stdout.write(`${l}\n`),
       mirrorDir: CLONE_MIRROR_DIR,
       git: gitOps,
+      // The plan's maxBytes, from the env the stick set: an older stick sets none.
+      ...(cloneMax !== undefined ? { maxBytes: cloneMax } : {}),
     });
     process.stdin.destroy();
     process.exitCode = result.status === 'cloned' ? 0 : 1;

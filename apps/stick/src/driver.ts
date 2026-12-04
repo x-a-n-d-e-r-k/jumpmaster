@@ -73,6 +73,11 @@ export interface ContainerDriver {
     /** Egress on: the trooper joins only this drop network, at `.3`, with the dead DNS. */
     egress?: DropNet;
     limits?: ContainerLimits;
+    /**
+     * The container's environment. Holds no secret: secrets go over stdin. The clone role reads
+     * its size limit here (`CLONE_MAX_BYTES_ENV`), which an older trooper ignores.
+     */
+    env?: Record<string, string>;
     /** The drop's repo volume, read-write (no binds). */
     mount?: RepoMount;
     /**

@@ -14,15 +14,18 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import {
+  CLONE_MAX_BYTES_ENV,
   type CloneGrant,
   type ClonePayload,
+  ClonePayloadSchema,
   type CloneResult,
+  cloneTooLarge,
   READY_LINE,
   RESULT_PREFIX,
 } from '@jumpmaster/protocol';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'vitest';
 import { initBare, mirrorFetch, setSpawn, setSystemCaBundle, setWorkRoot } from '../git.js';
-import { CLONE_MIRROR_DIR, type CloneDeps, mirrorHolds, runClone } from './clone.js';
+import { CLONE_MIRROR_DIR, type CloneDeps, cloneMaxBytes, mirrorHolds, runClone } from './clone.js';
 
 const TOKEN = 'dtok-Zx9plain0123456789ab';
 const USER = 'gitlab+deploy-token-7';
@@ -86,6 +89,8 @@ async function run(
     early?: boolean;
     /** Sees the options the role passed to `mirrorFetch`, while the fetch runs. */
     onFetch?: (opts: Parameters<typeof mirrorFetch>[4]) => void;
+    /** The limit the stick passed in the container's env; absent: none, as an older stick. */
+    maxBytes?: number;
   } = {},
 ): Promise<Run> {
   const mirror = join(tmp, `mirror-${n++}`);
@@ -98,6 +103,7 @@ async function run(
   const deps: CloneDeps = {
     stdin,
     mirrorDir: mirror,
+    ...(o.maxBytes !== undefined ? { maxBytes: o.maxBytes } : {}),
     emit: (l) => {
       lines.push(l);
       if (l === READY_LINE) log.push(`ready(unread=${stdin.readableLength > 0})`);
@@ -362,5 +368,77 @@ describe('a grant with caCert (#947)', () => {
     expect(r.log.some((l) => l.startsWith('fetch'))).toBe(false);
     for (const l of r.lines) for (const p of PEM_LINES) expect(l).not.toContain(p);
     expect(readdirSync(scratch)).toEqual([]);
+  });
+});
+
+describe("the size limit: the plan's maxBytes, from the container's env (#972)", () => {
+  /** Real git for init; the fetch writes `bytes` into the mirror, then sleeps unless killed. */
+  const fetchWrites = (bytes: number, then: string) =>
+    setSpawn((cmd, args, opts) => {
+      if (!args.includes('fetch')) return spawn(cmd, args, opts);
+      return spawn(
+        'sh',
+        ['-c', `head -c ${bytes} /dev/zero > "$GIT_DIR/objects/big.pack"; ${then}`],
+        { ...opts, cwd: '/' },
+      );
+    });
+  const sizeOf = (r: Run) => (r.result.status === 'cloned' ? r.result.bytes : -1);
+
+  test('a fetch whose mirror passes maxBytes is stopped while it runs, final, token-free', async () => {
+    // The fetch would sleep 30 s; only the size watch ends it in time.
+    fetchWrites(50_000, `echo "fatal: oversized pack for ${FORMS.join(' ')}" >&2; sleep 30`);
+    const started = Date.now();
+    const r = await run({ from: null, maxBytes: 10_000 });
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(r.result).toEqual({ status: 'failed', reason: cloneTooLarge(10_000), retryable: false });
+    expect(resultOf(r)).toEqual(r.result);
+    noSecretIn(r.lines);
+  }, 20_000);
+
+  test('a fetch that ends past maxBytes fails too, and its git error never leaks the token', async () => {
+    fetchWrites(50_000, `echo "fatal: ${FORMS.join(' ')}" >&2; exit 128`);
+    const r = await run({ from: null, maxBytes: 10_000 });
+    expect(r.result).toEqual({ status: 'failed', reason: cloneTooLarge(10_000), retryable: false });
+    noSecretIn(r.lines);
+  });
+
+  test('a fetch that finishes past maxBytes before the watch looks still fails', async () => {
+    fetchWrites(50_000, 'exit 0');
+    const r = await run({ from: null, maxBytes: 10_000 });
+    expect(r.result).toEqual({ status: 'failed', reason: cloneTooLarge(10_000), retryable: false });
+  });
+
+  test('the same mirror passes under one maxBytes and fails under a smaller one', async () => {
+    const free = await run();
+    const size = sizeOf(free);
+    expect(size).toBeGreaterThan(0);
+    const under = await run({ maxBytes: size });
+    expect(under.result).toEqual({ status: 'cloned', bytes: size });
+    const over = await run({ maxBytes: size - 1 });
+    expect(over.result).toEqual({
+      status: 'failed',
+      reason: cloneTooLarge(size - 1),
+      retryable: false,
+    });
+  });
+
+  test('the role passes the limit to the mirror fetch, and none without it', async () => {
+    const seen: (number | undefined)[] = [];
+    await run({ maxBytes: 1e9, onFetch: (o) => void seen.push(o?.maxBytes) });
+    await run({ onFetch: (o) => void seen.push(o?.maxBytes) });
+    expect(seen).toEqual([1e9, undefined]);
+  });
+
+  test('cloneMaxBytes reads a positive integer from the env, else no limit', () => {
+    expect(CLONE_MAX_BYTES_ENV).toBe('JM_CLONE_MAX_BYTES');
+    expect(cloneMaxBytes({ JM_CLONE_MAX_BYTES: '4294967296' })).toBe(4 * 1024 ** 3);
+    for (const v of [undefined, '', '0', '-5', '1.5', 'abc', '12abc', '1e3']) {
+      expect(cloneMaxBytes({ JM_CLONE_MAX_BYTES: v })).toBeUndefined();
+    }
+  });
+
+  test("today's strict payload schema still parses the payload, which carries no limit", () => {
+    const p = { protocol: 1, role: 'clone', dropId: 'd7', epoch: 1, egress: true };
+    expect(ClonePayloadSchema.parse(p)).toEqual(p);
   });
 });
