@@ -308,13 +308,14 @@ async function promote(
     remove: [zone.crew.stagedLabel],
   };
   // The limit is checked again in the transaction that records the write (D3): another pass may
-  // have taken the last slot while this one read the forge.
+  // have taken the last slot while this one read the forge. A filing's record moved to a kept
+  // duplicate meanwhile (#987) waits too, so the swap is never written on the closed issue.
   const result = await runOpIf(
     db,
     forges,
     { kind: 'set_labels', opKey: opKeys.promote(row.id), zoneId: zone.id, itemId: null, payload },
     now,
-    () => promotionWait(db, zone, row) === null,
+    () => getCrewIssue(db, row.id)?.number === row.number && promotionWait(db, zone, row) === null,
   );
   if (result === null) return 'wait';
   return { result, done: { state: 'promoted' } };
