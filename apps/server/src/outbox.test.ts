@@ -2396,6 +2396,164 @@ describe('resend a lost issue filing or review after three clean reads (issue #9
       expect(started).toContain(1);
       expect(started).not.toContain(2);
     });
+
+    describe('a lower first write surfaces after the resent issue was promoted (issue #987)', () => {
+      const READY = 'agent-ready';
+      const STAGED = 'agent-staged';
+      const crewZone = () => makeZone({ crew: { ...makeZone().crew, enabled: true } });
+      const crewRow = () => getCrewIssueByKey(db, 'main', 'k');
+      const labelsOf = (n: number) => f.state.issues.get(n)?.labels ?? [];
+      const labelWrites = (n: number) => calls('setLabels').filter((c) => c.args[0] === n);
+      let crewId = 0;
+      // The file's seeded work item names #1, the kept issue here: none exists until sync starts one.
+      beforeEach(() => {
+        db.prepare('DELETE FROM work_items').run();
+      });
+      const live = () =>
+        listWorkItems(db, 'main')
+          .filter((w) => w.state !== 'done')
+          .map((w) => w.issueNumber);
+
+      /**
+       * A crew filing lost to a 503 whose first write landed as #1 (and `hidden` more copies), unseen
+       * by any search until minute 5; the resend files the recorded issue at minute 4, and it is
+       * promoted there (the promote op done). Returns the recorded issue's number.
+       */
+      async function promotedResent(hidden = 0): Promise<number> {
+        crewId = insertCrewIssue(db, {
+          zoneId: 'main',
+          key: 'k',
+          source: 'crew-lead',
+          objective: 'obj',
+          title: 'Crew issue',
+          body: 'Do it.',
+          priority: null,
+          state: 'promoted',
+          createdAt: t0.toISOString(),
+        });
+        f.author.failNext('createIssue', { status: 503 });
+        const op = issueOp();
+        op.payload.labels = [STAGED];
+        expect((await runOp(db, forges, op, t0)).state).toBe('unknown');
+        for (let i = 0; i <= hidden; i++) {
+          const n = lateIssue();
+          f.state.setLabels(n, [STAGED]);
+          const e = f.state.issues.get(n);
+          if (e) e.updatedAt = plus(t0, -3 * 24 * 60 * MIN).toISOString();
+        }
+        await passes(2, 3, 4);
+        const recorded = hidden + 2;
+        expect(crewRow()?.number).toBe(recorded);
+        expect(labelsOf(recorded)).toEqual([STAGED]);
+        const promoted = await runOp(
+          db,
+          forges,
+          {
+            kind: 'set_labels',
+            opKey: opKeys.promote(crewId),
+            zoneId: 'main',
+            itemId: null,
+            payload: { number: recorded, add: [READY], remove: [STAGED] },
+          },
+          at(4),
+        );
+        expect(promoted.state).toBe('done');
+        expect(labelsOf(recorded)).toEqual([READY]);
+        return recorded;
+      }
+      /** The hidden copies surface: their search date moves into the window. */
+      const surface = (...ns: number[]) => {
+        for (const n of ns) {
+          const e = f.state.issues.get(n);
+          if (e) e.updatedAt = at(5).toISOString();
+        }
+      };
+
+      test('the kept lower issue gets the promotion: ready, not staged, written once', async () => {
+        await promotedResent();
+        surface(1);
+        await passes(5, 6, 7);
+        expect(f.state.issues.get(2)?.state).toBe('closed');
+        expect(f.state.issues.get(1)?.state).toBe('open');
+        expect(crewRow()).toMatchObject({ number: 1, state: 'promoted' });
+        expect(JSON.parse(getOutbox(db, issueKey)?.resultJson ?? '{}')).toMatchObject({
+          number: 1,
+        });
+        expect(labelsOf(1)).toContain(READY);
+        expect(labelsOf(1)).not.toContain(STAGED);
+        expect(labelWrites(1)).toHaveLength(1);
+        expect(closes()).toHaveLength(1);
+        // The done promotion on the closed issue is its own op, untouched.
+        expect(
+          JSON.parse(getOutbox(db, opKeys.promote(crewId))?.payloadJson ?? '{}'),
+        ).toMatchObject({ number: 2 });
+      });
+
+      test('sync starts the kept issue, never the closed one', async () => {
+        await promotedResent();
+        surface(1);
+        await passes(5, 6);
+        const zone = crewZone();
+        await syncDropZone(db, forges, zone, at(7));
+        expect(live()).toEqual([1]);
+        expect(listWorkItems(db, 'main').map((w) => w.issueNumber)).toEqual([1]);
+      });
+
+      test('a work item already on the recorded issue: it stays, and the lower copy is closed', async () => {
+        await promotedResent();
+        const zone = crewZone();
+        await syncDropZone(db, forges, zone, at(4));
+        expect(live()).toEqual([2]);
+        surface(1);
+        await passes(5, 6, 7);
+        expect(f.state.issues.get(1)?.state).toBe('closed');
+        expect(f.state.issues.get(2)?.state).toBe('open');
+        expect(crewRow()).toMatchObject({ number: 2, state: 'promoted' });
+        expect(JSON.parse(getOutbox(db, issueKey)?.resultJson ?? '{}')).toMatchObject({
+          number: 2,
+        });
+        expect(labelWrites(1)).toHaveLength(0);
+        await syncDropZone(db, forges, zone, at(8));
+        const items = listWorkItems(db, 'main');
+        expect(items.map((w) => w.issueNumber)).toEqual([2]);
+        expect(live()).toEqual([2]);
+        expect(crewRow()?.number).toBe(items[0]?.issueNumber);
+      });
+
+      test('a revised recorded issue of three copies: the record stays on it', async () => {
+        const recorded = await promotedResent(1);
+        expect(recorded).toBe(3);
+        const e = f.state.issues.get(3);
+        if (e?.issue)
+          e.issue.body = `Do it, revised.\n\n${opMarker(opKeys.update(crewId, 'abcdef012345'))}`;
+        surface(1, 2);
+        const before = crewRow();
+        await passes(5, 6, 7);
+        expect(f.state.issues.get(3)?.state).toBe('open');
+        expect(crewRow()).toMatchObject({ number: 3, state: before?.state });
+        expect(JSON.parse(getOutbox(db, issueKey)?.resultJson ?? '{}')).toMatchObject({
+          number: 3,
+        });
+        expect(closes()).toHaveLength(0);
+        expect(calls('setLabels')).toHaveLength(1);
+      });
+
+      test.each([
+        ['the kill switch', () => setKilled(db, true, t0)],
+        ['a paused zone', () => setZoneMode(db, 'main', 'paused', t0)],
+        ['an observing zone', () => setZoneMode(db, 'main', 'observe', t0)],
+      ])('%s: nothing is written and the record stays', async (_name, hold) => {
+        await promotedResent();
+        surface(1);
+        hold();
+        const writes = FORGE_WRITES.flatMap((m) => calls(m)).length;
+        await passes(5, 6);
+        expect(FORGE_WRITES.flatMap((m) => calls(m))).toHaveLength(writes);
+        expect(labelsOf(1)).toEqual([STAGED]);
+        expect(f.state.issues.get(2)?.state).toBe('open');
+        expect(crewRow()).toMatchObject({ number: 2, state: 'promoted' });
+      });
+    });
   });
 
   test('the migration reads existing outbox rows with no clean reads', () => {

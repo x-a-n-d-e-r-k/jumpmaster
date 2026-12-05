@@ -1200,6 +1200,10 @@ const duplicateCloseKey = (opKey: string, n: number): string => `dup:${opKey}:${
  * issue) names it; each other one is closed through the outbox, once, with one log line. Only
  * issues this identity filed with this row's own marker are ever closed, and nothing is under the
  * kill switch or in a zone that is not active.
+ *
+ * The record moves only where the crew issue can follow it (#987, `keptIssue`): a promotion already
+ * written on the recorded issue is written again on the kept one first, and a recorded issue with a
+ * work item, or one no longer matched (revised: its body ends with an `update:` marker), stays.
  */
 async function closeDuplicateIssues(
   db: Db,
@@ -1217,11 +1221,16 @@ async function closeDuplicateIssues(
     } catch {
       continue; // looked for again on the next pass
     }
-    const [keep, ...rest] = [...new Set(found.map((i) => i.number))].sort((a, b) => a - b);
-    if (keep === undefined || rest.length === 0) continue;
+    const numbers = [...new Set(found.map((i) => i.number))].sort((a, b) => a - b);
+    if (numbers.length < 2) continue;
     const result = (row.resultJson == null ? {} : JSON.parse(row.resultJson)) as {
       number?: number;
     };
+    // A recorded issue that no longer matches was revised (#987): its filing is not judged here.
+    if (result.number !== undefined && !numbers.includes(result.number)) continue;
+    const keep = await keptIssue(db, forges, row, zoneId, numbers, result.number, now);
+    if (keep === null) continue;
+    const rest = numbers.filter((n) => n !== keep);
     if (result.number !== keep) {
       db.transaction(() => {
         setOutboxResult(db, row.opKey, JSON.stringify({ ...result, number: keep }));
@@ -1252,6 +1261,73 @@ async function closeDuplicateIssues(
       }
     }
   }
+}
+
+/** The crew issue a filing's `opKey` names, matched by its key as `repointFiledNumber` is. */
+function filedCrewIssue(db: Db, opKey: string): { id: number; number: number | null } | undefined {
+  if (!opKey.startsWith('issue:')) return undefined;
+  return db
+    .prepare(
+      `SELECT id, number FROM crew_issues
+         WHERE 'issue:' || zone_id || ':' || objective || ':' || key = ?`,
+    )
+    .get(opKey) as { id: number; number: number | null } | undefined;
+}
+
+/** The outbox key of a promotion's label swap written again on `n`, the kept issue (#987). */
+const keptPromoteKey = (crewIssueId: number, n: number): string =>
+  `labels:${crewIssueId}:kept:${n}`;
+
+/**
+ * Which of a filing's marker matches (`numbers`, ascending, `recorded` among them) is kept (#987),
+ * or null to decide again on the next pass. The lowest, when its crew issue can follow it there:
+ * a recorded issue that already has a work item is kept instead (one filing, one work item, and
+ * the crew issue names its issue). A promotion already done on the recorded issue is first written
+ * on the lowest through the outbox under its own key (`keptPromoteKey`), sent once; until that is
+ * done, or while the promotion itself is unresolved, nothing moves and nothing is closed. Sync
+ * leaves the lowest alone meanwhile: it carries the marker and no crew issue names it yet.
+ */
+async function keptIssue(
+  db: Db,
+  forges: ForgePair,
+  row: OutboxRow,
+  zoneId: string,
+  numbers: number[],
+  recorded: number | undefined,
+  now: Date,
+): Promise<number | null> {
+  const lowest = numbers[0] as number;
+  if (recorded === undefined || recorded === lowest) return lowest;
+  const crew = filedCrewIssue(db, row.opKey);
+  if (!crew || crew.number !== recorded) return lowest;
+  const hasWorkItem = () =>
+    db
+      .prepare('SELECT 1 FROM work_items WHERE drop_zone_id = ? AND issue_number = ? LIMIT 1')
+      .get(zoneId, recorded) !== undefined;
+  if (hasWorkItem()) return recorded;
+  const promoted = getOutbox(db, opKeys.promote(crew.id));
+  if (promoted === undefined || promoted.state === 'failed') return lowest;
+  if (promoted.state !== 'done') return null;
+  const swap = JSON.parse(promoted.payloadJson) as SetLabelsPayload;
+  try {
+    const r = await runOp(
+      db,
+      forges,
+      {
+        kind: 'set_labels',
+        opKey: keptPromoteKey(crew.id, lowest),
+        zoneId,
+        itemId: null,
+        payload: { ...swap, number: lowest },
+      },
+      now,
+    );
+    if (r.state !== 'done') return null;
+  } catch {
+    return null; // refused (kill switch or observe since the check): tried again on the next pass
+  }
+  // A work item started on the recorded issue while the labels were written keeps it.
+  return hasWorkItem() ? recorded : lowest;
 }
 
 /** The crew issue filed by `opKey` now names `to`, the kept one of two (#900), not `from`. */
