@@ -2158,3 +2158,39 @@ test('v72 adds lead_why to briefings: existing rows read as null (#978)', () => 
   ]);
   db.close();
 });
+
+test('v73 lets briefings.kind be shared_failure, every row and column kept (#991)', () => {
+  const f = dbAt(72, (raw) =>
+    raw.exec(
+      `INSERT INTO briefings (id, zone_id, kind, subject, decision, why, options_json,
+         recommendation, on_hold, source, state, created_at, updated_at, diagnose_stale_reruns,
+         lead_why)
+       VALUES (1, 'main', 'objective_done', 'objective:o', 'd', 'w', '[]', '', '', 'server',
+         'open', 't', 't', 2, 'lead')`,
+    ),
+  );
+  const db = openDb(f);
+  expect(maxVersion(db)).toBe(MIGRATIONS.length);
+  expect(
+    db
+      .prepare(
+        'SELECT id, kind, diagnose_stale_reruns AS r, lead_why AS l FROM briefings ORDER BY id',
+      )
+      .all(),
+  ).toEqual([{ id: 1, kind: 'objective_done', r: 2, l: 'lead' }]);
+  db.exec(
+    `INSERT INTO briefings (zone_id, kind, subject, decision, why, options_json, source, state,
+       created_at, updated_at)
+     VALUES ('main', 'shared_failure', 'shared-failure:ci:00000000', 'd', 'w', '[]', 'server',
+       'open', 't', 't')`,
+  );
+  expect(() =>
+    db.exec(
+      `INSERT INTO briefings (zone_id, kind, subject, decision, why, options_json, source, state,
+         created_at, updated_at)
+       VALUES ('main', 'shared_failure', 'shared-failure:ci:00000000', 'd', 'w', '[]', 'server',
+         'open', 't', 't')`,
+    ),
+  ).toThrow(/UNIQUE/);
+  db.close();
+});

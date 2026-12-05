@@ -67,7 +67,9 @@ export type BriefingKind =
   | 'crew'
   | 'credits_required'
   | 'objective_done'
-  | 'goal_change';
+  | 'goal_change'
+  /** One CI failure shared by many open PRs (#991). */
+  | 'shared_failure';
 /** Every option effect the server defines. */
 export const EFFECTS = [
   'none',

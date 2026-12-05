@@ -13,6 +13,7 @@ import {
   upsertWorkItem,
 } from './db/repo.js';
 import { enqueueNext, OVERLAP_PREFIX, placementPaths, zoneHold, zonePass } from './scheduler.js';
+import { sharedFailures, syncSharedFailureBriefings } from './shared-failure.js';
 import { t0, tmpDbFile } from './test/helpers.js';
 import { DEFAULT_USAGE_CONFIG } from './usage.js';
 import type { CredentialProblem } from './vault/problems.js';
@@ -400,5 +401,28 @@ describe('enqueueNext holds back an item overlapping one building now (#843)', (
     expect(started(enqueueNext(db, two, 'v1', DEFAULT_USAGE_CONFIG, t0))).toBe(building.id);
     const next = add(2, 0, placement('src/a.ts'));
     expect(started(enqueueNext(db, two, 'v1', DEFAULT_USAGE_CONFIG, t0))).toBe(next.id);
+  });
+});
+
+describe('enqueueNext starts no implement while a shared CI failure is open (#991)', () => {
+  const rows = [3, 5, 9].map((n) => ({
+    itemId: n,
+    prNumber: n,
+    headSha: 's',
+    signatures: ['preflight|src/a.test.ts:177'],
+  }));
+
+  test('held with the reason while open; starts once it is withdrawn', () => {
+    const top = add(1, 0, '## Placement\n\n`src/x.ts`\n');
+    syncSharedFailureBriefings(db, 'main', sharedFailures(rows), t0);
+    expect(enqueueNext(db, zone, 'v1', DEFAULT_USAGE_CONFIG, t0)).toBeNull();
+    expect(getWorkItem(db, top.id)).toMatchObject({
+      state: 'ready',
+      reason: 'waiting: shared CI failure (preflight) on 3 PRs',
+    });
+    syncSharedFailureBriefings(db, 'main', sharedFailures(rows.slice(0, 2)), t0);
+    const id = enqueueNext(db, zone, 'v1', DEFAULT_USAGE_CONFIG, t0);
+    expect(id === null ? null : getDrop(db, id)?.workItemId).toBe(top.id);
+    expect(getWorkItem(db, top.id)?.reason).toBeNull();
   });
 });

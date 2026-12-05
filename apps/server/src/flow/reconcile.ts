@@ -60,17 +60,34 @@ import {
   openPrCap,
   readyCandidates,
 } from '../scheduler.js';
+import {
+  failureSignature,
+  isSharedFailureReason,
+  openSharedFailureHold,
+  type SharedFailure,
+  type SharedFailureItem,
+  sharedFailureReason,
+  sharedFailures,
+  syncSharedFailureBriefings,
+} from '../shared-failure.js';
 import { baseSyncExhausted, chargeBudget, creditBaseSync } from './budgets.js';
 import {
   type Action,
   decide,
   GATE_PARK_PREFIXES,
   isReservationReason,
+  type MergeReservation,
   reservationReason,
   type Snapshot,
 } from './decide.js';
 import { malformedRetryCharge } from './malformed.js';
-import { buildSnapshot, loginIn, recordGateParkOf, type ZonePass } from './snapshot.js';
+import {
+  buildSnapshot,
+  loginIn,
+  mergeHolder,
+  recordGateParkOf,
+  type ZonePass,
+} from './snapshot.js';
 
 export type ReconcileReport = { actions: number; merges: number };
 
@@ -496,6 +513,37 @@ function observeDecision(db: Db, zoneId: string, s: Snapshot, a: Action, now: Da
 }
 
 /**
+ * A snapshot's row for `sharedFailures` (#991): the signature of each failed Actions check whose
+ * annotations the snapshot read for the heal, while its current head is CI-failed. None else.
+ */
+function sharedFailureItem(s: Snapshot): SharedFailureItem[] {
+  const head = s.pr?.headSha;
+  if (!s.pr || !head || s.checks.state !== 'failure') return [];
+  const signatures = s.ciAnnotations.flatMap((c) => {
+    const check = s.checks.failed.find((f) => f.name === c.check) ?? {
+      name: c.check,
+      conclusion: 'failure',
+    };
+    const sig = failureSignature(check, c.annotations);
+    return sig === null ? [] : [sig];
+  });
+  return signatures.length === 0
+    ? []
+    : [{ itemId: s.item.id, prNumber: s.pr.number, headSha: head, signatures }];
+}
+
+/** The merge reservation as another item sees it: null when it holds it itself. */
+const otherHolder = (holder: MergeReservation | null, itemId: number): MergeReservation | null =>
+  holder !== null && holder.itemId !== itemId ? holder : null;
+
+/** The snapshot with the first open shared failure its head carries, if any (#991). */
+function withSharedFailure(s: Snapshot, shared: readonly SharedFailure[]): Snapshot {
+  const mine = new Set(sharedFailureItem(s).flatMap((i) => i.signatures));
+  const hit = shared.find((f) => mine.has(f.signature));
+  return hit ? { ...s, sharedFailure: { check: hit.check, prs: hit.prNumbers.length } } : s;
+}
+
+/**
  * One reconcile pass for a zone (uses the given `pass`, never reads it itself): resolve unknown
  * outbox ops, adopt lost agent PRs, resume pushed branches, decide every pr_open item, then start
  * new implement work.
@@ -567,10 +615,26 @@ export async function reconcileZone(
     pass.authorLogins,
   );
 
+  // Every open PR is read first: a CI failure shared by many of them (#991) is briefed once and
+  // holds each one's heal, so it must be known before any of them is decided.
+  const snapshots: Snapshot[] = [];
   for (const listed of listWorkItems(db, zone.id, 'pr_open')) {
     const item: WorkItem | undefined = getWorkItem(db, listed.id);
     if (!item) continue;
-    const s = await buildSnapshot(db, forges, zone, item, pass, now);
+    snapshots.push(await buildSnapshot(db, forges, zone, item, pass, now));
+  }
+  const shared = sharedFailures(snapshots.flatMap(sharedFailureItem));
+  syncSharedFailureBriefings(db, zone.id, shared, now);
+
+  const held = snapshots.map((s) => withSharedFailure(s, shared));
+  const heldIds = new Set(held.filter((s) => s.sharedFailure).map((s) => s.item.id));
+  for (const h of held) {
+    // An item held by the shared failure keeps no green PR from merging (a reservation).
+    const s =
+      h.mergeReservedBy && heldIds.has(h.mergeReservedBy.itemId)
+        ? { ...h, mergeReservedBy: otherHolder(mergeHolder(db, zone, now, heldIds), h.item.id) }
+        : h;
+    const item = s.item;
     const a = decide(s);
     if (mode === 'observe') {
       observeDecision(db, zone.id, s, a, now);
@@ -578,12 +642,16 @@ export async function reconcileZone(
     }
     // A reserved-out item says whose merge it waits for (the /work list and the status line read
     // it); the reason goes as soon as the wait does.
-    const reserved =
+    // An item held by a shared CI failure says so the same way (#991).
+    const waiting =
       a.kind === 'wait' && a.on === 'merge-reservation' && s.mergeReservedBy
         ? reservationReason(s.mergeReservedBy.issueNumber)
-        : null;
-    if (reserved !== item.reason && (reserved !== null || isReservationReason(item.reason))) {
-      setWorkItemReason(db, item.id, reserved);
+        : a.kind === 'wait' && a.on === 'shared-failure' && s.sharedFailure
+          ? sharedFailureReason(s.sharedFailure.check, s.sharedFailure.prs)
+          : null;
+    const ours = isReservationReason(item.reason) || isSharedFailureReason(item.reason);
+    if (waiting !== item.reason && (waiting !== null || ours)) {
+      setWorkItemReason(db, item.id, waiting);
     }
     switch (a.kind) {
       case 'enqueue':
@@ -642,13 +710,15 @@ export async function reconcileZone(
     const resumes = listObservations(db, zone.id).filter(
       (o) => o.action === 'would_enqueue:resume' && o.lastAt === now.toISOString(),
     ).length;
-    // The same holds as enqueueNext (#291): an open PR changing a file the Placement names, and
-    // the zone's open PR cap.
+    // The same holds as enqueueNext (#291): an open PR changing a file the Placement names, the
+    // zone's open PR cap, and an open shared CI failure (#991).
     const candidates = readyCandidates(db, zone.id, branchUnknown);
     for (const { item: i, overlap } of candidates)
       if (overlap !== null)
         recordObservation(db, zone.id, i.id, 'would_wait:overlap', overlap, now);
-    const capped = openPrCap(zone, listWorkItems(db, zone.id, 'pr_open').length) !== null;
+    const capped =
+      openPrCap(zone, listWorkItems(db, zone.id, 'pr_open').length) !== null ||
+      openSharedFailureHold(db, zone.id) !== null;
     const slots = capped ? 0 : Math.max(0, (zone.maxConcurrentImplement ?? 1) - resumes);
     const picks = candidates.filter((c) => c.overlap === null).map((c) => c.item);
     for (const pick of picks.slice(0, slots)) {
