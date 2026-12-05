@@ -27,6 +27,7 @@ import { missingFor, zoneRequirements } from './leases.js';
 import { missingWords } from './missing-words.js';
 import { isBlocked, isOverlapReason, openPrCap } from './scheduler.js';
 import { redactionList } from './scrub.js';
+import { isSharedFailureReason } from './shared-failure.js';
 import {
   goalConfirmHref,
   PROJECTS_HREF,
@@ -252,8 +253,15 @@ export function statusOf(input: StatusInput, now: Date): Status {
   // zones not parked for a credential (a paused or parked zone's work is held by that, not the gate).
   const heldZones = activeZones.filter((z) => z.credentialProblems.length === 0);
   // A ready item an open PR overlaps (its reason says which, #291) is skipped like a blocked one.
+  // A ready item a shared CI failure holds (#991) waits on that, whatever else holds it.
   const startable = (z: StatusZone) =>
-    z.items.filter((i) => i.state === 'ready' && !isBlocked(i) && !isOverlapReason(i.reason));
+    z.items.filter(
+      (i) =>
+        i.state === 'ready' &&
+        !isBlocked(i) &&
+        !isOverlapReason(i.reason) &&
+        !isSharedFailureReason(i.reason),
+    );
   // A zone at its open PR cap starts no implement drop (#291): its ready items wait on that.
   const capOf = (z: StatusZone) =>
     openPrCap(z, z.items.filter((i) => i.state === 'pr_open').length);
@@ -265,6 +273,9 @@ export function statusOf(input: StatusInput, now: Date): Status {
   const readyCount = heldZones.reduce(
     (n, z) => n + (capOf(z) === null ? startable(z).length : 0),
     0,
+  );
+  const sharedReady = activeZones.flatMap((z) =>
+    z.items.filter((i) => i.state === 'ready' && !isBlocked(i) && isSharedFailureReason(i.reason)),
   );
   const overlapReady = activeZones.flatMap((z) =>
     z.items.filter((i) => i.state === 'ready' && !isBlocked(i) && isOverlapReason(i.reason)),
@@ -624,6 +635,18 @@ export function statusOf(input: StatusInput, now: Date): Status {
       detail: 'Each pass starts the ready issues a slot and the usage gate allow.',
       waitingOn: 'nothing',
     });
+
+  // Ready, but a CI failure shared by many open PRs holds every implement (#991).
+  if (sharedReady.length > 0) {
+    const n = sharedReady.length;
+    const reasons = [...new Set(sharedReady.map((i) => i.reason))].join('; ');
+    return said({
+      headline: `${wait(n, 'ready issue')}: ${reasons}`,
+      detail:
+        'The project starts no new implement drop while one CI failure is shared by many open PRs; see its briefing.',
+      waitingOn: 'nothing',
+    });
+  }
 
   // Ready, but the zone has as many open PRs as its cap allows (#291).
   if (capped.length > 0) {
