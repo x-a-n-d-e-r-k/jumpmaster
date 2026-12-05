@@ -94,6 +94,7 @@ const LABEL_KEYS = ['readyLabel', 'retryLabel', 'triageLabel', 'triagedLabel', '
 const PACE_KEYS = [
   'maxConcurrentImplement',
   'maxOpenPrs',
+  'mergeStallHours',
   'mergeReservationMinutes',
   'ciDeadlineMinutes',
   'outboxDeadlineMinutes',
@@ -547,6 +548,12 @@ const WORDS: Words[] = [
     'maxOpenPrs',
     'Most open pull requests',
     'No new implement drop starts while the project has this many open pull requests. Unset, there is no cap.',
+    'number',
+  ),
+  z_(
+    'mergeStallHours',
+    'Hours without a merge before new work waits',
+    'No new implement drop starts while the project has 3 or more open pull requests and none has merged for this many hours. 0 turns it off.',
     'number',
   ),
   z_(

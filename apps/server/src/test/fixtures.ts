@@ -47,6 +47,7 @@ export function makeZone(o: Partial<DropZoneConfig> = {}): DropZoneConfig {
     services: [],
     adoptPulls: [],
     maxConcurrentImplement: 1,
+    mergeStallHours: 4,
     verification: [],
     limits: { pids: 512 },
     authorMayBeAdmin: false,

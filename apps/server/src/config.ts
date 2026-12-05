@@ -445,6 +445,12 @@ export const DropZoneObject = z
      * Absent: no cap. Resolve, heal, review, resume and crew drops are never held by it.
      */
     maxOpenPrs: z.number().int().min(1).max(50).optional(),
+    /**
+     * Hours with open PRs and no merge after which the zone starts no new implement drop (#989),
+     * until something merges. 0 turns the hold off. Resolve, heal, review, resume and crew drops
+     * are never held by it.
+     */
+    mergeStallHours: z.number().int().min(0).max(72).default(4),
     /** How long an unresolved forge write may stay unknown; defaults to ciDeadlineMinutes. */
     outboxDeadlineMinutes: z.number().positive().optional(),
     /** Names of secrets for gate steps; values come from JM_ZONE_SECRET_<ZONE>_<NAME>[_FILE]. */

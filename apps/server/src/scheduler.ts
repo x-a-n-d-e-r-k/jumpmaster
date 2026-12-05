@@ -3,9 +3,11 @@ import type { DropZoneConfig, UsageConfig } from './config.js';
 import type { Db } from './db/open.js';
 import {
   ACTIVE_STATES_SQL,
+  earliestOpenPrAt,
   getZoneMode,
   insertDrop,
   isKilled,
+  lastMergeAt,
   listOpenPrTouches,
   listWorkItems,
   setWorkItemReason,
@@ -184,6 +186,44 @@ export function openPrCap(
     : null;
 }
 
+/** The fewest items in `pr_open` for the merge-stall hold to apply (#989). */
+export const STALL_MIN_OPEN = 3;
+
+/**
+ * The hold's words when the zone has `STALL_MIN_OPEN` or more items in `pr_open` and nothing has
+ * merged for `mergeStallHours` (#989), else null. `lastMergeAt` is the stall clock's start: the
+ * zone's last merge, or with none the earliest open PR of its `pr_open` items (`stallClockStart`);
+ * null, there is no clock and no hold. `mergeStallHours` 0 turns the hold off.
+ */
+export function mergeStall(
+  zone: { mergeStallHours?: number },
+  openCount: number,
+  lastMergeAt: string | null,
+  now: Date,
+): string | null {
+  const hours = zone.mergeStallHours;
+  if (!hours || openCount < STALL_MIN_OPEN || lastMergeAt === null) return null;
+  const since = Date.parse(lastMergeAt);
+  if (Number.isNaN(since) || now.getTime() - since < hours * 3_600_000) return null;
+  return `waiting: no merge in ${hours}h with ${openCount} open PRs`;
+}
+
+/** Where the zone's stall clock starts: its last merge, else its earliest open PR, else null. */
+export const stallClockStart = (db: Db, zoneId: string): string | null =>
+  lastMergeAt(db, zoneId) ?? earliestOpenPrAt(db, zoneId);
+
+/**
+ * Why the zone starts no new implement drop now, or null: its open PR cap (#291), which wins, or
+ * the merge-stall hold (#989).
+ */
+export function implementHold(db: Db, zone: DropZoneConfig, now: Date): string | null {
+  const openCount = listWorkItems(db, zone.id, 'pr_open').length;
+  return (
+    openPrCap(zone, openCount) ??
+    (zone.mergeStallHours ? mergeStall(zone, openCount, stallClockStart(db, zone.id), now) : null)
+  );
+}
+
 /**
  * The ready items a new implement drop may start, ranked, each with the overlap that holds it
  * back or null: an open PR changing a file its Placement names (#291), or an item building now
@@ -203,7 +243,7 @@ export function readyCandidates(
 
 /**
  * Enqueue the top-ranked unblocked ready item no open PR overlaps (#291), within the zone's
- * implement concurrency and its `maxOpenPrs` cap. Each ready item's overlap is kept as its reason
+ * implement concurrency, its `maxOpenPrs` cap and its merge-stall hold (#989). Each ready item's overlap is kept as its reason
  * (`waiting: overlaps #<pr> on <path>`), cleared once the PR no longer overlaps it.
  */
 export function enqueueNext(
@@ -220,7 +260,7 @@ export function enqueueNext(
     if (overlap !== item.reason && (overlap !== null || isOverlapReason(item.reason)))
       setWorkItemReason(db, item.id, overlap);
   }
-  if (openPrCap(zone, listWorkItems(db, zone.id, 'pr_open').length) !== null) return null;
+  if (implementHold(db, zone, now) !== null) return null;
   const top = candidates.find((c) => c.overlap === null)?.item;
   if (!top) return null;
   return enqueueImplement(

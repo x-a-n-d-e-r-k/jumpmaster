@@ -10,6 +10,7 @@ import {
   clearZoneStopping,
   deleteFailedOutbox,
   deleteZoneControls,
+  earliestOpenPrAt,
   ensureZoneMode,
   GRANT_HOLD_MS,
   getAttempts,
@@ -25,6 +26,7 @@ import {
   insertStick,
   insertVerdict,
   isKilled,
+  lastMergeAt,
   latestVerdict,
   listEvents,
   listOutbox,
@@ -802,5 +804,99 @@ describe('kill switch time', () => {
     expect(isKilled(db)).toBe(false);
     expect(engagedAt()).toBeNull();
     expect(setKilled(db, false, t(10000))).toBe(0);
+  });
+});
+
+describe('lastMergeAt (#989)', () => {
+  const at = (h: number) => new Date(Date.parse('2026-02-01T00:00:00.000Z') + h * 3_600_000);
+  const item = (n: number) =>
+    upsertWorkItem(db, {
+      dropZoneId: 'main',
+      issueNumber: n,
+      title: 't',
+      body: 'b',
+      author: 'a',
+      priority: 0,
+      isFix: false,
+      issueCreatedAt: '2026-01-01T00:00:00Z',
+    }).id;
+  /** A merge made through the outbox, done at `when`; the item itself is left as it is. */
+  const outboxMerge = (itemId: number, when: Date) => {
+    const opKey = `merge:${itemId}`;
+    insertOutbox(db, {
+      id: `o-${itemId}`,
+      opKey,
+      kind: 'merge',
+      workItemId: itemId,
+      zoneId: 'main',
+      payloadJson: '{}',
+      state: 'pending',
+      createdAt: at(0).toISOString(),
+    });
+    updateOutbox(db, opKey, { state: 'done' }, when);
+  };
+  /** A merge seen on the forge: decide ends the item done, reason merged (no outbox row). */
+  const forgeMerge = (itemId: number, when: Date) =>
+    setWorkItemState(db, itemId, 'done', 'merged', when);
+
+  test('a zone with no merge has none', () => {
+    setWorkItemState(db, workItemId, 'done', 'closed', at(1));
+    expect(lastMergeAt(db, 'main')).toBeNull();
+  });
+
+  test('an outbox merge only', () => {
+    outboxMerge(workItemId, at(2));
+    expect(lastMergeAt(db, 'main')).toBe(at(2).toISOString());
+  });
+
+  test('a forge-seen merge only, with no outbox row', () => {
+    forgeMerge(workItemId, at(3));
+    expect(listOutbox(db, ['done'])).toEqual([]);
+    expect(lastMergeAt(db, 'main')).toBe(at(3).toISOString());
+  });
+
+  test('both: the later one', () => {
+    const other = item(8);
+    outboxMerge(workItemId, at(5));
+    forgeMerge(other, at(4));
+    expect(lastMergeAt(db, 'main')).toBe(at(5).toISOString());
+    forgeMerge(other, at(6));
+    expect(lastMergeAt(db, 'main')).toBe(at(6).toISOString());
+  });
+
+  test("another zone's merge does not count", () => {
+    upsertDropZone(db, { id: 'other', repo: 'octo/x', defaultBranch: 'main', configJson: '{}' });
+    forgeMerge(workItemId, at(1));
+    expect(lastMergeAt(db, 'other')).toBeNull();
+  });
+});
+
+describe('earliestOpenPrAt (#989)', () => {
+  test("the earliest PR row of the zone's pr_open items, or null", () => {
+    expect(earliestOpenPrAt(db, 'main')).toBeNull();
+    const pr = (id: number, n: number, when: Date) =>
+      upsertPullRequest(
+        db,
+        { workItemId: id, number: n, headRef: `agent/issue-${n}`, headSha: 's', state: 'open' },
+        when,
+      );
+    setWorkItemState(db, workItemId, 'pr_open', undefined, new Date());
+    pr(workItemId, 1, new Date('2026-02-01T05:00:00.000Z'));
+    const older = upsertWorkItem(db, {
+      dropZoneId: 'main',
+      issueNumber: 9,
+      title: 't',
+      body: 'b',
+      author: 'a',
+      priority: 0,
+      isFix: false,
+      issueCreatedAt: '2026-01-01T00:00:00Z',
+    }).id;
+    pr(older, 2, new Date('2026-02-01T01:00:00.000Z'));
+    // Not pr_open: its PR does not count.
+    setWorkItemState(db, older, 'done', 'closed', new Date());
+    expect(earliestOpenPrAt(db, 'main')).toBe('2026-02-01T05:00:00.000Z');
+    setWorkItemState(db, older, 'pr_open', undefined, new Date());
+    expect(earliestOpenPrAt(db, 'main')).toBe('2026-02-01T01:00:00.000Z');
   });
 });
