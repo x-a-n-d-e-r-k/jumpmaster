@@ -8,7 +8,10 @@ import {
   insertDrop,
   insertOutbox,
   insertVerdict,
+  lastMergeAt,
   listObservations,
+  listOutbox,
+  listWorkItems,
   setAttempts,
   setWorkItemState,
   updateDrop,
@@ -17,6 +20,7 @@ import {
 import { expireLeases } from '../leases.js';
 import { opKeys, opMarker } from '../outbox.js';
 import { promptVersions } from '../payloads.js';
+import { implementHold } from '../scheduler.js';
 import { usageCfg, zoneWorld } from '../test/fixtures.js';
 import {
   arbiterHarness,
@@ -1115,5 +1119,115 @@ describe('code scanning flags the same alerts after a heal: park, not another he
     expect(getWorkItem(h.db, 1)).toMatchObject({ state: 'parked', reason: REASON });
     expect(healInputs(h).map((i) => i.feedback.source)).toEqual(['ci', 'review', 'ci']);
     expect(h.forge.state.merges).toEqual([]);
+  });
+});
+
+describe('mergeStallHours holds new implements while open PRs stop merging (#989)', () => {
+  const issue = (n: number) => ({
+    number: n,
+    title: `Issue ${n}`,
+    body: 'b',
+    author: 'human',
+    labels: ['agent-ready'],
+    createdAt: '2026-01-01T00:00:00.000Z',
+  });
+  const approved = { decision: 'approve' as const, summary: 'ok', findings: [] };
+  const implementQueued = (h: Harness) => h.queuedRoles().includes('implement');
+  const issueItem = (h: Harness, n: number) =>
+    listWorkItems(h.db, 'main').find((i) => i.issueNumber === n);
+
+  /**
+   * Issues 1–4 driven through the real flow to approved PRs whose CI stays pending (within a long
+   * CI deadline), so nothing merges; no ready item is left.
+   */
+  async function fourOpenPrs(): Promise<Harness> {
+    const h = await harness({
+      issues: [1, 2, 3, 4].map(issue),
+      zone: { ciRequired: true, mergeStallHours: 4, ciDeadlineMinutes: 24 * 60 },
+    });
+    for (const id of ['author', 'reviewer'] as const)
+      h.forge.state.rules[id] = {
+        kind: 'ok',
+        rules: {
+          requiredApprovals: 1,
+          dismissStaleOnPush: true,
+          requiredChecks: ['ci'],
+          unpinnedChecks: [],
+          viewerCanBypass: false,
+          viewerIsAdmin: false,
+        },
+      };
+    let n = 0;
+    for (let k = 0; k < 12; k++) {
+      await h.reconcile();
+      const role = h.queuedRoles()[0];
+      if (role === undefined) break;
+      if (role === 'implement') {
+        h.forge.state.checks.set(headN(++n), { state: 'pending', names: ['ci'] });
+        await h.finishDrop('implement', { status: 'completed', headSha: headN(n), gates: [] });
+      } else await h.finishDrop('review', { status: 'completed', gates: [], verdict: approved });
+    }
+    await h.reconcile();
+    expect(listWorkItems(h.db, 'main', 'pr_open')).toHaveLength(4);
+    expect(h.queuedRoles()).toEqual([]);
+    expect(h.forge.state.merges).toEqual([]);
+    return h;
+  }
+
+  test('a PR merged on the forge restarts the clock, and an implement starts that pass', async () => {
+    const h = await fourOpenPrs();
+    // A new issue comes ready after the hold's hours: no implement starts.
+    h.at(4 * 60);
+    h.forge.state.addIssue({ ...issue(5) });
+    await h.reconcile();
+    expect(issueItem(h, 5)?.state).toBe('ready');
+    expect(implementQueued(h)).toBe(false);
+    expect(implementHold(h.db, h.zone, h.now())).toBe('waiting: no merge in 4h with 4 open PRs');
+    // Still held on later passes.
+    h.at(60);
+    await h.reconcile();
+    expect(implementQueued(h)).toBe(false);
+    // PR #1 merges on the forge (no outbox row): decide ends it done/merged and the clock restarts.
+    h.forge.state.markMerged(1);
+    h.at(1);
+    await h.reconcile();
+    expect(getWorkItem(h.db, 1)).toMatchObject({ state: 'done', reason: 'merged' });
+    expect(
+      listOutbox(h.db, ['done', 'pending', 'unknown', 'failed']).map((o) => o.kind),
+    ).not.toContain('merge');
+    expect(lastMergeAt(h.db, 'main')).toBe(h.now().toISOString());
+    expect(activeDropFor(h.db, issueItem(h, 5)?.id ?? 0)).toMatchObject({ role: 'implement' });
+  });
+
+  test('a heal for a failing PR is still enqueued while the zone is held', async () => {
+    const h = await fourOpenPrs();
+    h.at(5 * 60);
+    h.forge.state.addIssue({ ...issue(5) });
+    await h.reconcile();
+    expect(implementQueued(h)).toBe(false);
+    // CI fails on PR #2's head: a heal starts though new implements are held.
+    h.forge.state.checks.set(headN(2), { state: 'failure', names: ['ci'] });
+    h.at(1);
+    await h.reconcile();
+    expect(h.queuedRoles()).toContain('heal');
+    expect(activeDropFor(h.db, 2)).toMatchObject({ role: 'heal' });
+    expect(implementQueued(h)).toBe(false);
+    expect(issueItem(h, 5)?.state).toBe('ready');
+  });
+
+  test('observe mode records no would_enqueue:implement while held', async () => {
+    w = zoneWorld({ mergeStallHours: 4, mode: 'observe' });
+    for (const n of [1, 2, 3]) w.prItem(n);
+    const ready = w.item(4);
+    // prItem's PRs open at 00:00; t is 01:00. Under the hours, the implement would start.
+    await pass(t);
+    const would = (at: Date) =>
+      listObservations(w.db, 'main').filter(
+        (o) => o.action === 'would_enqueue:implement' && o.lastAt === at.toISOString(),
+      );
+    expect(would(t).map((o) => o.itemId)).toEqual([ready]);
+    const later = new Date('2026-01-01T04:00:00Z');
+    await pass(later);
+    expect(would(later)).toEqual([]);
   });
 });

@@ -501,6 +501,22 @@ describe('authorLoginAliases (issue #284)', () => {
   );
 });
 
+describe('mergeStallHours (issue #989)', () => {
+  test('defaults to 4', () => {
+    expect(loadConfig(minimal, fullEnv).dropZones[0]?.mergeStallHours).toBe(4);
+  });
+
+  test.each([0, 72])('accepts %s', (n) => {
+    expect(
+      loadConfig(withZone({ mergeStallHours: n }), fullEnv).dropZones[0]?.mergeStallHours,
+    ).toBe(n);
+  });
+
+  test.each([-1, 73, 1.5])('rejects %s', (n) => {
+    expect(() => loadConfig(withZone({ mergeStallHours: n }), fullEnv)).toThrow(/mergeStallHours/);
+  });
+});
+
 describe('crew config', () => {
   test('crew defaults keep a zone off, with botLogins empty', () => {
     const z = loadConfig(minimal, fullEnv).dropZones[0];
@@ -1475,6 +1491,7 @@ describe('githubApp (spec §4.2: installation and repository ids, not secret)', 
       ciRequired: true,
       ciDeadlineMinutes: 45,
       mergeReservationMinutes: 30,
+      mergeStallHours: 4,
       retryLabel: 'agent-retry',
       triageLabel: 'jm-triage',
       triagedLabel: 'jm-triaged',
@@ -1554,7 +1571,7 @@ describe('zone forge kind (issue #667)', () => {
     const stored = canonicalJson(zone);
     expect(stored).not.toMatch(/"forge"|"gitlab"/);
     expect(`${createHash('sha256').update(stored).digest('hex')} ${stored.length}`).toBe(
-      '903be4c7fc799428c892760e67b1e00d1d31eec56e04498f5e60952d0423b396 2310',
+      '0f61a46e0af15033b37b9257048b89b022cb5ba955e701fa88db4e4e298b1719 2334',
     );
     // And it round-trips: parsing the stored document again gives the same bytes.
     const again = parseEditable({ dropZones: [JSON.parse(stored)] }, noLock);
