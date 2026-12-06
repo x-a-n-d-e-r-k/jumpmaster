@@ -25,7 +25,7 @@ import { t0 } from '../test/helpers.js';
 import { fingerprint } from './budgets.js';
 import { ciBacklog } from './ci-backlog.js';
 import {
-  decide,
+  decide as decideOf,
   gateParkAllowable,
   HOLD_REASON,
   OVERRIDE_HINT,
@@ -35,6 +35,17 @@ import {
 import { protectedPathHits } from './guards.js';
 import { reconcileZone } from './reconcile.js';
 import { buildSnapshot, zonePass } from './snapshot.js';
+
+/**
+ * Every snapshot this suite decides, so its last test can run each again under `baseSync:
+ * on_turn` (#1007). The suite's zone is `always`: its own expectations are the decisions from
+ * before `on_turn` existed, and pass unchanged.
+ */
+const decided: Snapshot[] = [];
+const decide = (s: Snapshot) => {
+  decided.push(s);
+  return decideOf(s);
+};
 
 const now = t0;
 const minutesAgo = (m: number): string => new Date(now.getTime() - m * 60_000).toISOString();
@@ -59,6 +70,7 @@ const z: DropZoneConfig = {
   },
   ciRequired: true,
   ciDeadlineMinutes: 45,
+  baseSync: 'always',
   retryLabel: 'agent-retry',
   mergeMethod: 'squash',
   requireBranchProtection: true,
@@ -1471,4 +1483,169 @@ describe('GitLab: the required pipeline (#885)', () => {
       });
     },
   );
+});
+
+describe('baseSync on_turn (#1007): a PR is brought up to date only on its turn to merge', () => {
+  const onTurn: DropZoneConfig = { ...z, baseSync: 'on_turn' };
+  const always: DropZoneConfig = { ...z, baseSync: 'always' };
+  const behind = cmp({ behindBy: 2, baseSha: 'b2' });
+  const update = { kind: 'update_branch', headSha: 's', baseSha: 'b2' };
+  const reservedBy = (itemId: number, issueNumber: number) => ({
+    mergeReservedBy: { itemId, issueNumber, since: minutesAgo(30) },
+  });
+  /** Approved, posted and green: everything but the base. */
+  const ready = (zone: DropZoneConfig, over: Partial<Snapshot> = {}) =>
+    mergeable({ zone, compare: behind, ...over });
+
+  test('A, B and C approved in that order, all green and behind: only A, the holder, is updated', () => {
+    const a = ready(onTurn, { item: { ...item, id: 1 } });
+    const b = ready(onTurn, { item: { ...item, id: 2, issueNumber: 8 }, ...reservedBy(1, 7) });
+    const c = ready(onTurn, { item: { ...item, id: 3, issueNumber: 9 }, ...reservedBy(1, 7) });
+    expect([a, b, c].map(decideOf)).toEqual([
+      update,
+      { kind: 'wait', on: 'merge-reservation' },
+      { kind: 'wait', on: 'merge-reservation' },
+    ]);
+    // After A merges, B holds the reservation: only B is updated.
+    const c2 = ready(onTurn, { item: { ...item, id: 3, issueNumber: 9 }, ...reservedBy(2, 8) });
+    expect([ready(onTurn, { item: { ...item, id: 2, issueNumber: 8 } }), c2].map(decideOf)).toEqual(
+      [update, { kind: 'wait', on: 'merge-reservation' }],
+    );
+    // `always` updates every one of them.
+    for (const x of [a, b, c]) expect(decideOf({ ...x, zone: always })).toEqual(update);
+  });
+
+  test('the holder with a conflict mark for its head and base resolves', () => {
+    const s = ready(onTurn, { updateConflict: true });
+    const resolve = { kind: 'enqueue', role: 'resolve', fingerprint: fingerprint(['s', 'b2']) };
+    expect(decideOf(s)).toEqual(resolve);
+    expect(decideOf({ ...s, zone: always })).toEqual(resolve);
+  });
+
+  test('D: behind with no verdict is reviewed on its current head, not updated', () => {
+    const s = snap({ zone: onTurn, compare: behind, verdictsOnHead: [] });
+    expect(decideOf(s)).toEqual({
+      kind: 'enqueue',
+      role: 'review',
+      fingerprint: fingerprint(['s']),
+    });
+    expect(decideOf({ ...s, zone: always })).toEqual(update);
+  });
+
+  test('D: a carriable approval is carried to the behind head, not updated', () => {
+    const d = { digest: 'd1', complete: true };
+    const carry = {
+      fromVerdictId: 'v-old',
+      fromHead: 'old',
+      fromDecision: 'approve' as const,
+      fromForced: false,
+      requestChangesAfter: false,
+      digestFrom: d,
+      digestHead: d,
+    };
+    expect(decideOf(snap({ zone: onTurn, compare: behind, carry }))).toEqual({
+      kind: 'carry_verdict',
+      fromVerdictId: 'v-old',
+      headSha: 's',
+    });
+  });
+
+  test('E: behind, approved, CI pending: waits for CI without an update, then parks at the deadline', () => {
+    const s = ready(onTurn, { checks: pending });
+    expect(decideOf(s)).toEqual({ kind: 'wait', on: 'ci' });
+    expect(decideOf({ ...s, headFirstSeenAt: minutesAgo(46) })).toMatchObject({ kind: 'park' });
+    expect(decideOf({ ...s, zone: always })).toEqual(update);
+  });
+
+  test('behind, approved, CI failing: heals on the current head without an update', () => {
+    const s = ready(onTurn, { checks: failing, requiredChecks: [] });
+    expect(decideOf(s)).toMatchObject({
+      kind: 'enqueue',
+      role: 'heal',
+      fingerprint: fingerprint(['s', 'ci']),
+    });
+    expect(decideOf({ ...s, zone: always })).toEqual(update);
+  });
+
+  test('behind and approved, review not yet posted: posts it first; starter needs no post', () => {
+    const s = ready(onTurn, { reviewOp: null });
+    expect(decideOf(s)).toMatchObject({ kind: 'post_review' });
+    expect(decideOf({ ...s, reviewOp: { state: 'pending' } })).toEqual({
+      kind: 'wait',
+      on: 'outbox',
+    });
+    expect(decideOf({ ...s, zone: { ...onTurn, identity: 'starter' } })).toEqual(update);
+    expect(decideOf({ ...s, zone: always })).toEqual(update);
+  });
+
+  test('behind and approved with a standing human block: parks as on a current head', () => {
+    const s = ready(onTurn, { humanBlockStanding: true });
+    expect(decideOf(s)).toEqual({ kind: 'park', reason: 'human block stands' });
+    expect(decideOf({ ...s, zone: always })).toEqual(update);
+  });
+
+  test('a request for changes still heals first, as in always', () => {
+    const s = ready(onTurn, { verdictsOnHead: [approve('s'), rc('s')] });
+    expect(decideOf(s)).toMatchObject({ kind: 'enqueue', role: 'heal' });
+    expect(decideOf({ ...s, zone: always })).toEqual(decideOf(s));
+  });
+
+  test('a head that is not behind decides the same in both modes', () => {
+    for (const over of [{}, { checks: pending }, { verdictsOnHead: [] }, reservedBy(2, 8)]) {
+      const s = mergeable({ zone: onTurn, ...over });
+      expect(decideOf(s)).toEqual(decideOf({ ...s, zone: always }));
+    }
+  });
+
+  test('a zone without the field is on_turn, its default', () => {
+    const { baseSync: _, ...bare } = onTurn;
+    const s = snap({ zone: bare as DropZoneConfig, compare: behind });
+    expect(decideOf(s)).toMatchObject({ kind: 'enqueue', role: 'review' });
+  });
+
+  test('a behind head never merges, in either mode, whatever else holds', () => {
+    let seen = 0;
+    for (const zone of [onTurn, always, { ...onTurn, identity: 'starter' as const }])
+      for (const reviewOp of [{ state: 'done' as const }, null])
+        for (const mergeReservedBy of [null, reservedBy(2, 8).mergeReservedBy])
+          for (const updateConflict of [false, true])
+            for (const checks of [ok, none, pending, failing])
+              for (const verdictsOnHead of [[approve('s')], [], [rc('s'), approve('s')]]) {
+                const s = mergeable({
+                  zone,
+                  compare: cmp({ behindBy: 1 }),
+                  reviewOp,
+                  mergeReservedBy,
+                  updateConflict,
+                  checks,
+                  verdictsOnHead,
+                });
+                expect(decideOf(s).kind).not.toBe('merge');
+                // The same snapshot up to date merges whenever every other condition holds.
+                const current = decideOf({ ...s, compare: cmp() });
+                if (current.kind === 'merge') seen++;
+              }
+    expect(seen).toBeGreaterThan(0);
+  });
+});
+
+/**
+ * Last in the file, so it sees every snapshot the suite above decided under its `always` zone
+ * (#1007): those decisions are the suite's own expectations, unchanged. Under `on_turn` each
+ * snapshot whose head is not behind decides exactly the same, and a behind one never merges.
+ */
+test('the whole suite, decided again under on_turn: only a behind head can differ, and never merges', () => {
+  const suite = decided.filter((s) => s.zone.baseSync === 'always');
+  expect(suite.length).toBeGreaterThan(150);
+  let behind = 0;
+  for (const s of suite) {
+    const before = decideOf(s);
+    const after = decideOf({ ...s, zone: { ...s.zone, baseSync: 'on_turn' } });
+    if (s.compare && s.compare.behindBy > 0) {
+      behind++;
+      expect(after.kind).not.toBe('merge');
+      expect(before.kind).not.toBe('merge');
+    } else expect(after).toEqual(before);
+  }
+  expect(behind).toBeGreaterThan(0);
 });

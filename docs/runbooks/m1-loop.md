@@ -160,6 +160,13 @@ Start from the M0 config. The zone gains these fields (defaults shown):
   per-update `contents: write` token from the author app in app mode. A resolve drop runs only
   when GitHub reports a merge conflict, after 3 failed requests for the same head and base, or
   when no push token can be had.
+- `baseSync` (`on_turn` or `always`, default `on_turn`) says when that update happens. With
+  `on_turn` only the PR next to merge is brought up to date: approved, its review posted (or a
+  starter zone), no human block, CI green, and holding the merge reservation or with none held.
+  So one merge reruns one CI, not every open PR's. A behind PR that is not yet there is reviewed,
+  healed and waits on CI on its current head as any other; an approved, green one behind the
+  holder waits `waiting to merge after #<issue>`. With `always` every PR is updated as soon as it
+  falls behind, as before. In either mode a head behind its base never merges.
 - Set `ciRequired: false` for a repository with no CI. The ruleset then needs no
   required checks. With `ciRequired: true`, only checks the ruleset names count: an
   unrelated green check (a CLA bot, a labeler) never stands in for CI, and an item with no
@@ -167,7 +174,10 @@ Start from the M0 config. The zone gains these fields (defaults shown):
 - `mergeReservationMinutes` (an integer from 0 to 240, default 30) gives the zone's oldest
   approved PR a merge reservation. A PR is a candidate while the newest verdict on its current
   head is an approve (a carried one counts) made no more than that many minutes ago; the holder
-  is the candidate approved first, ties to the lower item id. While it waits on CI, a younger
+  is the candidate whose current run of approvals began first (its earliest approve after its
+  newest request-changes, across all its heads), ties to the lower item id. A branch update whose
+  approval is carried to the new head so keeps its place, and under `baseSync: on_turn` the holder
+  keeps it in the pass between GitHub's update and the carry. While it waits on CI, a younger
   item that is otherwise ready to merge waits instead, so main stops moving under the older PR
   and pushing it behind again. Only that final merge waits: a reserved-out item still resolves,
   heals, is reviewed and waits on its own CI as before, and the wait spends no budget and counts

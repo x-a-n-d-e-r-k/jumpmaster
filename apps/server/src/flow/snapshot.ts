@@ -5,6 +5,7 @@ import type { DropZoneConfig } from '../config.js';
 import type { Db } from '../db/open.js';
 import {
   carryGateAllowance,
+  forgeUpdatedFrom,
   type GateAllowance,
   getBranchUpdate,
   getDropZoneDefaultBranch,
@@ -19,6 +20,7 @@ import {
   setWaitingSince,
   setWorkItemPrFiles,
   upsertPullRequest,
+  type VerdictRow,
   verdictsForHead,
   verdictsForItem,
   type WorkItem,
@@ -571,9 +573,38 @@ async function carryAllowance(
 }
 
 /**
+ * When the item's current run of approvals began (#1007): the earliest approve after its newest
+ * request-changes, across all its heads, carried verdicts included. `verdicts` is oldest first.
+ * undefined when the newest verdict is no approve.
+ */
+function approvalRunStart(verdicts: readonly VerdictRow[]): string | undefined {
+  let start: string | undefined;
+  for (const v of verdicts) {
+    if (v.decision !== 'approve') start = undefined;
+    else start ??= v.createdAt;
+  }
+  return start;
+}
+
+/**
+ * For a head with no verdict yet: the item's newest verdict when it is a non-forced approve on a
+ * head the forge brought up to date (`forgeUpdatedFrom`), so the holder keeps the reservation in
+ * the pass between its branch update and the carry (or review) of its approval (#1007), and the
+ * next item is not updated in that gap. Otherwise undefined.
+ */
+function updatedFromApproval(db: Db, all: readonly VerdictRow[]): VerdictRow | undefined {
+  const newest = all.at(-1);
+  if (newest?.decision !== 'approve' || newest.forced) return undefined;
+  return forgeUpdatedFrom(db, newest.workItemId, newest.headSha) ? newest : undefined;
+}
+
+/**
  * The zone's merge reservation holder, from the database alone: among pr_open items whose newest
  * verdict on their recorded PR head is an approve made no more than `zone.mergeReservationMinutes`
- * ago (carried verdicts included), the one approved first, ties to the lower item id. null when
+ * ago (carried verdicts included; for a head the forge just brought up to date and with no verdict
+ * yet, under `baseSync: on_turn`, the approve on the head it came from, `updatedFromApproval`), the one whose current run of approvals began first
+ * (`approvalRunStart`, #1007), ties to the lower item id. A branch update whose approval is carried
+ * to the new head so keeps its place. `since` is that run's start. null when
  * there is none, or the zone sets 0. Items in `skip` hold none: a head held by a shared CI failure
  * (#991) cannot merge until it clears, so it keeps no green PR waiting.
  */
@@ -591,13 +622,17 @@ export function mergeHolder(
     if (skip.has(item.id)) continue;
     const pr = getPullRequest(db, item.id);
     if (!pr || pr.state !== 'open') continue;
-    const latest = verdictsForHead(db, item.id, pr.headSha).at(-1);
+    const all = verdictsForItem(db, item.id);
+    const latest =
+      verdictsForHead(db, item.id, pr.headSha).at(-1) ??
+      (zone.baseSync === 'always' ? undefined : updatedFromApproval(db, all));
     if (latest?.decision !== 'approve') continue;
     const age = now.getTime() - Date.parse(latest.createdAt);
     if (!(age <= limit)) continue;
+    const since = approvalRunStart(all) ?? latest.createdAt;
     // Items come in id order, so a strict comparison leaves a tie with the lower id.
-    if (holder === null || Date.parse(latest.createdAt) < Date.parse(holder.since)) {
-      holder = { itemId: item.id, issueNumber: item.issueNumber, since: latest.createdAt };
+    if (holder === null || Date.parse(since) < Date.parse(holder.since)) {
+      holder = { itemId: item.id, issueNumber: item.issueNumber, since };
     }
   }
   return holder;

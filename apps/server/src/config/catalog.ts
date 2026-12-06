@@ -98,6 +98,7 @@ const PACE_KEYS = [
   'ciBacklogMinutes',
   'ciBacklogPrs',
   'mergeReservationMinutes',
+  'baseSync',
   'ciDeadlineMinutes',
   'outboxDeadlineMinutes',
   'pollSeconds',
@@ -575,6 +576,12 @@ const WORDS: Words[] = [
     'Minutes the oldest approval holds the merge',
     'The oldest approved pull request keeps the next merge for this long, so younger ones wait. 0 turns it off.',
     'number',
+  ),
+  z_(
+    'baseSync',
+    'When to bring a pull request up to date',
+    'On its turn: only the pull request next to merge is updated with the base, so each merge reruns one CI, not all of them. Always: every pull request is updated as soon as it falls behind.',
+    'select',
   ),
   z_(
     'ciDeadlineMinutes',
