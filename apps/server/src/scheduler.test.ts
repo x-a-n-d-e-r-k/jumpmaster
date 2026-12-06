@@ -5,10 +5,12 @@ import { type Db, openDb } from './db/open.js';
 import {
   getDrop,
   getWorkItem,
+  insertOutbox,
   listWorkItems,
   setWorkItemPrFiles,
   setWorkItemState,
   updateDrop,
+  updateOutbox,
   upsertDropZone,
   upsertPullRequest,
   upsertWorkItem,
@@ -17,12 +19,15 @@ import { ciBacklogSubject } from './flow/ci-backlog.js';
 import {
   ciBacklogHold,
   enqueueNext,
+  implementHold,
+  mergeStall,
   OVERLAP_PREFIX,
   placementPaths,
+  STALL_MIN_OPEN,
   zoneHold,
   zonePass,
 } from './scheduler.js';
-import { t0, tmpDbFile } from './test/helpers.js';
+import { plus, t0, tmpDbFile } from './test/helpers.js';
 import { DEFAULT_USAGE_CONFIG } from './usage.js';
 import type { CredentialProblem } from './vault/problems.js';
 
@@ -409,6 +414,158 @@ describe('enqueueNext holds back an item overlapping one building now (#843)', (
     expect(started(enqueueNext(db, two, 'v1', DEFAULT_USAGE_CONFIG, t0))).toBe(building.id);
     const next = add(2, 0, placement('src/a.ts'));
     expect(started(enqueueNext(db, two, 'v1', DEFAULT_USAGE_CONFIG, t0))).toBe(next.id);
+  });
+});
+
+describe('mergeStall (#989)', () => {
+  const H = 3_600_000;
+  const stall = { mergeStallHours: 4 };
+  const last = t0.toISOString();
+
+  test('STALL_MIN_OPEN is 3', () => {
+    expect(STALL_MIN_OPEN).toBe(3);
+  });
+
+  test('exactly H hours holds, and past it', () => {
+    expect(mergeStall(stall, 5, last, plus(t0, 4 * H))).toBe(
+      'waiting: no merge in 4h with 5 open PRs',
+    );
+    expect(mergeStall(stall, 5, last, plus(t0, 4 * H + 60_000))).toBe(
+      'waiting: no merge in 4h with 5 open PRs',
+    );
+  });
+
+  test('H hours minus a minute does not hold', () => {
+    expect(mergeStall(stall, 5, last, plus(t0, 4 * H - 60_000))).toBeNull();
+  });
+
+  test('below STALL_MIN_OPEN open PRs does not hold; at it, it does', () => {
+    expect(mergeStall(stall, 2, last, plus(t0, 10 * H))).toBeNull();
+    expect(mergeStall(stall, 3, last, plus(t0, 10 * H))).toBe(
+      'waiting: no merge in 4h with 3 open PRs',
+    );
+  });
+
+  test('key 0 does not hold', () => {
+    expect(mergeStall({ mergeStallHours: 0 }, 20, last, plus(t0, 96 * H))).toBeNull();
+  });
+
+  test('no clock start does not hold', () => {
+    expect(mergeStall(stall, 5, null, plus(t0, 96 * H))).toBeNull();
+  });
+});
+
+describe('enqueueNext holds new implements while merges stall (#989)', () => {
+  const H = 3_600_000;
+  const stalled = { ...zone, mergeStallHours: 4 };
+  const started = (id: string | null) => (id === null ? null : getDrop(db, id)?.workItemId);
+  const implementDrops = () =>
+    (
+      db.prepare("SELECT COUNT(*) AS n FROM drops WHERE role = 'implement'").get() as {
+        n: number;
+      }
+    ).n;
+  /** A pr_open item whose PR was first seen at `when`. */
+  const openPr = (n: number, when: Date = t0) => {
+    const item = add(n, 5);
+    setWorkItemState(db, item.id, 'pr_open', undefined, when);
+    upsertPullRequest(
+      db,
+      { workItemId: item.id, number: n, headRef: `agent/issue-${n}`, headSha: 's', state: 'open' },
+      when,
+    );
+    setWorkItemPrFiles(db, item.id, []);
+    return item;
+  };
+  const outboxMerge = (itemId: number, when: Date) => {
+    insertOutbox(db, {
+      id: `o-${itemId}`,
+      opKey: `merge:${itemId}`,
+      kind: 'merge',
+      workItemId: itemId,
+      zoneId: 'main',
+      payloadJson: '{}',
+      state: 'pending',
+      createdAt: when.toISOString(),
+    });
+    updateOutbox(db, `merge:${itemId}`, { state: 'done' }, when);
+  };
+
+  test('stalled: no implement drop row is inserted; after a merge is recorded, one is', () => {
+    const merged = openPr(9);
+    outboxMerge(merged.id, t0);
+    setWorkItemState(db, merged.id, 'done', 'merged', t0);
+    for (let n = 10; n < 15; n++) openPr(n);
+    const top = add(1, 0);
+    const now = plus(t0, 4 * H + 60_000);
+    expect(implementHold(db, stalled, now)).toBe('waiting: no merge in 4h with 5 open PRs');
+    expect(enqueueNext(db, stalled, 'v1', DEFAULT_USAGE_CONFIG, now)).toBeNull();
+    expect(implementDrops()).toBe(0);
+    expect(getWorkItem(db, top.id)?.state).toBe('ready');
+    // Under the threshold, the same zone starts one.
+    expect(implementHold(db, stalled, plus(t0, 4 * H - 60_000))).toBeNull();
+    // A PR merges (through the outbox) while still 5 stay open: the clock restarts.
+    const next = openPr(15);
+    outboxMerge(next.id, now);
+    setWorkItemState(db, next.id, 'done', 'merged', now);
+    expect(started(enqueueNext(db, stalled, 'v1', DEFAULT_USAGE_CONFIG, now))).toBe(top.id);
+    expect(implementDrops()).toBe(1);
+  });
+
+  test('a merge seen on the forge (no outbox row) restarts the clock too', () => {
+    const items = [10, 11, 12, 13].map((n) => openPr(n));
+    const top = add(1, 0);
+    const now = plus(t0, 5 * H);
+    expect(enqueueNext(db, stalled, 'v1', DEFAULT_USAGE_CONFIG, now)).toBeNull();
+    setWorkItemState(db, items[0]!.id, 'done', 'merged', now);
+    expect(started(enqueueNext(db, stalled, 'v1', DEFAULT_USAGE_CONFIG, now))).toBe(top.id);
+  });
+
+  test('with no merge ever, the clock starts at the earliest open PR of the pr_open items', () => {
+    // A closed item's older PR row does not start the clock.
+    const gone = openPr(9, plus(t0, -48 * H));
+    setWorkItemState(db, gone.id, 'done', 'closed', t0);
+    openPr(10, plus(t0, 1 * H));
+    openPr(11, plus(t0, 2 * H));
+    openPr(12, plus(t0, 3 * H));
+    add(1, 0);
+    expect(implementHold(db, stalled, plus(t0, 5 * H - 60_000))).toBeNull();
+    expect(implementHold(db, stalled, plus(t0, 5 * H))).toBe(
+      'waiting: no merge in 4h with 3 open PRs',
+    );
+    expect(enqueueNext(db, stalled, 'v1', DEFAULT_USAGE_CONFIG, plus(t0, 5 * H))).toBeNull();
+    expect(implementDrops()).toBe(0);
+  });
+
+  test('with no merge ever and no PR row for the pr_open items, nothing holds', () => {
+    for (let n = 10; n < 15; n++) setWorkItemState(db, add(n, 5).id, 'pr_open', undefined, t0);
+    const top = add(1, 0);
+    const now = plus(t0, 96 * H);
+    expect(implementHold(db, stalled, now)).toBeNull();
+    expect(started(enqueueNext(db, stalled, 'v1', DEFAULT_USAGE_CONFIG, now))).toBe(top.id);
+  });
+
+  test('2 open PRs never hold, nor mergeStallHours 0', () => {
+    openPr(10);
+    openPr(11);
+    const top = add(1, 0);
+    const now = plus(t0, 10 * H);
+    expect(implementHold(db, stalled, now)).toBeNull();
+    for (let n = 12; n < 30; n++) openPr(n);
+    expect(implementHold(db, { ...zone, mergeStallHours: 0 }, plus(t0, 96 * H))).toBeNull();
+    expect(
+      started(enqueueNext(db, { ...zone, mergeStallHours: 0 }, 'v1', DEFAULT_USAGE_CONFIG, now)),
+    ).toBe(top.id);
+  });
+
+  test('when the open PR cap and the hold both apply, the cap is the reason', () => {
+    for (let n = 10; n < 15; n++) openPr(n);
+    add(1, 0);
+    const both = { ...stalled, maxOpenPrs: 3 };
+    const now = plus(t0, 10 * H);
+    expect(mergeStall(both, 5, t0.toISOString(), now)).not.toBeNull();
+    expect(implementHold(db, both, now)).toBe('waiting: 5 open PRs (cap 3)');
+    expect(enqueueNext(db, both, 'v1', DEFAULT_USAGE_CONFIG, now)).toBeNull();
   });
 });
 

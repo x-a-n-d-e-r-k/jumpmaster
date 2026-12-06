@@ -64,8 +64,8 @@ import {
   ciBacklogHold,
   enqueueImplement,
   enqueueNext,
+  implementHold,
   isBlocked,
-  openPrCap,
   readyCandidates,
 } from '../scheduler.js';
 import { baseSyncExhausted, chargeBudget, creditBaseSync } from './budgets.js';
@@ -693,15 +693,14 @@ export async function reconcileZone(
       (o) => o.action === 'would_enqueue:resume' && o.lastAt === now.toISOString(),
     ).length;
     // The same holds as enqueueNext (#291): an open PR changing a file the Placement names, the
-    // zone's open PR cap, and its CI backlog (#997).
+    // zone's open PR cap, its merge-stall hold (#989) and its CI backlog (#997).
     const candidates = readyCandidates(db, zone.id, branchUnknown);
     for (const { item: i, overlap } of candidates)
       if (overlap !== null)
         recordObservation(db, zone.id, i.id, 'would_wait:overlap', overlap, now);
     const ciHold = ciBacklogHold(db, zone.id);
     if (ciHold !== null) recordObservation(db, zone.id, null, 'would_wait:ci_backlog', ciHold, now);
-    const capped =
-      openPrCap(zone, listWorkItems(db, zone.id, 'pr_open').length) !== null || ciHold !== null;
+    const capped = implementHold(db, zone, now) !== null || ciHold !== null;
     const slots = capped ? 0 : Math.max(0, (zone.maxConcurrentImplement ?? 1) - resumes);
     const picks = candidates.filter((c) => c.overlap === null).map((c) => c.item);
     for (const pick of picks.slice(0, slots)) {

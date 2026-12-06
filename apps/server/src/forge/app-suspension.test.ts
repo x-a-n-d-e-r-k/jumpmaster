@@ -1,9 +1,10 @@
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 import type { AppEntryRead, AppRole } from '../vault/github-app-entries.js';
 import type { ResolvedApps } from '../vault/resolution.js';
 import {
   type AppInstallation,
   appInstallationsOf,
+  SUSPENSION_TIMEOUT_MS,
   suspendAll,
   unsuspendAll,
 } from './app-suspension.js';
@@ -142,9 +143,17 @@ describe('suspendAll / unsuspendAll', () => {
   test('a call that never answers fails with status 0 after the deadline', async () => {
     const calls: string[] = [];
     const b = broker(calls, (id) => (id === 2 ? new Promise<void>(() => {}) : Promise.resolve()));
+    // The deadline is read off the timers set, not a wall clock a loaded CI host can stretch; the
+    // wall-clock bound only shows the default deadline was not waited.
+    const timers = vi.spyOn(globalThis, 'setTimeout');
     const started = Date.now();
     const r = await suspendAll(LIST, () => b, { timeoutMs: 30 });
-    expect(Date.now() - started).toBeLessThan(2000);
+    const elapsed = Date.now() - started;
+    const delays = timers.mock.calls.map((c) => c[1]);
+    timers.mockRestore();
+    expect(delays.filter((d) => d === 30)).toHaveLength(LIST.length);
+    expect(delays).not.toContain(SUSPENSION_TIMEOUT_MS);
+    expect(elapsed).toBeLessThan(SUSPENSION_TIMEOUT_MS);
     expect(r).toEqual({
       ok: 2,
       failed: [{ owner: 'b', role: 'author', installationId: 2, status: 0 }],

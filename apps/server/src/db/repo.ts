@@ -1267,6 +1267,41 @@ export function listMergesSince(
     .all(since.toISOString()) as Array<{ zoneId: string; at: string; workItemId: number | null }>;
 }
 
+/**
+ * The latest time a PR in the zone merged, or null if none ever did (#989). Both paths count: a
+ * merge Jumpmaster made through its outbox, and one made on the forge and seen by `decide`, which
+ * ends the item `done` with reason `merged`.
+ */
+export function lastMergeAt(db: Db, zoneId: string): string | null {
+  const row = db
+    .prepare(
+      `SELECT MAX(at) AS at FROM (
+         SELECT o.updated_at AS at FROM outbox o
+         LEFT JOIN work_items w ON w.id = o.work_item_id
+         WHERE o.kind = 'merge' AND o.state = 'done' AND COALESCE(w.drop_zone_id, o.zone_id) = ?
+         UNION ALL
+         SELECT updated_at AS at FROM work_items
+         WHERE drop_zone_id = ? AND state = 'done' AND reason = 'merged')`,
+    )
+    .get(zoneId, zoneId) as { at: string | null };
+  return row.at;
+}
+
+/**
+ * When the earliest PR of the zone's current `pr_open` items was first seen (its row's
+ * `head_first_seen_at`), or null when none of them has a PR row (#989).
+ */
+export function earliestOpenPrAt(db: Db, zoneId: string): string | null {
+  const row = db
+    .prepare(
+      `SELECT MIN(p.head_first_seen_at) AS at FROM pull_requests p
+       JOIN work_items w ON w.id = p.work_item_id
+       WHERE w.drop_zone_id = ? AND w.state = 'pr_open'`,
+    )
+    .get(zoneId) as { at: string | null };
+  return row.at;
+}
+
 export function listOutbox(db: Db, states: OutboxState[], zoneId?: string): OutboxRow[] {
   if (states.length === 0) return [];
   const marks = states.map(() => '?').join(', ');
