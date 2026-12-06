@@ -7,7 +7,8 @@ import { makeZone } from '../test/fixtures.js';
 import type { AppEntryRead, AppRole } from '../vault/github-app-entries.js';
 import type { ResolvedApps } from '../vault/resolution.js';
 import { createAppTokenSource } from './app-tokens.js';
-import { GitHubForge } from './github.js';
+import { appBudgetIdentity, GitHubForge } from './github.js';
+import { credentialKey } from './github-budget.js';
 import { makeReadForgeFor, type ReadForgeConfig } from './read-forge.js';
 import { ScrubSet } from './scrub-set.js';
 
@@ -244,6 +245,15 @@ describe('the doctor with makeReadForgeFor', () => {
       .reply(200, [{ name: 'package.json' }]);
     expect(one(await w.run(), 'forge.private-clone')).toMatchObject({ status: 'pass' });
     expect(appCalls()).toEqual([]);
+  });
+
+  test('the app read forge shares the reviewer app installation budget key, the same on every build', () => {
+    const l = live({ apps: reviewerApp() });
+    const make = makeReadForgeFor(l, source(l));
+    const a = make('main') as GitHubForge;
+    const b = make('main') as GitHubForge;
+    expect(a.budgetKey).toBe(b.budgetKey);
+    expect(a.budgetKey).toBe(credentialKey(appBudgetIdentity('octo', '200', 'rev')));
   });
 });
 

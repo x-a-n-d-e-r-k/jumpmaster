@@ -12,6 +12,7 @@ import {
   type WorkItem,
 } from './db/repo.js';
 import type { DoctorCheck } from './doctor/checks.js';
+import { credentialKey, noteHeaders, noteLimited, resetBudgets } from './forge/github-budget.js';
 import {
   cannotRunText,
   lastPassAt,
@@ -1443,5 +1444,43 @@ describe('a stick whose egress ceiling a zone exceeds (#780)', () => {
       t0,
     );
     expect(statusInputOf({ db, config, now: t0, pages }).zones[0]?.cannotRun).toBeUndefined();
+  });
+});
+
+describe('GitHub API budget (#995)', () => {
+  const TOKEN = 'ghp_' + 'statusstatusstatusstatusstatus012345';
+  const pages = { zones: true, settings: true, credentials: true };
+  const config = { dropZones: [], usage: usageCfg, secrets: {} } as unknown as Config;
+  const reset = Date.parse('2026-12-06T23:06:00Z') / 1000;
+
+  test('each credential with data gets its line, and the waiting suffix while blocked', () => {
+    resetBudgets();
+    const db = openDb(tmpDbFile());
+    const now = new Date('2026-12-06T22:50:00Z');
+    expect(statusInputOf({ db, config, now, pages }).githubBudget).toBeUndefined();
+    const key = credentialKey(TOKEN);
+    noteHeaders(key, {
+      'x-ratelimit-limit': '5000',
+      'x-ratelimit-remaining': '4200',
+      'x-ratelimit-reset': String(reset),
+    });
+    const texts = (at: Date) =>
+      (statusOf(statusInputOf({ db, config, now: at, pages }), at).also ?? []).map((a) => a.text);
+    expect(texts(now)).toContain('GitHub API: 4200/5000, resets 23:06 UTC');
+    noteLimited(
+      key,
+      Object.assign(new Error('API rate limit exceeded'), {
+        status: 403,
+        response: { headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(reset) } },
+      }),
+      now,
+    );
+    expect(texts(now)).toContain('GitHub API: 0/5000, resets 23:06 UTC, waiting until 23:06 UTC');
+    // At the reset the wait is over: the line stays, the suffix goes.
+    expect(texts(new Date(reset * 1000))).toContain('GitHub API: 0/5000, resets 23:06 UTC');
+    const all = JSON.stringify(statusOf(statusInputOf({ db, config, now, pages }), now));
+    expect(all).not.toContain(TOKEN);
+    expect(all).not.toContain(key);
+    resetBudgets();
   });
 });

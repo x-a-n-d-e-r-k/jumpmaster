@@ -445,6 +445,14 @@ export const DropZoneObject = z
      * Absent: no cap. Resolve, heal, review, resume and crew drops are never held by it.
      */
     maxOpenPrs: z.number().int().min(1).max(50).optional(),
+    /**
+     * The CI backlog check (#997): when `ciBacklogPrs` or more open PRs have checks that have waited
+     * `ciBacklogMinutes` for a runner, one briefing is raised and no new implement starts. 0 minutes
+     * turns it off. Absent: `CI_BACKLOG_DEFAULTS`, applied when read (`ciBacklogSettings`), so a
+     * stored zone document stays as it was.
+     */
+    ciBacklogMinutes: z.number().int().min(0).max(1440).optional(),
+    ciBacklogPrs: z.number().int().min(2).max(50).optional(),
     /** How long an unresolved forge write may stay unknown; defaults to ciDeadlineMinutes. */
     outboxDeadlineMinutes: z.number().positive().optional(),
     /** Names of secrets for gate steps; values come from JM_ZONE_SECRET_<ZONE>_<NAME>[_FILE]. */
@@ -826,6 +834,17 @@ export const EditableSchema = z.object({
 /** A loaded zone: `image` is always resolved (from the preset when it wasn't given). */
 export type DropZoneConfig = Omit<z.infer<typeof DropZoneSchema>, 'image'> & { image: string };
 export type Budgets = DropZoneConfig['budgets'];
+
+/** The CI backlog check's settings when a zone leaves them unset (#997): on by default. */
+export const CI_BACKLOG_DEFAULTS = { minutes: 60, prs: 3 } as const;
+
+/** A zone's CI backlog settings, defaults applied. `minutes` 0 means the check is off. */
+export const ciBacklogSettings = (
+  zone: Pick<DropZoneConfig, 'ciBacklogMinutes' | 'ciBacklogPrs'>,
+): { minutes: number; prs: number } => ({
+  minutes: zone.ciBacklogMinutes ?? CI_BACKLOG_DEFAULTS.minutes,
+  prs: zone.ciBacklogPrs ?? CI_BACKLOG_DEFAULTS.prs,
+});
 
 /**
  * Whether sync holds back a trusted human ready issue that fails the drop-ready format and sends

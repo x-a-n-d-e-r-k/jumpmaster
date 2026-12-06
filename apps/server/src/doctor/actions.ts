@@ -160,6 +160,7 @@ const TABLE: Record<string, Rule> = {
   'config.file': settings(SYSTEM_HISTORY_HREF, 'Open System, History'),
   'config.uid': docs,
   'transcripts.retention': docs,
+  'install.github-rate-limit': docs,
   'config.secret-files': docs,
   // Server's install settings carry the restart-pending badge and the restart command.
   'config.restart': settings(SYSTEM_SERVER_HREF, 'Open System, Server'),

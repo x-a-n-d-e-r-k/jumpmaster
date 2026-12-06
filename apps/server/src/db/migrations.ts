@@ -1906,33 +1906,74 @@ ALTER TABLE briefings ADD COLUMN lead_why TEXT;
 `;
 
 /**
- * v73 (#991): one CI failure shared by many open PRs is briefed once, so `briefings.kind` gains
- * `shared_failure`. SQLite's rebuild of `briefings`, foreign keys off (`rulings` and
- * `crew_retries` reference it), every row and column kept.
+ * v73 (#997): a zone's CI checks waiting too long for a runner raise one briefing, so
+ * `briefings.kind` gains `ci_backlog`. SQLite's rebuild of `briefings`, foreign keys off
+ * (`rulings`, `crew_retries` and `crew_done_claims` reference it), every row and column kept.
  */
 const V73_SQL = `
 CREATE TABLE new_briefings (
-  id                 INTEGER PRIMARY KEY,
-  zone_id            TEXT NOT NULL,
-  kind               TEXT NOT NULL CHECK (kind IN ('parked','promote','promote_held',
-                       'refute_exhausted','crew','credits_required','objective_done',
-                       'goal_change','shared_failure')),
-  subject            TEXT NOT NULL,
-  decision           TEXT NOT NULL,
-  why                TEXT NOT NULL,
-  options_json       TEXT NOT NULL,
-  recommendation     TEXT NOT NULL DEFAULT '',
-  on_hold            TEXT NOT NULL DEFAULT '',
-  source             TEXT NOT NULL CHECK (source IN ('server','crew','mcp')),
-  source_ref         TEXT,
-  state              TEXT NOT NULL CHECK (state IN ('open','ruled','withdrawn','dismissed')),
-  diagnose_attempts  INTEGER NOT NULL DEFAULT 0,
-  created_at         TEXT NOT NULL,
-  updated_at         TEXT NOT NULL,
-  diagnosis          TEXT,
-  diagnosis_basis    TEXT,
+  id                    INTEGER PRIMARY KEY,
+  zone_id               TEXT NOT NULL,
+  kind                  TEXT NOT NULL CHECK (kind IN ('parked','promote','promote_held',
+                          'refute_exhausted','crew','credits_required','objective_done',
+                          'goal_change','ci_backlog')),
+  subject               TEXT NOT NULL,
+  decision              TEXT NOT NULL,
+  why                   TEXT NOT NULL,
+  options_json          TEXT NOT NULL,
+  recommendation        TEXT NOT NULL DEFAULT '',
+  on_hold               TEXT NOT NULL DEFAULT '',
+  source                TEXT NOT NULL CHECK (source IN ('server','crew','mcp')),
+  source_ref            TEXT,
+  state                 TEXT NOT NULL CHECK (state IN ('open','ruled','withdrawn','dismissed')),
+  diagnose_attempts     INTEGER NOT NULL DEFAULT 0,
+  created_at            TEXT NOT NULL,
+  updated_at            TEXT NOT NULL,
+  diagnosis             TEXT,
+  diagnosis_basis       TEXT,
   diagnose_stale_reruns INTEGER NOT NULL DEFAULT 0,
-  lead_why           TEXT
+  lead_why              TEXT
+);
+INSERT INTO new_briefings (id, zone_id, kind, subject, decision, why, options_json, recommendation,
+  on_hold, source, source_ref, state, diagnose_attempts, created_at, updated_at, diagnosis,
+  diagnosis_basis, diagnose_stale_reruns, lead_why)
+SELECT id, zone_id, kind, subject, decision, why, options_json, recommendation, on_hold, source,
+  source_ref, state, diagnose_attempts, created_at, updated_at, diagnosis, diagnosis_basis,
+  diagnose_stale_reruns, lead_why
+FROM briefings;
+DROP TABLE briefings;
+ALTER TABLE new_briefings RENAME TO briefings;
+CREATE UNIQUE INDEX briefings_open_subject ON briefings(zone_id, subject) WHERE state = 'open';
+`;
+
+/**
+ * v74 (#991): one CI failure shared by many open PRs is briefed once, so `briefings.kind` gains
+ * `shared_failure`. SQLite's rebuild of `briefings`, foreign keys off
+ * (`rulings`, `crew_retries` and `crew_done_claims` reference it), every row and column kept.
+ */
+const V74_SQL = `
+CREATE TABLE new_briefings (
+  id                    INTEGER PRIMARY KEY,
+  zone_id               TEXT NOT NULL,
+  kind                  TEXT NOT NULL CHECK (kind IN ('parked','promote','promote_held',
+                          'refute_exhausted','crew','credits_required','objective_done',
+                          'goal_change','ci_backlog','shared_failure')),
+  subject               TEXT NOT NULL,
+  decision              TEXT NOT NULL,
+  why                   TEXT NOT NULL,
+  options_json          TEXT NOT NULL,
+  recommendation        TEXT NOT NULL DEFAULT '',
+  on_hold               TEXT NOT NULL DEFAULT '',
+  source                TEXT NOT NULL CHECK (source IN ('server','crew','mcp')),
+  source_ref            TEXT,
+  state                 TEXT NOT NULL CHECK (state IN ('open','ruled','withdrawn','dismissed')),
+  diagnose_attempts     INTEGER NOT NULL DEFAULT 0,
+  created_at            TEXT NOT NULL,
+  updated_at            TEXT NOT NULL,
+  diagnosis             TEXT,
+  diagnosis_basis       TEXT,
+  diagnose_stale_reruns INTEGER NOT NULL DEFAULT 0,
+  lead_why              TEXT
 );
 INSERT INTO new_briefings (id, zone_id, kind, subject, decision, why, options_json, recommendation,
   on_hold, source, source_ref, state, diagnose_attempts, created_at, updated_at, diagnosis,
@@ -2020,6 +2061,7 @@ export const MIGRATIONS: Migration[] = [
   { version: 71, sql: V71_SQL },
   { version: 72, sql: V72_SQL },
   { version: 73, sql: V73_SQL, foreignKeysOff: true },
+  { version: 74, sql: V74_SQL, foreignKeysOff: true },
 ];
 
 /**

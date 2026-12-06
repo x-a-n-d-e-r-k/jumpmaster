@@ -22,6 +22,7 @@ import type { Pages } from './doctor/actions.js';
 import { type DoctorCheck, doctorDropWait, liveSticks } from './doctor/checks.js';
 import { latestDoctorRun } from './doctor/run.js';
 import { isReservationReason } from './flow/decide.js';
+import { type BudgetRow, budgetSnapshot, hhmmUtc } from './forge/github-budget.js';
 import { listGoalChanges } from './goal-change.js';
 import { missingFor, zoneRequirements } from './leases.js';
 import { missingWords } from './missing-words.js';
@@ -165,7 +166,23 @@ export type StatusInput = {
    * shows it; the UI passes the repository name (ui/zone-name.ts). Links keep the id.
    */
   zoneName?: (id: string) => string;
+  /** Each GitHub credential's rate-limit budget as last seen (`budgetSnapshot`, #995). */
+  githubBudget?: BudgetRow[];
 };
+
+/**
+ * One GitHub credential's budget (#995): `GitHub API: <remaining>/<limit>, resets <HH:MM UTC>`,
+ * and `, waiting until <HH:MM UTC>` while its zones' passes wait. Null for one with no data.
+ */
+export function githubBudgetText(row: BudgetRow, now: Date): string | null {
+  if (row.remaining === null || row.limit === null) return null;
+  const reset = row.resetAt ? `, resets ${hhmmUtc(row.resetAt)}` : '';
+  const waiting =
+    row.blockedUntil && Date.parse(row.blockedUntil) > now.getTime()
+      ? `, waiting until ${hhmmUtc(row.blockedUntil)}`
+      : '';
+  return `GitHub API: ${row.remaining}/${row.limit}${reset}${waiting}`;
+}
 
 /** Home's Needs you (#625): where `/briefings` went. */
 export const NEEDS_YOU_HREF = '/#waiting-on-you';
@@ -345,6 +362,10 @@ export function statusOf(input: StatusInput, now: Date): Status {
             text: `${name(z.id)} is ${z.mode === 'observe' ? 'observing' : z.mode}`,
             href: zoneHref(z.id),
           });
+    for (const row of input.githubBudget ?? []) {
+      const text = githubBudgetText(row, now);
+      if (text) also.push({ text });
+    }
     if (input.restartPending) also.push({ text: 'a setting takes effect at the next restart' });
     if (input.lastPassAt === undefined) also.push({ text: 'no pass yet since start' });
     return also.length > 0 ? { ...s, also } : s;
@@ -790,6 +811,7 @@ export function statusInputOf(o: {
   const gateCount = db.prepare(
     "SELECT COUNT(*) AS n FROM drop_events WHERE drop_id = ? AND kind = 'gate'",
   );
+  const githubBudget = budgetSnapshot();
   const opt = <K extends string, V>(k: K, v: V | null | undefined) =>
     (v === null || v === undefined ? {} : { [k]: v }) as Partial<Record<K, V>>;
   return {
@@ -873,6 +895,7 @@ export function statusInputOf(o: {
     outboxRetrying: listOutbox(db, ['unknown']),
     restartPending: (store?.status().restartPending.length ?? 0) > 0,
     pages: o.pages,
+    ...(githubBudget.length > 0 ? { githubBudget } : {}),
   };
 }
 

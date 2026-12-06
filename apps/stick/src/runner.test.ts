@@ -3040,15 +3040,27 @@ describe('a provided mirror: the clone container before the agent (issue #860)',
     expect(w.d.order).toEqual([
       `volume ${MIRROR_VOL}`,
       'plan',
+      'clone-network',
       'clone',
       'grant',
       'removeAndWait jumpmaster-clone-d1-3',
+      'teardown',
       'trooper',
       'result',
       `removeAndWait ${AGENT}`,
       `removeVolume ${MIRROR_VOL}`,
     ]);
     expect(w.client.cloneCalls).toEqual(['plan', 'grant']);
+    // Without egress the clone still gets its own network, which only it joins.
+    expect(w.d.cloneNet).toEqual({
+      name: 'jm-clone-d1-3',
+      labels: { 'jumpmaster.drop': 'd1', 'jumpmaster.epoch': '3', 'jumpmaster.stick': 's1' },
+      pool: '172.30.0.0/16',
+    });
+    expect(w.d.cloneStarted?.network).toBe('jm-clone-d1-3');
+    expect(w.d.cloneStarted?.egress).toBeUndefined();
+    expect(w.d.removedNetworks).toEqual(['jm-clone-d1-3']);
+    expect(w.d.started?.network).toBeUndefined();
     expect(w.d.started?.mirror?.volume).toMatch(/^jm-mirror-d1-3-[0-9a-f]{8}$/);
     expect(w.d.started?.mirror?.target).toBe('/jm/mirror');
     expect(w.d.started?.clone).toBeUndefined();
@@ -3101,9 +3113,11 @@ describe('a provided mirror: the clone container before the agent (issue #860)',
       expect(w.d.order).toEqual([
         `volume ${MIRROR_VOL}`,
         'plan',
+        'clone-network',
         'clone',
         'grant',
         'removeAndWait jumpmaster-clone-d1-3',
+        'teardown',
         `removeVolume ${MIRROR_VOL}`,
         'result',
       ]);
@@ -3129,9 +3143,11 @@ describe('a provided mirror: the clone container before the agent (issue #860)',
     expect(w.d.order).toEqual([
       `volume ${MIRROR_VOL}`,
       'plan',
+      'clone-network',
       'clone',
       'grant',
       'removeAndWait jumpmaster-clone-d1-3',
+      'teardown',
       'result',
     ]);
     expect(w.d.started).toBeUndefined();
@@ -3212,9 +3228,11 @@ describe('a provided mirror: the clone container before the agent (issue #860)',
     expect(w.d.order).toEqual([
       `volume ${MIRROR_VOL}`,
       'plan',
+      'clone-network',
       'clone',
       'grant',
       'removeAndWait jumpmaster-clone-d1-3',
+      'teardown',
       'volume jm-drop-d1-3',
       'init trooper:base',
       'trooper',

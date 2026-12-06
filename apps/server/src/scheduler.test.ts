@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, test } from 'vitest';
+import { raiseBriefing, withdrawBriefing } from './briefings.js';
 import type { DropZoneConfig } from './config.js';
 import { type Db, openDb } from './db/open.js';
 import {
@@ -12,7 +13,15 @@ import {
   upsertPullRequest,
   upsertWorkItem,
 } from './db/repo.js';
-import { enqueueNext, OVERLAP_PREFIX, placementPaths, zoneHold, zonePass } from './scheduler.js';
+import { ciBacklogSubject } from './flow/ci-backlog.js';
+import {
+  ciBacklogHold,
+  enqueueNext,
+  OVERLAP_PREFIX,
+  placementPaths,
+  zoneHold,
+  zonePass,
+} from './scheduler.js';
 import { sharedFailures, syncSharedFailureBriefings } from './shared-failure.js';
 import { t0, tmpDbFile } from './test/helpers.js';
 import { DEFAULT_USAGE_CONFIG } from './usage.js';
@@ -424,5 +433,57 @@ describe('enqueueNext starts no implement while a shared CI failure is open (#99
     const id = enqueueNext(db, zone, 'v1', DEFAULT_USAGE_CONFIG, t0);
     expect(id === null ? null : getDrop(db, id)?.workItemId).toBe(top.id);
     expect(getWorkItem(db, top.id)?.reason).toBeNull();
+  });
+});
+
+describe('an open ci_backlog briefing holds new implements in its zone (#997)', () => {
+  const raise = (zoneId: string, prs: number[]) =>
+    raiseBriefing(
+      db,
+      {
+        zoneId,
+        kind: 'ci_backlog',
+        subject: ciBacklogSubject(zoneId),
+        decision: 'd',
+        why: 'w',
+        options: [{ id: 'noted', label: 'Noted', effect: 'none' }],
+        source: 'server',
+        sourceRef: prs.join(','),
+      },
+      t0,
+    );
+
+  test('no implement starts while it is open, with the exact wait reason; withdrawn, one starts', () => {
+    const top = add(1, 0);
+    raise('main', [10, 11, 12]);
+    expect(ciBacklogHold(db, 'main')).toBe(
+      'waiting: CI backlog (3 pull requests waiting for a runner)',
+    );
+    expect(enqueueNext(db, zone, 'v1', DEFAULT_USAGE_CONFIG, t0)).toBeNull();
+    expect(getWorkItem(db, top.id)?.state).toBe('ready');
+    withdrawBriefing(db, 'main', ciBacklogSubject('main'), t0);
+    expect(ciBacklogHold(db, 'main')).toBeNull();
+    const id = enqueueNext(db, zone, 'v1', DEFAULT_USAGE_CONFIG, t0);
+    expect(id === null ? null : getDrop(db, id)?.workItemId).toBe(top.id);
+  });
+
+  test('an open briefing in zone A does not hold zone B', () => {
+    upsertDropZone(db, { id: 'b', repo: 'octo/b', defaultBranch: 'main', configJson: '{}' });
+    const inB = upsertWorkItem(db, {
+      dropZoneId: 'b',
+      issueNumber: 7,
+      title: 't',
+      body: 'b',
+      author: 'a',
+      priority: 0,
+      isFix: false,
+      issueCreatedAt: t0.toISOString(),
+    });
+    add(1, 0);
+    raise('main', [10, 11]);
+    expect(ciBacklogHold(db, 'b')).toBeNull();
+    const id = enqueueNext(db, { ...zone, id: 'b' }, 'v1', DEFAULT_USAGE_CONFIG, t0);
+    expect(id === null ? null : getDrop(db, id)?.workItemId).toBe(inB.id);
+    expect(enqueueNext(db, zone, 'v1', DEFAULT_USAGE_CONFIG, t0)).toBeNull();
   });
 });

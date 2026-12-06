@@ -348,6 +348,92 @@ test('a subnet conflict at create retries with the next subnet', async () => {
   ).rejects.toThrow('permission denied');
 });
 
+test('a clone network has a route out: not internal, no inhibit_ipv4, a pool subnet, no egress label', async () => {
+  const { docker, calls } = egressDocker({
+    existing: [{ Name: 'other', IPAM: { Config: [{ Subnet: '172.30.0.0/28' }] } }],
+  });
+  const labels = { 'jumpmaster.drop': 'd1', 'jumpmaster.epoch': '3', 'jumpmaster.stick': 's1' };
+  const got = await new DockerDriver(docker as never).createCloneNetwork(
+    'jm-clone-d1-3',
+    labels,
+    '172.30.0.0/16',
+  );
+  expect(got).toBe('jm-clone-d1-3');
+  const create = calls.find((c) => c.kind === 'createNetwork')?.o as Record<string, unknown>;
+  expect(create).toEqual({
+    Name: 'jm-clone-d1-3',
+    CheckDuplicate: true,
+    EnableIPv6: false,
+    Labels: labels,
+    IPAM: {
+      Driver: 'default',
+      Config: [{ Subnet: '172.30.0.16/28', IPRange: '172.30.0.24/29', Gateway: '172.30.0.17' }],
+    },
+  });
+  expect(create.Internal).toBeUndefined();
+  expect(create.Options).toBeUndefined();
+  expect(Object.keys(create.Labels as object)).not.toContain('jumpmaster.egress');
+});
+
+test('a clone network retries with the next subnet on a conflict, and nothing else', async () => {
+  const { docker, calls } = egressDocker({ conflicts: 2 });
+  await new DockerDriver(docker as never).createCloneNetwork('n', {}, '172.30.0.0/16');
+  const subnets = calls
+    .filter((c) => c.kind === 'createNetwork')
+    .map((c) => (c.o as { IPAM: { Config: { Subnet: string }[] } }).IPAM.Config[0]?.Subnet);
+  expect(subnets).toEqual(['172.30.0.0/28', '172.30.0.16/28', '172.30.0.32/28']);
+  const bad = egressDocker();
+  bad.docker.createNetwork = async () => {
+    throw Object.assign(new Error('permission denied'), { statusCode: 500 });
+  };
+  await expect(
+    new DockerDriver(bad.docker as never).createCloneNetwork('n', {}, '172.30.0.0/16'),
+  ).rejects.toThrow('permission denied');
+  const always = egressDocker({ conflicts: 1000 });
+  await expect(
+    new DockerDriver(always.docker as never).createCloneNetwork('n', {}, '172.30.0.0/16'),
+  ).rejects.toThrow(/no drop subnet/);
+});
+
+test('a clone start with a network and no egress is created on that network, never connected', async () => {
+  const { docker, calls } = egressDocker();
+  await new DockerDriver(docker as never).start({
+    image: 'i',
+    name: 'jumpmaster-clone-d1-3',
+    labels: {},
+    payload: '{}',
+    network: 'jm-clone-d1-3',
+    mirror: { volume: 'jm-mirror-d1-3-0123abcd', target: '/jm/mirror' },
+    clone: true,
+  });
+  const c = calls.find((x) => x.kind === 'createContainer')?.o as {
+    HostConfig: Record<string, unknown>;
+    NetworkingConfig?: unknown;
+  };
+  expect(c.HostConfig.NetworkMode).toBe('jm-clone-d1-3');
+  expect(c.HostConfig.Dns).toBeUndefined();
+  expect(c.HostConfig.Sysctls).toBeUndefined();
+  expect(c.NetworkingConfig).toBeUndefined();
+  expect(calls.some((x) => x.kind === 'connect')).toBe(false);
+});
+
+test('a non-clone start without a network sets no NetworkMode and connects nothing', async () => {
+  const { docker, calls } = egressDocker();
+  await new DockerDriver(docker as never).start({
+    image: 'i',
+    name: 'n',
+    labels: {},
+    payload: '{}',
+  });
+  const c = calls.find((x) => x.kind === 'createContainer')?.o as {
+    HostConfig: Record<string, unknown>;
+    NetworkingConfig?: unknown;
+  };
+  expect(c.HostConfig.NetworkMode).toBeUndefined();
+  expect(c.NetworkingConfig).toBeUndefined();
+  expect(calls.some((x) => x.kind === 'connect')).toBe(false);
+});
+
 test('with egress, the trooper and services join only the drop network with the dead DNS address', async () => {
   const { docker, calls } = egressDocker();
   const d = new DockerDriver(docker as never);

@@ -175,6 +175,7 @@ export async function runClone(
   if (deps.signal?.aborted || deps.halted?.()) stopFor('halted');
 
   let net: DropNet | undefined;
+  let cloneNet: string | undefined;
   let session: EgressSession | undefined;
   let netActive = false;
   let planEgress: ClonePlan['egress'];
@@ -236,6 +237,15 @@ export async function runClone(
           },
           ceiling,
         );
+      } else {
+        // Its own network all the same, with a route out: never the shared default bridge.
+        active.add(network);
+        netActive = true;
+        cloneNet = await driver.createCloneNetwork(
+          network,
+          labels,
+          deps.subnetPool ?? dropSubnetPool(process.env),
+        );
       }
       if (stopped) return stopOutcome(stopped);
 
@@ -251,7 +261,7 @@ export async function runClone(
         payload: JSON.stringify(payload),
         name,
         labels,
-        ...(net ? { network, egress: net } : {}),
+        ...(net ? { network, egress: net } : cloneNet ? { network: cloneNet } : {}),
         ...(ok.limits ? { limits: ok.limits } : {}),
         // The size limit rides in the env, not the strict payload or grant, which an older trooper
         // would reject with a new key. The trooper kills its fetch past it.
@@ -296,7 +306,7 @@ export async function runClone(
         if (hint) outcome = { ...outcome, reason: scrub(outcome.reason + hint) };
       }
     }
-    if (net) {
+    if (net || cloneNet) {
       await driver.removeServices(network, labels).catch((e: unknown) => {
         say('clone network not removed', { error: message(e) });
       });

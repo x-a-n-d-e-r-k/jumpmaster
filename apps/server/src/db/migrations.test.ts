@@ -2159,8 +2159,49 @@ test('v72 adds lead_why to briefings: existing rows read as null (#978)', () => 
   db.close();
 });
 
-test('v73 lets briefings.kind be shared_failure, every row and column kept (#991)', () => {
+test('v73 takes the ci_backlog kind and keeps every briefing and ruling (#997)', () => {
   const f = dbAt(72, (raw) =>
+    raw.exec(
+      `INSERT INTO briefings (id, zone_id, kind, subject, decision, why, options_json,
+         recommendation, on_hold, source, state, created_at, updated_at, diagnose_stale_reruns,
+         lead_why)
+       VALUES (1, 'main', 'objective_done', 'objective:o', 'd', 'w', '[]', 'r', '', 'server',
+         'ruled', 't', 't', 2, 'lw');
+       INSERT INTO rulings (id, zone_id, briefing_id, choice, created_at)
+       VALUES (1, 'main', 1, 'a', 't');`,
+    ),
+  );
+  const db = openDb(f);
+  expect(maxVersion(db)).toBe(MIGRATIONS.length);
+  expect(
+    db
+      .prepare(
+        'SELECT id, kind, recommendation AS r, diagnose_stale_reruns AS n, lead_why AS l FROM briefings',
+      )
+      .all(),
+  ).toEqual([{ id: 1, kind: 'objective_done', r: 'r', n: 2, l: 'lw' }]);
+  expect(count(db, 'rulings')).toBe(1);
+  db.prepare(
+    `INSERT INTO briefings (zone_id, kind, subject, decision, why, options_json, source, state,
+       created_at, updated_at)
+     VALUES ('main', 'ci_backlog', 'ci-backlog:main', 'd', 'w', '[]', 'server', 'open', 't', 't')`,
+  ).run();
+  expect(count(db, 'briefings')).toBe(2);
+  // The open-subject index survives the rebuild.
+  expect(() =>
+    db
+      .prepare(
+        `INSERT INTO briefings (zone_id, kind, subject, decision, why, options_json, source, state,
+           created_at, updated_at)
+         VALUES ('main', 'ci_backlog', 'ci-backlog:main', 'd', 'w', '[]', 'server', 'open', 't', 't')`,
+      )
+      .run(),
+  ).toThrow(/UNIQUE/);
+  db.close();
+});
+
+test('v74 lets briefings.kind be shared_failure, every row and column kept (#991)', () => {
+  const f = dbAt(73, (raw) =>
     raw.exec(
       `INSERT INTO briefings (id, zone_id, kind, subject, decision, why, options_json,
          recommendation, on_hold, source, state, created_at, updated_at, diagnose_stale_reruns,
