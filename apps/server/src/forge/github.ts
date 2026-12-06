@@ -518,7 +518,22 @@ export type CompareFile = {
   patch?: string;
 };
 
-/** The digest of a comparison's file list (see `Forge.changeDigest`). */
+/**
+ * A patch's changed lines: its `+` and `-` lines and `\ No newline at end of file` markers, in
+ * order and with their prefix. Hunk headers and context lines are dropped, so a base move that only
+ * shifts line numbers or edits nearby lines leaves them as they were (#1008).
+ */
+function changedLines(patch: string): string {
+  return patch
+    .split('\n')
+    .filter((l) => l.startsWith('+') || l.startsWith('-') || l.startsWith('\\'))
+    .join('\n');
+}
+
+/**
+ * The digest of a comparison's file list (see `Forge.changeDigest`): each file's path, status,
+ * previous path and changed lines. Never stored, so it can change without a migration.
+ */
 export function digestCompareFiles(files: readonly CompareFile[] | undefined): ChangeDigest {
   const incomplete: ChangeDigest = { digest: '', complete: false };
   if (files === undefined || files.length >= COMPARE_FILES_CAP) return incomplete;
@@ -528,7 +543,8 @@ export function digestCompareFiles(files: readonly CompareFile[] | undefined): C
     const fields = [f.filename, f.status, f.previous_filename ?? '', f.patch];
     // A NUL inside a field could move a record boundary: two different lists, one digest.
     if (fields.some((x) => x.includes('\0'))) return incomplete;
-    records.push({ path: f.filename, text: fields.join('\0') });
+    const text = [f.filename, f.status, f.previous_filename ?? '', changedLines(f.patch)];
+    records.push({ path: f.filename, text: text.join('\0') });
   }
   records.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   const text = records.map((r) => r.text).join('\0');

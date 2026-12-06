@@ -2,9 +2,10 @@ import nock from 'nock';
 import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from 'vitest';
 import { verifyCited } from '../crew/trail.js';
 import { branchProtectionProblems } from '../flow/guards.js';
+import { BASE_MOVE, githubCompare, gitlabCompare } from '../test/base-move.js';
 import { ACCESS, type FakeGitLab, fakeGitLab, type GitLabJobStatus } from '../test/fake-gitlab.js';
 import { makeZone } from '../test/fixtures.js';
-import { gitBlobSha, type TokenProvider } from './github.js';
+import { digestCompareFiles, gitBlobSha, type TokenProvider } from './github.js';
 import { GitLabForge, GitLabForgeError, GitLabUnsupportedError } from './gitlab.js';
 
 const GITLAB = 'https://gitlab.example.com';
@@ -1486,6 +1487,17 @@ describe('merge requests: changeDigest', () => {
       digests.add(d.digest);
     }
     expect(digests.size).toBe(variants.length + 1);
+  });
+
+  test('GitHub and GitLab compares of one change give one digest, line numbers or not (#1008)', async () => {
+    const github = digestCompareFiles(githubCompare(BASE_MOVE.before).files);
+    expect(github.complete).toBe(true);
+    const gitlab = async (body: ReturnType<typeof gitlabCompare>) =>
+      digestOf(body.diffs, { compare_timeout: body.compare_timeout });
+    expect(await gitlab(gitlabCompare(BASE_MOVE.before))).toEqual(github);
+    expect(digestCompareFiles(githubCompare(BASE_MOVE.shifted).files)).toEqual(github);
+    expect(await gitlab(gitlabCompare(BASE_MOVE.shifted))).toEqual(github);
+    expect((await gitlab(gitlabCompare(BASE_MOVE.changedLine))).digest).not.toBe(github.digest);
   });
 
   test('a timed-out compare, or an empty, too_large or collapsed diff, is incomplete', async () => {
