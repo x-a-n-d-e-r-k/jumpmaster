@@ -66,6 +66,9 @@ export function fakeDriver(
     removedLabels: [] as Record<string, string>[],
     stopGrace: 0,
     net: undefined as { name: string; labels: Record<string, string>; pool: string } | undefined,
+    cloneNet: undefined as
+      | { name: string; labels: Record<string, string>; pool: string }
+      | undefined,
     proxy: undefined as Parameters<ContainerDriver['startEgressProxy']>[0] | undefined,
     proxyStopped: false,
     inspected: [] as string[],
@@ -147,6 +150,12 @@ export function fakeDriver(
       d.net = { name, labels, pool };
       if (opts.netError) throw new Error(opts.netError);
       return { ...NET, name };
+    },
+    async createCloneNetwork(name, labels, pool) {
+      order.push('clone-network');
+      d.cloneNet = { name, labels, pool };
+      if (opts.netError) throw new Error(opts.netError);
+      return name;
     },
     async startEgressProxy(o) {
       order.push('proxy');

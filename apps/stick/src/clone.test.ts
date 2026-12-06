@@ -127,6 +127,10 @@ function fakeDriver(
         order.push(`network ${name} ${JSON.stringify(labels)}`);
         return { ...NET, name };
       },
+      async createCloneNetwork(name, labels, pool) {
+        order.push(`clone-network ${name} ${JSON.stringify(labels)} ${pool}`);
+        return name;
+      },
       async startEgressProxy(p) {
         order.push(
           `proxy ${p.env.JM_EGRESS_ALLOW}${p.env.JM_EGRESS_PRIVATE === undefined ? '' : ` private=${p.env.JM_EGRESS_PRIVATE}`}`,
@@ -266,16 +270,98 @@ describe('runClone', () => {
     expect(s.d.order).toContain('proxy gitlab.example.com private=gitlab.example.com');
   });
 
-  test('without egress: no network, no proxy, no egress in the payload', async () => {
+  test('without egress: its own clone network with a route out, no proxy, no egress in the payload', async () => {
     const s = setup({ before: [READY_LINE], after: [CLONED] });
+    s.d.probe = () => {
+      s.d.activeDuringRun = s.active.has('jm-clone-d1-3');
+    };
     expect(await s.run()).toEqual({ ok: true, bytes: 4242 });
-    expect(s.d.order.some((l) => l.startsWith('network') || l.startsWith('proxy'))).toBe(false);
-    expect(s.d.order.some((l) => l.startsWith('teardown'))).toBe(false);
-    expect(s.d.starts[0]?.network).toBeUndefined();
+    const at = (p: string) => s.d.order.findIndex((l) => l.startsWith(p));
+    expect(s.d.order[0]).toBe(
+      `clone-network jm-clone-d1-3 ${JSON.stringify(LABELS)} 172.30.0.0/16`,
+    );
+    expect(at('clone-network')).toBeLessThan(at('start jumpmaster-clone-d1-3'));
+    expect(s.d.order.some((l) => l.startsWith('network ') || l.startsWith('proxy'))).toBe(false);
+    expect(s.d.starts).toHaveLength(1);
+    expect(s.d.starts[0]?.network).toBe('jm-clone-d1-3');
     expect(s.d.starts[0]?.egress).toBeUndefined();
     const payload = ClonePayloadSchema.parse(JSON.parse(s.d.starts[0]?.payload ?? ''));
     expect(payload).not.toHaveProperty('egress');
+    expect(s.d.activeDuringRun).toBe(true);
+    expect(at('teardown jm-clone-d1-3')).toBeGreaterThan(at('removeAndWait jumpmaster-clone-d1-3'));
     expect(s.active.size).toBe(0);
+  });
+
+  describe('without egress, the clone network goes on every failing outcome', () => {
+    const expectGone = (s: ReturnType<typeof setup>) => {
+      expect(s.d.order.some((l) => l.startsWith('clone-network jm-clone-d1-3'))).toBe(true);
+      expect(s.d.order).toContain('teardown jm-clone-d1-3');
+      const at = (p: string) => s.d.order.findIndex((l) => l.startsWith(p));
+      expect(at('teardown jm-clone-d1-3')).toBeGreaterThan(at('removeAndWait'));
+      expect(s.active.size).toBe(0);
+    };
+
+    test('a refused grant', async () => {
+      const s = setup(
+        { before: [READY_LINE], after: [CLONED] },
+        { grant: { refused: 'kill switch on', retryable: false } },
+      );
+      expect(await s.run()).toMatchObject({ ok: false });
+      expectGone(s);
+    });
+
+    test('halted mid-clone', async () => {
+      let halted = false;
+      const s = setup(
+        { before: [READY_LINE], after: [], hang: true },
+        { deps: { halted: () => halted, haltPollMs: 5 } },
+      );
+      const p = s.run();
+      setTimeout(() => {
+        halted = true;
+      }, 20);
+      expect(await p).toMatchObject({ ok: false, reason: 'halted' });
+      expectGone(s);
+    });
+
+    test('the timeout', async () => {
+      const s = setup({ before: [READY_LINE], after: [], hang: true }, { deps: { timeoutMs: 30 } });
+      expect(await s.run()).toMatchObject({ ok: false, reason: 'clone timed out' });
+      expectGone(s);
+    });
+
+    test('a failed result', async () => {
+      const s = setup({
+        before: [READY_LINE],
+        after: [resultLine({ status: 'failed', reason: 'too big', retryable: false })],
+      });
+      expect(await s.run()).toEqual({ ok: false, reason: 'too big', retryable: false });
+      expectGone(s);
+    });
+
+    test('the container not confirmed gone', async () => {
+      const s = setup({ before: [READY_LINE], after: [CLONED] });
+      s.d.driver.removeAndWait = async (name) => {
+        s.d.order.push(`removeAndWait ${name}`);
+        throw new Error('container not removed');
+      };
+      expect(await s.run()).toEqual({
+        ok: false,
+        reason: 'clone container not confirmed gone',
+        retryable: true,
+      });
+      expectGone(s);
+    });
+
+    test('a failing network create starts nothing and leaves nothing active', async () => {
+      const s = setup({ before: [READY_LINE], after: [CLONED] });
+      s.d.driver.createCloneNetwork = async () => {
+        throw new Error('no drop subnet after 8 conflicts');
+      };
+      expect(await s.run()).toMatchObject({ ok: false, retryable: true });
+      expect(s.d.starts).toEqual([]);
+      expect(s.active.size).toBe(0);
+    });
   });
 
   test('a stale plan returns stale; nothing starts, no grant, the volume goes', async () => {
@@ -283,7 +369,10 @@ describe('runClone', () => {
     expect(await s.run()).toBe('stale');
     expect(s.d.starts).toEqual([]);
     expect(s.client.order).toEqual(['plan']);
-    expect(s.d.order.some((l) => l.startsWith('network'))).toBe(false);
+    expect(s.d.order.some((l) => l.startsWith('network') || l.startsWith('clone-network'))).toBe(
+      false,
+    );
+    expect(s.active.size).toBe(0);
     expect(s.d.order).toContain(`removeVolume ${VOLUME}`);
   });
 
@@ -297,7 +386,10 @@ describe('runClone', () => {
     expect(r).toEqual({ ok: false, reason: 'kill switch [REDACTED]', retryable: true });
     expect(s.d.starts).toEqual([]);
     expect(s.client.order).toEqual(['plan']);
-    expect(s.d.order.some((l) => l.startsWith('network'))).toBe(false);
+    expect(s.d.order.some((l) => l.startsWith('network') || l.startsWith('clone-network'))).toBe(
+      false,
+    );
+    expect(s.active.size).toBe(0);
     expect(s.d.order).toContain(`removeVolume ${VOLUME}`);
   });
 
@@ -734,6 +826,23 @@ describe('runClone', () => {
     const before = s.d.order.length;
     expect(await sweepDropNetworks(s.d.driver, 's1', s.active)).toBe(1);
     expect(s.d.order.slice(before)).toEqual(['teardown jm-clone-d1-3']);
+  });
+  test('the real sweep keeps a live non-egress clone network and removes a leaked one', async () => {
+    const s = setup({ before: [READY_LINE], after: [CLONED] });
+    s.d.networks.push({ name: 'jm-clone-d1-3', labels: LABELS });
+    s.d.networks.push({
+      name: 'jm-clone-dead-1',
+      labels: { 'jumpmaster.drop': 'dead', 'jumpmaster.epoch': '1', 'jumpmaster.stick': 's1' },
+    });
+    let swept: string[] = [];
+    s.d.probe = () => {
+      const before = s.d.order.length;
+      void sweepDropNetworks(s.d.driver, 's1', s.active).then(() => {
+        swept = s.d.order.slice(before).filter((l) => l.startsWith('teardown'));
+      });
+    };
+    expect(await s.run()).toEqual({ ok: true, bytes: 4242 });
+    expect(swept).toEqual(['teardown jm-clone-dead-1']);
   });
 });
 
