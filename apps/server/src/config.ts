@@ -446,6 +446,12 @@ export const DropZoneObject = z
      */
     maxOpenPrs: z.number().int().min(1).max(50).optional(),
     /**
+     * Hours with open PRs and no merge after which the zone starts no new implement drop (#989),
+     * until something merges. 0 turns the hold off. Resolve, heal, review, resume and crew drops
+     * are never held by it.
+     */
+    mergeStallHours: z.number().int().min(0).max(72).default(4),
+    /**
      * The CI backlog check (#997): when `ciBacklogPrs` or more open PRs have checks that have waited
      * `ciBacklogMinutes` for a runner, one briefing is raised and no new implement starts. 0 minutes
      * turns it off. Absent: `CI_BACKLOG_DEFAULTS`, applied when read (`ciBacklogSettings`), so a

@@ -191,6 +191,12 @@ implement drop is queued. Near the usage limit only finishing work and doctor dr
   run, so open PRs keep moving toward merge; once one merges or closes, the next pass starts the
   next ready issue. Each PR that lands moves main under the others, so a small cap keeps approved
   PRs from going stale and spending their `resolve-total` budget.
+- **Merge-stall hold:** `mergeStallHours` (an integer from 0 to 72, default 4; 0 turns it off).
+  When the zone has 3 or more items in `pr_open` and no PR has merged for that many hours (merged
+  by Jumpmaster or on the forge; with no merge ever, counted from the earliest open PR), a pass
+  starts no new implement drop and the status line says
+  `waiting: no merge in <H>h with <N> open PRs`. Other drops still run, and the next pass after a
+  merge starts work again. When the open PR cap also applies, the cap's words are shown.
 - **CI backlog:** when `ciBacklogPrs` (2 to 50, default 3) or more open PRs have checks that have
   waited `ciBacklogMinutes` (0 to 1440, default 60; 0 turns the check off) for a runner, a pass
   raises one `ci_backlog` briefing naming the PRs, the stuck checks and the oldest wait, and starts

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import Fastify, { type FastifyInstance } from 'fastify';
 import nock from 'nock';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
 import { listAudit } from '../auth/audit.js';
 import { registerGuard } from '../auth/guard.js';
 import { grantSudo, SUDO_MS, sha256Hex } from '../auth/sessions.js';
@@ -44,6 +44,7 @@ import {
 } from '../db/repo.js';
 import type { DoctorCheck, DoctorDeps } from '../doctor/checks.js';
 import { createAppBrokers } from '../forge/app-brokers.js';
+import { SUSPENSION_TIMEOUT_MS } from '../forge/app-suspension.js';
 import { GitLabForge } from '../forge/gitlab.js';
 import { serverScrubSet } from '../forge/scrub-set.js';
 import { createTokenCache } from '../forge/token-cache.js';
@@ -4098,9 +4099,17 @@ describe('the kill switch suspends app installations (issue #225)', () => {
     await post('/api/control/kill', { engaged: true });
     failing.set(11, 'network');
     failing.set(13, 'hang');
+    // The deadline is the configured one, read off the timers set rather than a wall clock that a
+    // loaded CI host can stretch; the wall-clock bound only shows the 10 s default was not waited.
+    const timers = vi.spyOn(globalThis, 'setTimeout');
     const started = Date.now();
     const res = await post('/api/control/kill', { engaged: false });
-    expect(Date.now() - started).toBeLessThan(3000);
+    const elapsed = Date.now() - started;
+    const delays = timers.mock.calls.map((c) => c[1]);
+    timers.mockRestore();
+    expect(delays.filter((d) => d === 50)).toHaveLength(3);
+    expect(delays).not.toContain(SUSPENSION_TIMEOUT_MS);
+    expect(elapsed).toBeLessThan(SUSPENSION_TIMEOUT_MS);
     expect(isKilled(db)).toBe(false);
     expect(res.json().installations).toEqual({
       ok: 1,

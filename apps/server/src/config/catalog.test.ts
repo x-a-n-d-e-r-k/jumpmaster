@@ -162,6 +162,7 @@ describe('kinds, options and bounds from the schema', () => {
     expect(row(rows, 'crew.maxDropsPerDay')).toMatchObject({ min: 0, integer: true });
     expect(row(rows, 'maxConcurrentImplement')).toMatchObject({ min: 1, integer: true });
     expect(row(rows, 'maxOpenPrs')).toMatchObject({ min: 1, max: 50, integer: true });
+    expect(row(rows, 'mergeStallHours')).toMatchObject({ min: 0, max: 72, integer: true });
     expect(row(rows, 'mergeReservationMinutes')).toMatchObject({ min: 0, max: 240 });
     const install = installRows();
     expect(row(install, 'usage.throttleUtilization')).toMatchObject({ min: 0, max: 1 });
@@ -362,6 +363,7 @@ describe('groups and order', () => {
     expect(row(rows, 'transcripts.archive').entry.group).toBe('transcripts');
     expect(row(rows, 'models').entry.group).toBe('models');
     expect(row(rows, 'maxOpenPrs').entry.group).toBe('pace');
+    expect(row(rows, 'mergeStallHours').entry.group).toBe('pace');
     expect(row(rows, 'egress.mode').entry.group).toBe('safety');
     expect(row(rows, 'image').entry.group).toBe('safety');
     expect(row(rows, 'repo').entry.group).toBe('other');
