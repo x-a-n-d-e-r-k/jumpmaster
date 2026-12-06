@@ -191,6 +191,17 @@ implement drop is queued. Near the usage limit only finishing work and doctor dr
   run, so open PRs keep moving toward merge; once one merges or closes, the next pass starts the
   next ready issue. Each PR that lands moves main under the others, so a small cap keeps approved
   PRs from going stale and spending their `resolve-total` budget.
+- **CI backlog:** when `ciBacklogPrs` (2 to 50, default 3) or more open PRs have checks that have
+  waited `ciBacklogMinutes` (0 to 1440, default 60; 0 turns the check off) for a runner, a pass
+  raises one `ci_backlog` briefing naming the PRs, the stuck checks and the oldest wait, and starts
+  no new implement drop (`waiting: CI backlog (<n> pull requests waiting for a runner)`; observe
+  mode records `would_wait:ci_backlog`). Heals, reviews, merges and resumes still run. The
+  briefing is withdrawn, and the hold lifts, on the first pass that reads every open PR's checks
+  and finds the queue moving; a pass with a failed read leaves it as it is. Only the checks a PR
+  waits on count: its required checks when branch rules name any, otherwise every queued check.
+  It reads only what each pass already reads, so it costs no forge request. Because a head past
+  `ciDeadlineMinutes` (default 45) with approved review parks on its own queued checks, set
+  `ciBacklogMinutes` below `ciDeadlineMinutes` if approved PRs should count too.
 - **Overlap hold:** a ready issue whose `## Placement` names a file an open PR changes is not
   started while that PR is open; the next ready issue in rank starts instead. Placement paths are
   the section's inline code spans that look like repository paths (they contain `/` or end in a

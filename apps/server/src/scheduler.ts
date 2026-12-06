@@ -185,6 +185,23 @@ export function openPrCap(
 }
 
 /**
+ * The hold's words while the zone has an open `ci_backlog` briefing (#997), else null: its CI
+ * checks wait for a runner, so a new implement would only add to the queue. The count is the
+ * briefing's waiting pull requests (its `sourceRef`).
+ */
+export function ciBacklogHold(db: Db, zoneId: string): string | null {
+  const row = db
+    .prepare(
+      `SELECT source_ref AS ref FROM briefings
+         WHERE zone_id = ? AND kind = 'ci_backlog' AND state = 'open' ORDER BY id LIMIT 1`,
+    )
+    .get(zoneId) as { ref: string | null } | undefined;
+  if (!row) return null;
+  const n = (row.ref ?? '').split(',').filter((s) => s !== '').length;
+  return `waiting: CI backlog (${n} pull requests waiting for a runner)`;
+}
+
+/**
  * The ready items a new implement drop may start, ranked, each with the overlap that holds it
  * back or null: an open PR changing a file its Placement names (#291), or an item building now
  * whose Placement overlaps its own (#843). `skip` items and blocked items are left out.
@@ -203,8 +220,9 @@ export function readyCandidates(
 
 /**
  * Enqueue the top-ranked unblocked ready item no open PR overlaps (#291), within the zone's
- * implement concurrency and its `maxOpenPrs` cap. Each ready item's overlap is kept as its reason
- * (`waiting: overlaps #<pr> on <path>`), cleared once the PR no longer overlaps it.
+ * implement concurrency, its `maxOpenPrs` cap and its CI backlog hold (`ciBacklogHold`, #997).
+ * Each ready item's overlap is kept as its reason (`waiting: overlaps #<pr> on <path>`), cleared
+ * once the PR no longer overlaps it.
  */
 export function enqueueNext(
   db: Db,
@@ -221,6 +239,7 @@ export function enqueueNext(
       setWorkItemReason(db, item.id, overlap);
   }
   if (openPrCap(zone, listWorkItems(db, zone.id, 'pr_open').length) !== null) return null;
+  if (ciBacklogHold(db, zone.id) !== null) return null;
   const top = candidates.find((c) => c.overlap === null)?.item;
   if (!top) return null;
   return enqueueImplement(
