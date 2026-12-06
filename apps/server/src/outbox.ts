@@ -29,7 +29,7 @@ import {
 } from './forge/github.js';
 import { GitLabForge } from './forge/gitlab.js';
 import { gitlabCaDigest, gitlabFetchFor } from './forge/gitlab-ca.js';
-import { type ForgeKind, forgeKind, GITLAB_UNSUPPORTED } from './forge/kind.js';
+import { type ForgeKind, forgeKind, gitlabNoAuthorToken } from './forge/kind.js';
 import { log } from './log.js';
 import { credentialFingerprint, type Resolved } from './vault/credentials.js';
 import type { AppRole, CredentialRef } from './vault/github-app-entries.js';
@@ -111,7 +111,7 @@ export type PairOptions = {
   credentials?: { resolved: Resolved; apps: ResolvedApps };
   /**
    * A GitLab zone's tokens (its `gitlab-pat` entries, issue #718): the author's, and in two-bot
-   * mode the reviewer's. Absent, a GitLab zone is refused with GITLAB_UNSUPPORTED. Ignored for a
+   * mode the reviewer's. Absent, a GitLab zone is refused for its missing author token. Ignored for a
    * GitHub zone, as the GitHub options are for a GitLab zone.
    */
   gitlabTokens?: GitLabTokens;
@@ -166,6 +166,7 @@ function gitlabPair(
  */
 export function pairFor(
   zone: {
+    id?: string;
     repo: string;
     authorMayBeAdmin: boolean;
     identity?: 'two-bot' | 'starter';
@@ -177,9 +178,9 @@ export function pairFor(
 ): ForgePair {
   // Issue #667: a GitLab zone never gets a GitHub forge, so nothing is sent to GitHub on its
   // behalf; without its GitLab tokens (issue #718) it gets no forge at all. The messages are
-  // fixed: never a token, the base URL or the project path.
+  // fixed: never a token, the base URL or the project path (the zone id may appear, issue #1005).
   if (forgeKind(zone) === 'gitlab') {
-    if (!opts.gitlabTokens) throw new Error(GITLAB_UNSUPPORTED);
+    if (!opts.gitlabTokens) throw new Error(gitlabNoAuthorToken(zone.id));
     return gitlabPair(zone, zone.gitlab, opts.gitlabTokens, opts.requestTimeoutMs);
   }
   const [owner = '', name = ''] = zone.repo.split('/');
@@ -391,8 +392,8 @@ export function pairOptionsFor(
 
 /**
  * A GitLab zone's options (issue #764): its `gitlab-pat` tokens, the reviewer's only when it
- * resolved. With no author token there are none, so `pairFor` refuses the zone with
- * GITLAB_UNSUPPORTED rather than building it on a GitHub token. App options never apply.
+ * resolved. With no author token there are none, so `pairFor` refuses the zone by naming the
+ * missing `gitlab-pat/<zone>/author` entry rather than building it on a GitHub token. App options never apply.
  */
 function gitlabOptionsFor(zone: { id: string }, gitlabPats: ResolvedGitlabPats): PairOptions {
   const pats = gitlabPats.get(zone.id);

@@ -11,10 +11,16 @@ export function forgeKind(zone: { forge?: ForgeKind | undefined }): ForgeKind {
 }
 
 /**
- * Said, unchanged, wherever a GitLab zone is refused until `GitLabForge` lands. Never the base URL
- * or the project path.
+ * Why a GitLab zone gets no forge pair: it has no `gitlab-pat/<zone>/author` token (issue #1005).
+ * Names the zone id, which `ZONE_ID` limits to lower-case letters, digits and inner dashes, but
+ * never a token, the base URL or the project path.
  */
-export const GITLAB_UNSUPPORTED = 'GitLab zones are not supported yet';
+export function gitlabNoAuthorToken(zoneId?: string): string {
+  return `this GitLab project has no author token: set gitlab-pat/${zoneId ?? '<zone>'}/author`;
+}
+
+/** Why a GitLab zone gets no GitHub setup guidance. Fixed: never the base URL or project path. */
+export const GITLAB_NO_GITHUB_GUIDANCE = 'GitHub setup guidance does not apply to a GitLab project';
 
 /**
  * Whether `s` is an `https://` origin, with at most a trailing slash: no credentials, path, query
