@@ -11,6 +11,7 @@ import {
 } from '../db/repo.js';
 import type { CompareFile } from '../forge/github.js';
 import { opKeys, opMarker } from '../outbox.js';
+import { BASE_MOVE } from '../test/base-move.js';
 import { type Harness, harness, toApproved, toPrOpen } from '../test/flowHarness.js';
 import { workItem } from '../test/helpers.js';
 
@@ -362,7 +363,10 @@ describe('an approval carried across a clean merge of the base', () => {
    * CI required: `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` approved, its review posted, waiting on CI. Main then moves on and a resolve
    * merges it into the branch, making `bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb`; `bbbFiles` is what `bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb` changes from its merge base.
    */
-  async function resolvedTo(bbbFiles: CompareFile[]): Promise<void> {
+  async function resolvedTo(
+    bbbFiles: CompareFile[],
+    aaaFiles: CompareFile[] = [prFile(hunk)],
+  ): Promise<void> {
     h = await harness({ issues: [issue(1)], zone: { ciRequired: true } });
     for (const id of ['author', 'reviewer'] as const) {
       const r = h.forge.state.rules[id];
@@ -372,9 +376,7 @@ describe('an approval carried across a clean merge of the base', () => {
       state: 'pending',
       names: [],
     });
-    h.forge.state.compareFiles.set('main...aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', [
-      prFile(hunk),
-    ]);
+    h.forge.state.compareFiles.set('main...aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', aaaFiles);
     await toApproved(h, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
     await h.reconcile();
     expect(h.forge.state.reviews.map((r) => r.commitId)).toEqual([
@@ -436,6 +438,27 @@ describe('an approval carried across a clean merge of the base', () => {
     ]);
     expect(workItem(h.db, 1)).toMatchObject({ state: 'done', reason: 'merged' });
     expect(dropRoles().filter((r) => r === 'review')).toHaveLength(1);
+  });
+
+  test('a base move that only shifts line numbers and context carries the approval (#1008)', async () => {
+    await resolvedTo(BASE_MOVE.shifted, BASE_MOVE.before);
+    await h.reconcile();
+    expect(h.queuedRoles()).toEqual([]);
+    expect(latestVerdict(h.db, 1)).toMatchObject({
+      headSha: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      decision: 'approve',
+      forced: false,
+    });
+    expect(getAttempts(h.db, 1, 'base_sync').count).toBe(1);
+  });
+
+  test('the same base move with one `+` line different is reviewed (#1008)', async () => {
+    await resolvedTo(BASE_MOVE.changedLine, BASE_MOVE.before);
+    await h.reconcile();
+    expect(h.queuedRoles()).toEqual(['review']);
+    expect(verdictRows().map((v) => v.headSha)).toEqual([
+      'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    ]);
   });
 
   test('D4: one more line in a PR file on the new head is reviewed, not carried', async () => {

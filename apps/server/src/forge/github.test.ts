@@ -1,8 +1,11 @@
 import dns from 'node:dns';
 import nock from 'nock';
 import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from 'vitest';
+import { BASE_MOVE, githubCompare } from '../test/base-move.js';
 import {
   bufferedResponse,
+  type CompareFile,
+  digestCompareFiles,
   GitHubForge,
   gitBlobSha,
   runnerOs,
@@ -587,12 +590,6 @@ describe('GitHubForge', () => {
     });
 
     describe('changeDigest', () => {
-      type CompareFile = {
-        filename: string;
-        status: string;
-        previous_filename?: string;
-        patch?: string;
-      };
       const file = (name: string, patch = `@@ -1 +1 @@\n-old ${name}\n+new ${name}`) => ({
         filename: name,
         status: 'modified',
@@ -674,6 +671,15 @@ describe('GitHubForge', () => {
 
       test('is incomplete when the response has no file list', async () => {
         expect(await digestOf(undefined)).toEqual({ digest: '', complete: false });
+      });
+
+      test('the same changed lines with shifted line numbers and context give one digest', async () => {
+        answer(githubCompare(BASE_MOVE.before).files);
+        const before = await forge.changeDigest('main', 'h1');
+        answer(githubCompare(BASE_MOVE.shifted).files);
+        expect(await forge.changeDigest('main', 'h1')).toEqual(before);
+        answer(githubCompare(BASE_MOVE.changedLine).files);
+        expect((await forge.changeDigest('main', 'h1')).digest).not.toBe(before.digest);
       });
     });
 
@@ -2861,5 +2867,92 @@ describe('runnerOs (#990)', () => {
     expect(runnerOs(['Linux', 'macOS'])).toBe('macOS');
     expect(runnerOs(['ubuntu-latest', 'windows-2022'])).toBe('Windows');
     expect(runnerOs(['windows-2022', 'macos-14'])).toBe('macOS');
+  });
+});
+
+describe('digestCompareFiles (#1008): only the changed lines', () => {
+  const one = (patch: string, o: Partial<CompareFile> = {}): CompareFile[] => [
+    { filename: 'docs/log.md', status: 'modified', patch, ...o },
+  ];
+  const digest = (patch: string, o: Partial<CompareFile> = {}) => {
+    const d = digestCompareFiles(one(patch, o));
+    expect(d.complete).toBe(true);
+    return d.digest;
+  };
+  const hunk = (header: string, ctx = ' a', plus = ['+x', '+y'], minus = ['-old']) =>
+    [header, ctx, ...minus, ...plus, ' b'].join('\n');
+
+  test('the base inserting 10 lines above the hunk (only the hunk header moves) carries', () => {
+    expect(digest(hunk('@@ -50,6 +50,8 @@'))).toBe(digest(hunk('@@ -40,6 +40,8 @@')));
+  });
+
+  test('the base editing a context line next to the added line carries', () => {
+    expect(digest(hunk('@@ -1,3 +1,4 @@', ' edited'))).toBe(digest(hunk('@@ -1,3 +1,4 @@')));
+  });
+
+  test('a context-only difference does not change it, nor does a hunk header', () => {
+    const base = digest('@@ -1,2 +1,3 @@\n a\n+x\n b');
+    expect(digest('@@ -7,2 +7,3 @@\n c\n+x\n d')).toBe(base);
+    expect(digest('@@ -7,2 +7,3 @@\n+x')).toBe(base);
+  });
+
+  test("a hunk header's trailing function text changing does not change it", () => {
+    expect(digest('@@ -1,2 +1,3 @@ function foo\n a\n+x')).toBe(
+      digest('@@ -1,2 +1,3 @@ function bar\n a\n+x'),
+    );
+  });
+
+  test("a conflict resolution changing one of the pull request's added lines is reviewed", () => {
+    expect(digest(hunk('@@ -1 +1 @@', ' a', ['+x', '+z']))).not.toBe(digest(hunk('@@ -1 +1 @@')));
+  });
+
+  test("the pull request's removed line differing is reviewed", () => {
+    expect(digest(hunk('@@ -1 +1 @@', ' a', ['+x', '+y'], ['-base version']))).not.toBe(
+      digest(hunk('@@ -1 +1 @@')),
+    );
+  });
+
+  test('the same added lines in a different order change it', () => {
+    expect(digest(hunk('@@ -1 +1 @@', ' a', ['+y', '+x']))).not.toBe(digest(hunk('@@ -1 +1 @@')));
+  });
+
+  test('a file status change, or a rename changing its previous name, changes it', () => {
+    const p = '@@ -1 +1 @@\n+x';
+    const plain = digest(p);
+    const added = digest(p, { status: 'added' });
+    const renamedA = digest(p, { status: 'renamed', previous_filename: 'a.md' });
+    const renamedB = digest(p, { status: 'renamed', previous_filename: 'b.md' });
+    expect(new Set([plain, added, renamedA, renamedB]).size).toBe(4);
+  });
+
+  test('a no-newline marker added or removed changes it', () => {
+    const marker = '\\ No newline at end of file';
+    const without = digest('@@ -1 +1 @@\n-a\n+b');
+    const after = digest(`@@ -1 +1 @@\n-a\n+b\n${marker}`);
+    const between = digest(`@@ -1 +1 @@\n-a\n${marker}\n+b`);
+    expect(new Set([without, after, between]).size).toBe(3);
+  });
+
+  test('a changed line cannot pass for a context line or a marker', () => {
+    expect(digest('@@ -1 +1 @@\n+x')).not.toBe(digest('@@ -1 +1 @@\n-x'));
+    expect(digest('@@ -1 +1 @@\n+x\n+y')).not.toBe(digest('@@ -1 +1 @@\n+x\n+y\n+'));
+  });
+
+  test('the incompleteness rules are unchanged', () => {
+    const incomplete = { digest: '', complete: false };
+    const f = (i: number): CompareFile => ({ filename: `f${i}`, status: 'modified', patch: '+x' });
+    expect(digestCompareFiles(undefined)).toEqual(incomplete);
+    expect(digestCompareFiles(Array.from({ length: 300 }, (_, i) => f(i)))).toEqual(incomplete);
+    expect(digestCompareFiles(Array.from({ length: 299 }, (_, i) => f(i))).complete).toBe(true);
+    expect(digestCompareFiles([f(1), { filename: 'logo.png', status: 'modified' }])).toEqual(
+      incomplete,
+    );
+    // A NUL anywhere in a field, even a context line the digest no longer reads.
+    expect(digestCompareFiles(one('@@ -1 +1 @@\n a\0b\n+x'))).toEqual(incomplete);
+    expect(digestCompareFiles(one('+x\0'))).toEqual(incomplete);
+    expect(digestCompareFiles(one('+x', { filename: 'a\0b' }))).toEqual(incomplete);
+    expect(digestCompareFiles(one('+x', { status: 'renamed', previous_filename: '\0' }))).toEqual(
+      incomplete,
+    );
   });
 });
