@@ -384,10 +384,11 @@ When usage passes `usage.throttleUtilization` on an account-wide window, only fi
 (reviews, heals, resolves) starts. Claude's warning that usage is near its limit is information:
 it holds new work only while the window it names (or, when it names none, every account-wide
 window) reports no utilization, and only until that window's reset. When the warning gives no
-reset, the window's last reported reset ends the hold; when neither gives one, the hold lasts five
-hours (seven days for a weekly window) from the first warning. A warning on a per-model window
-never holds all work, and later warnings without a reset, chat turns included, do not extend a
-hold; a later warning that gives a reset replaces the end, and an `allowed` report for the window
+reset, the window's last reported reset ends the hold, whether it was reported before the warning
+or after it, by any report; when neither gives one, the hold lasts five hours (seven days for a
+weekly window) from the first warning. A warning on a per-model window never holds all work, and
+neither later warnings without a reset, chat turns included, nor a later reported reset extend a
+hold or revive an ended one; a later warning that gives a reset replaces the end, and an `allowed` report for the window
 clears the warning. To start some work anyway:
 
 ```sh
