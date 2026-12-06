@@ -1,6 +1,7 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { isOwnerName, isRepoName } from '@jumpmaster/protocol';
 import { Octokit } from '@octokit/rest';
+import { credentialKey, noteHeaders, noteLimited } from './github-budget.js';
 
 export type ForgeIssue = {
   number: number;
@@ -693,6 +694,11 @@ export class GitHubForge implements Forge {
   private viewer: Promise<string> | undefined;
   private readonly app: Readonly<{ slug: string; appId: string }> | null;
   private readonly grant: (() => Promise<AppForgeGrant>) | null;
+  /**
+   * The credential's rate-limit budget key (`forge/github-budget.ts`): the SHA-256 of a token, or
+   * of an app installation's identity (its tokens rotate, its budget does not). Never the token.
+   */
+  readonly budgetKey: string;
 
   /**
    * `requestTimeoutMs` aborts any request that has not answered in time (the doctor's forges set
@@ -737,6 +743,34 @@ export class GitHubForge implements Forge {
           }),
     });
     if (typeof token !== 'string') this.authorizeEachRequest(token);
+    this.budgetKey = credentialKey(
+      typeof token === 'string'
+        ? token
+        : id
+          ? `github-app:${id.appId}:${id.slug}:${owner}`
+          : `provider:${randomUUID()}`,
+    );
+    this.recordBudget();
+  }
+
+  /**
+   * Records every response's rate-limit headers, and every rate-limited error, under the
+   * credential's budget key: REST and GraphQL alike, in both auth modes (issue #995).
+   */
+  private recordBudget(): void {
+    const key = this.budgetKey;
+    this.octokit.hook.wrap('request', async (request, options) => {
+      try {
+        const res = await request(options);
+        noteHeaders(key, res.headers as Record<string, unknown>);
+        return res;
+      } catch (err) {
+        const headers = (err as { response?: { headers?: Record<string, unknown> } } | undefined)
+          ?.response?.headers;
+        if (!noteLimited(key, err, new Date())) noteHeaders(key, headers);
+        throw err;
+      }
+    });
   }
 
   /**

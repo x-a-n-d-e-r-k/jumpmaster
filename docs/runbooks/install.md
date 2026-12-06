@@ -1729,6 +1729,18 @@ get exactly what `jumpmaster ctl drops transcript <dropId>` printed. The drop ro
 its artifacts stay. `warn` when an archive write failed in the last 24 hours: that drop kept every
 event, and the next pass tries again once the directory is writable.
 
+### `install.github-rate-limit`
+
+GitHub's REST rate limit for each GitHub credential the server uses, from the `x-ratelimit-*`
+headers of its last response: credentials are named by the first 8 hex characters of a SHA-256,
+never the token. `skip` until the server has read GitHub since it started (no data is not health);
+`pass` when every credential has room; `warn` when one was rate-limited in the last hour, or has
+under 10% of its limit left. While a credential is rate-limited, the passes of its projects wait
+until `retry-after`, else the limit's reset (60 seconds when GitHub names neither), with one log
+line `zone <id> waits for the GitHub rate limit until <HH:MM UTC>`, then resume on their own; the
+status shows `GitHub API: <remaining>/<limit>, resets <HH:MM UTC>`. If it keeps happening, give
+projects separate credentials or the GitHub App, or raise `pollSeconds`.
+
 ### `config.uid`
 
 **Action:** this entry (the doctor links here).
