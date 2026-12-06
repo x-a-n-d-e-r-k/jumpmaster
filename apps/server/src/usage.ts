@@ -167,6 +167,9 @@ export function ingestRateLimit(
     // A per-model window does not name its model; the reporting drop's model does (#377).
     const d = getDrop(db, src.dropId);
     recordUsageWindows(db, windows, now, d ? (d.servedModel ?? d.requestedModel) : null);
+    // The warned window's reset, from any report (a Fable-typed one's too), ends its warning (#1009).
+    const clip = warningClip(db, getUsageState(db), now);
+    if (clip !== null) setUsageState(db, clip, now);
   }
   // Command's override ends at the ceiling (#728), by the account's windows in any report, a
   // Fable-typed one's too: only a Fable-only refusal leaves it.
@@ -266,7 +269,8 @@ const NO_WARNING = {
  * A warning with no reset of its own takes the warned window's stored reset when that is still to
  * come (#912), so its hold never outlasts the window. While a warning on the same window is current,
  * such a warning does not restart it: the hold keeps its first warning's time, and its end moves
- * only earlier, to a stored reset before it. A warning that carries a reset replaces the stored one.
+ * only earlier, to a stored reset before it (warningClip does the same for any report). One that
+ * arrives at or after the stored warning's end, the bound usageWarning uses, starts a new warning. A warning that carries a reset replaces the stored one.
  */
 function warningPatch(
   db: Db,
@@ -284,7 +288,7 @@ function warningPatch(
     }
     const stored = window !== null ? storedReset(db, window, now) : null;
     const end = warningEnd(u);
-    if (end !== null && now.getTime() <= end && u.warningWindow === window) {
+    if (end !== null && now.getTime() < end && u.warningWindow === window) {
       const next = ms(stored);
       return next !== null && next < end ? { warningResetsAt: stored } : {};
     }
@@ -294,6 +298,19 @@ function warningPatch(
     if (window === null || window === u.warningWindow) return NO_WARNING;
   }
   return {};
+}
+
+/**
+ * How the warned window's stored reset ends a current warning (#1009): a reset still to come and
+ * before the warning's end becomes its end. The end only moves earlier, so a later reset never
+ * extends a hold, nor revives one that has ended. Null when nothing changes.
+ */
+function warningClip(db: Db, u: UsageStateRow, now: Date): Partial<UsageStateRow> | null {
+  const end = warningEnd(u);
+  if (u.warningWindow === null || end === null || now.getTime() >= end) return null;
+  const stored = storedReset(db, u.warningWindow, now);
+  const next = ms(stored);
+  return next !== null && next < end ? { warningResetsAt: stored } : null;
 }
 
 /** The reset stored in `usage_windows` for `key`, normalized, when it is still to come. */
