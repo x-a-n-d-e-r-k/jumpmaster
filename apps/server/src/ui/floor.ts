@@ -303,23 +303,31 @@ const when = (iso: string, now: Date): string =>
 
 /**
  * Every Needs you row, ranked: failing checks that block a project (one row per project), this
- * session's pending guarded changes (#507), open briefings, then parked work items.
+ * session's pending guarded changes (#507), open briefings, then parked work items. A parked item
+ * whose open `item:<id>` briefing is listed shows once, as that briefing.
  */
 export function needsRows(s: NeedsInputs): NeedsRow[] {
   const name = namer(s.zones);
   const configured = new Set(s.zones.map((z) => z.id));
   const rows: NeedsRow[] = [];
 
-  for (const i of s.items.filter((x) => x.state === 'parked'))
+  const held = (zoneId: string) => HELD_MODES.has(s.modes?.[zoneId] ?? 'active');
+  // A notice (a held promotion) goes ahead unless stopped: it never needs you (#449).
+  const listed = (s.briefings ?? []).filter((x) => !isNotice(x) && !held(x.zoneId));
+  // A parked item whose own `item:<id>` briefing is listed shows once, as that briefing (#988).
+  const briefed = new Set(listed.map((b) => `${b.zoneId}\n${b.subject}`));
+  const parked = s.items.filter(
+    (x) => x.state === 'parked' && !briefed.has(`${x.dropZoneId}\nitem:${x.id}`),
+  );
+
+  for (const i of parked)
     rows.push({
       kind: 'parked',
       what: `${name(i.dropZoneId)} #${esc(i.issueNumber)} ${esc(i.title)}${i.reason ? ` <small>${esc(i.reason)}</small>` : ''}`,
       action: { label: 'Open', href: itemHref(i) },
     });
 
-  const held = (zoneId: string) => HELD_MODES.has(s.modes?.[zoneId] ?? 'active');
-  // A notice (a held promotion) goes ahead unless stopped: it never needs you (#449).
-  for (const b of (s.briefings ?? []).filter((x) => !isNotice(x) && !held(x.zoneId)))
+  for (const b of listed)
     rows.push({
       kind: 'briefing',
       what: `${name(b.zoneId)}: ${esc(b.decision)} <small>${when(b.createdAt, s.now)}</small>`,
