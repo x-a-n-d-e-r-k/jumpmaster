@@ -26,7 +26,7 @@ import { type BudgetRow, budgetSnapshot, hhmmUtc } from './forge/github-budget.j
 import { listGoalChanges } from './goal-change.js';
 import { missingFor, zoneRequirements } from './leases.js';
 import { missingWords } from './missing-words.js';
-import { isBlocked, isOverlapReason, openPrCap } from './scheduler.js';
+import { isBlocked, isOverlapReason, mergeStall, openPrCap, stallClockStart } from './scheduler.js';
 import { redactionList } from './scrub.js';
 import { isSharedFailureReason } from './shared-failure.js';
 import {
@@ -127,6 +127,10 @@ export type StatusZone = {
   cannotRun?: string;
   /** The zone's open PR cap (`maxOpenPrs`); absent: no cap. */
   maxOpenPrs?: number;
+  /** Hours without a merge before the zone holds new implements (`mergeStallHours`); 0 or absent: off. */
+  mergeStallHours?: number;
+  /** When the zone's stall clock started (`stallClockStart`); absent: no clock. */
+  stallSince?: string;
 };
 
 export type StatusInput = {
@@ -279,9 +283,12 @@ export function statusOf(input: StatusInput, now: Date): Status {
         !isOverlapReason(i.reason) &&
         !isSharedFailureReason(i.reason),
     );
-  // A zone at its open PR cap starts no implement drop (#291): its ready items wait on that.
-  const capOf = (z: StatusZone) =>
-    openPrCap(z, z.items.filter((i) => i.state === 'pr_open').length);
+  // A zone at its open PR cap starts no implement drop (#291), nor one whose open PRs stopped
+  // merging (#989): its ready items wait on that. The cap's words win when both apply.
+  const capOf = (z: StatusZone) => {
+    const open = z.items.filter((i) => i.state === 'pr_open').length;
+    return openPrCap(z, open) ?? mergeStall(z, open, z.stallSince ?? null, now);
+  };
   const capped = heldZones.flatMap((z) => {
     const cap = capOf(z);
     const n = startable(z).length;
@@ -890,6 +897,8 @@ export function statusInputOf(o: {
         ...(doctorQueued ? { doctorWait: doctorDropWait(db, config, zone, now) } : {}),
         ...(cannotRun ? { cannotRun } : {}),
         ...(zone.maxOpenPrs !== undefined ? { maxOpenPrs: zone.maxOpenPrs } : {}),
+        ...(zone.mergeStallHours ? { mergeStallHours: zone.mergeStallHours } : {}),
+        ...opt('stallSince', zone.mergeStallHours ? stallClockStart(db, zone.id) : null),
       };
     }),
     outboxRetrying: listOutbox(db, ['unknown']),

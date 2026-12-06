@@ -7,8 +7,11 @@ import {
   insertStick,
   type OutboxRow,
   setUsageState,
+  setWorkItemState,
   setZoneMode,
   stampStick,
+  upsertDropZone,
+  upsertWorkItem,
   type WorkItem,
 } from './db/repo.js';
 import type { DoctorCheck } from './doctor/checks.js';
@@ -809,6 +812,29 @@ describe('round 3', () => {
     });
   });
 
+  test('a zone whose open PRs stopped merging says so, the cap winning when both apply (#989)', () => {
+    const open = (id: number) => item({ id, issueNumber: id + 10, state: 'pr_open' });
+    const items = [open(1), open(2), open(3), open(4), open(5), item({ id: 6, state: 'ready' })];
+    const since = plus(NOW, -(4 * 60 + 1) * MIN).toISOString();
+    const s = statusOf(
+      base({ zones: [zone({ items, mergeStallHours: 4, stallSince: since })] }),
+      NOW,
+    );
+    expect(s.headline).toBe('1 ready issue waits: main is waiting: no merge in 4h with 5 open PRs');
+    // A minute younger, nothing holds.
+    const young = plus(NOW, -(4 * 60 - 1) * MIN).toISOString();
+    const under = statusOf(
+      base({ zones: [zone({ items, mergeStallHours: 4, stallSince: young })] }),
+      NOW,
+    );
+    expect(under.headline).toBe('1 ready issue waits for the next pass');
+    const both = statusOf(
+      base({ zones: [zone({ items, maxOpenPrs: 3, mergeStallHours: 4, stallSince: since })] }),
+      NOW,
+    );
+    expect(both.headline).toBe('1 ready issue waits: main is waiting: 5 open PRs (cap 3)');
+  });
+
   test('a zone parked for a credential is not throttled work: the credential takes the headline', () => {
     const s = statusOf(
       base({
@@ -1421,6 +1447,37 @@ describe('a stick whose egress ceiling a zone exceeds (#780)', () => {
         pages: { zones: true, settings: true, credentials: true },
       }).zones[0]?.cannotRun,
     ).toBeUndefined();
+  });
+
+  test('the status read from the database carries the merge-stall key and clock (#989)', () => {
+    const db = openDb(tmpDbFile());
+    upsertDropZone(db, { id: 'main', repo: 'octo/demo', defaultBranch: 'main', configJson: '{}' });
+    const pages = { zones: true, settings: true, credentials: true };
+    const cfg = (z: Parameters<typeof makeZone>[0]) =>
+      ({ dropZones: [makeZone(z)], usage: usageCfg, secrets: {} }) as unknown as Config;
+    expect(statusInputOf({ db, config: cfg({}), now: t0, pages }).zones[0]).toMatchObject({
+      mergeStallHours: 4,
+    });
+    expect(statusInputOf({ db, config: cfg({}), now: t0, pages }).zones[0]).not.toHaveProperty(
+      'stallSince',
+    );
+    const it = upsertWorkItem(db, {
+      dropZoneId: 'main',
+      issueNumber: 3,
+      title: 't',
+      body: 'b',
+      author: 'a',
+      priority: 0,
+      isFix: false,
+      issueCreatedAt: t0.toISOString(),
+    });
+    setWorkItemState(db, it.id, 'done', 'merged', t0);
+    expect(statusInputOf({ db, config: cfg({}), now: t0, pages }).zones[0]?.stallSince).toBe(
+      t0.toISOString(),
+    );
+    const off = statusInputOf({ db, config: cfg({ mergeStallHours: 0 }), now: t0, pages });
+    expect(off.zones[0]).not.toHaveProperty('mergeStallHours');
+    expect(off.zones[0]).not.toHaveProperty('stallSince');
   });
 
   test('a GitLab zone whose only live stick lacks clone-v1 says what clone-v1 is for (#871)', () => {
