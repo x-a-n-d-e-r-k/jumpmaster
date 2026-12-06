@@ -11,7 +11,7 @@ import {
 import { listArtifacts } from './artifacts.js';
 import type { ClaudeConfig, DropZoneConfig, UsageConfig } from './config.js';
 import { noteOverage, noteProbeResult } from './credits.js';
-import { applyCrewResult } from './crew/results.js';
+import { applyCrewResult, HEAL_NO_CHANGES } from './crew/results.js';
 import type { Db } from './db/open.js';
 import {
   appendEvents,
@@ -50,7 +50,7 @@ import {
   runOp,
   sanitizeForgeText,
 } from './outbox.js';
-import { promptVersions } from './payloads.js';
+import { ciOnlyOses, promptVersions, storedCiRunners } from './payloads.js';
 import { ingestRateLimit, releaseProbe } from './usage.js';
 
 /** `usageCfg` and `rand` are consumed by the usage ingest and probe release (Task 10). */
@@ -399,6 +399,34 @@ function answersReviewWithEvidence(drop: Drop, result: DropResult): boolean {
   }
 }
 
+/**
+ * The park of such a heal on CI findings whose failed checks ran only on non-Linux runners (#990):
+ * the heal's Linux drop could not reproduce them. `<check> on <os>` follows, comma-separated.
+ */
+export const HEAL_CI_ONLY_PREFIX = "heal can't reproduce a CI-only failure: ";
+
+/**
+ * Why a heal that made no changes for the same findings parks: `HEAL_CI_ONLY_PREFIX` naming each
+ * failed check and its OS when its brief carried `CI_ONLY_RUNNER_INSTRUCTION` (a `ci` heal whose
+ * stored runners `ciOnlyOses` names), else `HEAL_NO_CHANGES`.
+ */
+function healNoChangesReason(drop: Drop): string {
+  type Stored = { feedback?: { source?: unknown } | null; ciRunners?: unknown } | null;
+  let input: Stored;
+  try {
+    input = JSON.parse(drop.inputJson ?? 'null') as Stored;
+  } catch {
+    return HEAL_NO_CHANGES;
+  }
+  if (input?.feedback?.source !== 'ci') return HEAL_NO_CHANGES;
+  const runners = storedCiRunners(input.ciRunners);
+  if (ciOnlyOses(runners).length === 0) return HEAL_NO_CHANGES;
+  const named = [
+    ...new Set(runners.filter((r) => r.os !== 'unknown').map((r) => `${r.check} on ${r.os}`)),
+  ];
+  return `${HEAL_CI_ONLY_PREFIX}${named.join(', ')}`;
+}
+
 function pushResult(c: Ctx, result: DropResult): void {
   const { db, drop, item } = c;
   const role = drop.role as 'heal' | 'resolve';
@@ -439,7 +467,7 @@ function pushResult(c: Ctx, result: DropResult): void {
           return finish(c, 'succeeded');
         }
         if (role === 'heal' && !noteHealNoChange(db, item.id, drop.fingerprint)) {
-          return park(c, 'heal made no changes for the same findings', 'succeeded');
+          return park(c, healNoChangesReason(drop), 'succeeded');
         }
         return finish(c, 'succeeded');
       default:

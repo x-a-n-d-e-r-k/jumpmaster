@@ -5,6 +5,7 @@ import {
   bufferedResponse,
   GitHubForge,
   gitBlobSha,
+  runnerOs,
   staticTokenProvider,
   type TokenProvider,
 } from './github.js';
@@ -843,6 +844,27 @@ describe('GitHubForge', () => {
       });
     });
 
+    describe('actionsJob (#990)', () => {
+      test("reads the job of an Actions check run's id: its labels and page", async () => {
+        nock(api)
+          .get('/repos/o/r/actions/jobs/2')
+          .reply(200, {
+            id: 2,
+            labels: ['self-hosted', 'macOS', 'ARM64'],
+            html_url: 'https://github.com/o/r/actions/runs/1/job/2',
+          });
+        expect(await forge.actionsJob(2)).toEqual({
+          labels: ['self-hosted', 'macOS', 'ARM64'],
+          url: 'https://github.com/o/r/actions/runs/1/job/2',
+        });
+      });
+
+      test('a refused read rejects with its status', async () => {
+        nock(api).get('/repos/o/r/actions/jobs/2').reply(403, { message: 'nope' });
+        await expect(forge.actionsJob(2)).rejects.toMatchObject({ status: 403 });
+      });
+    });
+
     describe('checksFor', () => {
       const run = (name: string, status: string, conclusion: string | null) => ({
         name,
@@ -1035,6 +1057,63 @@ describe('GitHubForge', () => {
         const facts = await forge.checksFor('sha1');
         expect(facts.failed).toEqual([{ name: 'preflight', conclusion: 'failure' }]);
         expect(Object.keys(facts.failed[0] ?? {})).toEqual(['name', 'conclusion']);
+      });
+
+      test("the Actions-jobs fallback carries each failed job's runner and page (#990)", async () => {
+        refuseCheckRuns();
+        nock(api)
+          .get('/repos/o/r/actions/runs')
+          .query(true)
+          .reply(200, { total_count: 1, workflow_runs: [{ id: 11 }] });
+        nock(api)
+          .get('/repos/o/r/actions/runs/11/jobs')
+          .query(true)
+          .reply(200, {
+            total_count: 2,
+            jobs: [
+              {
+                id: 2,
+                labels: ['self-hosted', 'macOS', 'ARM64'],
+                html_url: 'https://github.com/o/r/actions/runs/11/job/2',
+                ...run('preflight', 'completed', 'failure'),
+              },
+              {
+                id: 3,
+                labels: ['ubuntu-latest'],
+                html_url: 'https://github.com/o/r/actions/runs/11/job/3',
+                ...run('preflight', 'completed', 'failure'),
+              },
+            ],
+          });
+        statusesOnly([]);
+        const facts = await forge.checksFor('sha1');
+        // Two jobs of one name on two runners are two failures, each with its own runner.
+        expect(facts.failed).toEqual([
+          {
+            name: 'preflight',
+            conclusion: 'failure',
+            runner: { os: 'macOS', labels: ['self-hosted', 'macOS', 'ARM64'] },
+            url: 'https://github.com/o/r/actions/runs/11/job/2',
+          },
+          {
+            name: 'preflight',
+            conclusion: 'failure',
+            runner: { os: 'Linux', labels: ['ubuntu-latest'] },
+            url: 'https://github.com/o/r/actions/runs/11/job/3',
+          },
+        ]);
+      });
+
+      test('two failed check runs of one name are both kept; one run listed twice is one (#990)', async () => {
+        mock(
+          [
+            { id: 5, app: { slug: 'github-actions' }, ...run('preflight', 'completed', 'failure') },
+            { id: 6, app: { slug: 'github-actions' }, ...run('preflight', 'completed', 'failure') },
+            { id: 6, app: { slug: 'github-actions' }, ...run('preflight', 'completed', 'failure') },
+          ],
+          [],
+        );
+        expect((await forge.checksFor('sha1')).failed.map((f) => f.checkRunId)).toEqual([5, 6]);
       });
 
       test('failed is empty while the checks are not failing', async () => {
@@ -2758,5 +2837,29 @@ describe('getBranchRules reads bypass per ruleset (spec §4.3, §5.2)', () => {
     const res = await make('pat').getBranchRules('main');
     expect(res).toMatchObject({ kind: 'ok', rules: { viewerCanBypass: true } });
     expect(res.kind === 'ok' && 'asApp' in res.rules).toBe(false);
+  });
+});
+
+describe('runnerOs (#990)', () => {
+  test.each([
+    [['macOS'], 'macOS'],
+    [['macos-14'], 'macOS'],
+    [['windows-latest'], 'Windows'],
+    [['Windows'], 'Windows'],
+    [['ubuntu-24.04'], 'Linux'],
+    [['linux'], 'Linux'],
+    [['self-hosted', 'Linux', 'X64'], 'Linux'],
+    [['self-hosted', 'ARM64'], 'unknown'],
+    [[], 'unknown'],
+    // Not an OS label: a prefix alone, without the dash, is not enough.
+    [['macosx', 'windowsy', 'ubuntu'], 'unknown'],
+  ])('%j is %s', (labels, os) => {
+    expect(runnerOs(labels)).toBe(os);
+  });
+
+  test('order matters: a set naming both macOS and Linux is macOS, and Windows beats Linux', () => {
+    expect(runnerOs(['Linux', 'macOS'])).toBe('macOS');
+    expect(runnerOs(['ubuntu-latest', 'windows-2022'])).toBe('Windows');
+    expect(runnerOs(['windows-2022', 'macos-14'])).toBe('macOS');
   });
 });

@@ -293,6 +293,8 @@ function enqueue(
             ...(a.codeScanning ? { codeScanning: a.codeScanning } : {}),
             // Its GitHub Actions failure annotations (#720), raw: fenced by the payload builders.
             ...(a.ciAnnotations ? { ciAnnotations: a.ciAnnotations } : {}),
+            // Its failed checks' runners and job pages (#990), raw: fenced by the payload builders.
+            ...(a.ciRunners ? { ciRunners: a.ciRunners } : {}),
           }),
           promptVersion: versions[a.role],
           image: zone.image,
