@@ -432,6 +432,14 @@ describe('loadConfig', () => {
       );
   });
 
+  test('baseSync (#1007): on_turn by default, on_turn or always, nothing else', () => {
+    expect(loadConfig(minimal, fullEnv).dropZones[0]?.baseSync).toBe('on_turn');
+    for (const v of ['on_turn', 'always'])
+      expect(loadConfig(withZone({ baseSync: v }), fullEnv).dropZones[0]?.baseSync).toBe(v);
+    for (const v of ['never', 'ON_TURN', '', true, 1])
+      expect(() => loadConfig(withZone({ baseSync: v }), fullEnv)).toThrow(/baseSync/);
+  });
+
   test('M1 defaults', () =>
     expect(loadConfig(minimal, fullEnv).dropZones[0]).toMatchObject({
       ciRequired: true,
@@ -1525,6 +1533,7 @@ describe('githubApp (spec §4.2: installation and repository ids, not secret)', 
       ciRequired: true,
       ciDeadlineMinutes: 45,
       mergeReservationMinutes: 30,
+      baseSync: 'on_turn',
       mergeStallHours: 4,
       retryLabel: 'agent-retry',
       triageLabel: 'jm-triage',
@@ -1605,7 +1614,7 @@ describe('zone forge kind (issue #667)', () => {
     const stored = canonicalJson(zone);
     expect(stored).not.toMatch(/"forge"|"gitlab"/);
     expect(`${createHash('sha256').update(stored).digest('hex')} ${stored.length}`).toBe(
-      '0f61a46e0af15033b37b9257048b89b022cb5ba955e701fa88db4e4e298b1719 2334',
+      '1184f840d8063256c9e3807ae422af3752d71341ca31c8c7a4bd33a5a26afa67 2359',
     );
     // And it round-trips: parsing the stored document again gives the same bytes.
     const again = parseEditable({ dropZones: [JSON.parse(stored)] }, noLock);

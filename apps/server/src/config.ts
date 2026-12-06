@@ -531,6 +531,11 @@ export const DropZoneObject = z
      * younger items that are ready wait for it instead of moving main under it. 0 turns it off.
      */
     mergeReservationMinutes: z.number().int().min(0).max(240).default(30),
+    /**
+     * When an open PR is brought up to date with its base (#1007). `on_turn`: only the PR next to
+     * merge, so each merge reruns one CI. `always`: every PR as soon as it falls behind.
+     */
+    baseSync: z.enum(['on_turn', 'always']).default('on_turn'),
     retryLabel: z.string().min(1).default('agent-retry'),
     /**
      * Where a trusted human's ready issue that fails the drop-ready format is sent instead of to

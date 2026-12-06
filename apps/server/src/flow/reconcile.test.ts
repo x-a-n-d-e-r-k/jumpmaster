@@ -1282,3 +1282,77 @@ describe('mergeStallHours holds new implements while open PRs stop merging (#989
     expect(would(later)).toEqual([]);
   });
 });
+
+describe('baseSync (#1007): five approved PRs and one merge per pass, over several passes', () => {
+  /**
+   * A fake forge base that moves with every merge: before each pass every open PR's compare says
+   * how many merges its head has missed, its CI is green and it changes the same as its earlier
+   * heads (so a branch update carries its approval). Returns the `update_branch` outbox rows
+   * written between one merge and the next, and the merge order.
+   */
+  async function simulate(mode: 'on_turn' | 'always') {
+    w = zoneWorld({ baseSync: mode, mergeReservationMinutes: 30 });
+    const forges = {
+      ...w.forges,
+      pusher: async () => ({ forge: w.f.author, release: async () => {} }),
+    };
+    const items = [1, 2, 3, 4, 5].map((n) => w.prItem(n, `sha${n}`));
+    for (const [i, id] of items.entries()) approve(id, `sha${i + 1}`);
+    // The number of merges each head had seen when it was made.
+    const seenAt = new Map(items.map((_, i) => [`sha${i + 1}`, 0]));
+    const updates = () =>
+      (
+        w.db.prepare("SELECT count(*) AS n FROM outbox WHERE kind = 'update_branch'").get() as {
+          n: number;
+        }
+      ).n;
+    const perMerge: number[] = [];
+    let before = 0;
+    for (let i = 0; i < 40 && w.f.state.merges.length < items.length; i++) {
+      const base = w.f.state.merges.length;
+      for (const [n, p] of w.f.state.pulls) {
+        if (p.state !== 'open' || p.headSha === null) continue;
+        if (!seenAt.has(p.headSha)) seenAt.set(p.headSha, base);
+        w.f.state.compares.set(`main...${p.headSha}`, {
+          aheadBy: 1,
+          behindBy: base - (seenAt.get(p.headSha) ?? 0),
+          baseSha: `base${base}`,
+          mergeBaseSha: `base${seenAt.get(p.headSha)}`,
+        });
+        w.f.state.checks.set(p.headSha, { state: 'success', names: ['ci'] });
+        w.f.state.digests.set(`main...${p.headSha}`, { digest: `change ${n}`, complete: true });
+      }
+      const now = new Date(t.getTime() + i * 20_000);
+      await reconcileZone(
+        w.db,
+        forges,
+        w.zone,
+        await zonePass(forges, w.zone, 'main'),
+        promptVersions(),
+        usageCfg,
+        [],
+        now,
+      );
+      if (w.f.state.merges.length > base) {
+        perMerge.push(updates() - before);
+        before = updates();
+      }
+    }
+    return { perMerge, updates: updates(), merged: w.f.state.merges.map((m) => m.number) };
+  }
+
+  test('on_turn: at most one update per merge, in approval order', async () => {
+    const r = await simulate('on_turn');
+    expect(r.merged).toEqual([1, 2, 3, 4, 5]);
+    // The first merge needed none; each later one updated only the PR next to merge.
+    expect(r.perMerge).toEqual([0, 1, 1, 1, 1]);
+    expect(r.updates).toBe(4);
+  });
+
+  test('always: every behind PR is updated after each merge', async () => {
+    const r = await simulate('always');
+    expect(r.merged).toHaveLength(5);
+    // 4 behind after the first merge, 3 after the second, and so on: one update each.
+    expect(r.updates).toBe(4 + 3 + 2 + 1);
+  });
+});

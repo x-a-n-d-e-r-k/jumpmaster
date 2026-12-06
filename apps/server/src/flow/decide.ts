@@ -148,7 +148,7 @@ export const reservationReason = (holderIssue: number): string =>
 export const isReservationReason = (reason: string | null): boolean =>
   reason?.startsWith(RESERVATION_PREFIX) === true;
 
-/** The item holding a zone's merge reservation, and when its approval of its head was recorded. */
+/** The item holding a zone's merge reservation, and when its current run of approvals began. */
 export type MergeReservation = { itemId: number; issueNumber: number; since: string };
 
 /**
@@ -385,6 +385,29 @@ function carriable(c: CarryFacts | null, head: string): c is CarryFacts {
   );
 }
 
+/** The zone brings a PR up to date only on its turn to merge (#1007); `always` is the old way. */
+const onTurn = (s: Snapshot): boolean => s.zone.baseSync !== 'always';
+
+/** Step 18's base sync: the forge merges the base in, or a resolve drop once it could not. */
+function syncBase(s: Snapshot, head: string, compare: CompareFacts): Action {
+  if (!s.updateConflict) return { kind: 'update_branch', headSha: head, baseSha: compare.baseSha };
+  return { kind: 'enqueue', role: 'resolve', fingerprint: fingerprint([head, compare.baseSha]) };
+}
+
+/**
+ * Ready to merge apart from being behind its base (#1007): the newest verdict on the head is an
+ * approve, the review is posted (or the zone is starter), no human block stands and CI is
+ * satisfied. Whether another item holds the merge reservation is the caller's question.
+ */
+function readyButBehind(s: Snapshot): boolean {
+  return (
+    s.verdictsOnHead.at(-1)?.decision === 'approve' &&
+    (s.zone.identity === 'starter' || s.reviewOp?.state === 'done') &&
+    !s.humanBlockStanding &&
+    ciSatisfied(s)
+  );
+}
+
 /** The PR lifecycle state machine: first matching rule wins. Pure; reads no clock but `s.now`. */
 export function decide(s: Snapshot): Action {
   // 1: an active drop, or a lost one its stick may still salvage (`holdingDropFor`, Ruling 10).
@@ -477,12 +500,17 @@ export function decide(s: Snapshot): Action {
     };
   }
   // 18: forge `mergeable` is never read (§5.1). The forge merges the base in first; a resolve
-  // drop runs only once it could not for this head and base.
+  // drop runs only once it could not for this head and base. Under `baseSync: on_turn` (#1007)
+  // only the item next to merge is brought up to date, so one merge reruns one CI, not every
+  // open PR's: one still waiting on its review or CI goes on through the rules below on its
+  // current head, and one approved and green behind the reservation holder waits for it.
   if (compare.behindBy > 0) {
-    if (!s.updateConflict) {
-      return { kind: 'update_branch', headSha: head, baseSha: compare.baseSha };
+    if (!onTurn(s)) return syncBase(s, head, compare);
+    if (readyButBehind(s)) {
+      return s.mergeReservedBy !== null
+        ? { kind: 'wait', on: 'merge-reservation' }
+        : syncBase(s, head, compare);
     }
-    return { kind: 'enqueue', role: 'resolve', fingerprint: fingerprint([head, compare.baseSha]) };
   }
   // 19: a head that only merged the base in cleanly keeps its approval; any other is reviewed.
   const latest = s.verdictsOnHead.at(-1);
@@ -541,9 +569,12 @@ export function decide(s: Snapshot): Action {
   // 25: an older approved item waiting on CI reserves the next merge, so main stops moving under
   // it. Only the merge waits: it spends no budget and counts toward no deadline.
   if (ciSatisfied(s)) {
-    return s.mergeReservedBy !== null
-      ? { kind: 'wait', on: 'merge-reservation' }
-      : { kind: 'merge', sha: head };
+    if (s.mergeReservedBy !== null) return { kind: 'wait', on: 'merge-reservation' };
+    // A head behind its base never merges, in either mode (#1007): step 18 returns first under
+    // `always`, and under `on_turn` for every item ready to merge, so this is only a backstop.
+    if (compare.behindBy > 0)
+      return { kind: 'update_branch', headSha: head, baseSha: compare.baseSha };
+    return { kind: 'merge', sha: head };
   }
   // 26
   if (pastDeadline(s, s.headFirstSeenAt)) {

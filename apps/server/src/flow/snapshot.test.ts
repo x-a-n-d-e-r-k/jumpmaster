@@ -838,6 +838,73 @@ describe('merge reservation', () => {
     expect((await snapshotOf(itemId)).mergeReservedBy).toBeNull();
   });
 
+  describe('order by when the current run of approvals began (#1007)', () => {
+    // now is 10:50: A (itemId) approved at 10:00 on old1, its branch updated and the approval
+    // carried to sha1 at 10:41; B (two) approved at 10:20.
+    test('a carried approval keeps its place: A at 10:00, carried at 10:41, beats B at 10:20', async () => {
+      verdict(itemId, 'old1', 50);
+      verdict(two, 'sha2', 30);
+      verdict(itemId, 'sha1', 9);
+      expect((await snapshotOf(three)).mergeReservedBy).toEqual({
+        itemId,
+        issueNumber: 1,
+        since: at(50),
+      });
+      expect((await snapshotOf(two)).mergeReservedBy?.itemId).toBe(itemId);
+    });
+
+    test('a request-changes between the approvals restarts the run', async () => {
+      verdict(itemId, 'old1', 50);
+      verdict(itemId, 'old1b', 45, 'request_changes');
+      verdict(itemId, 'sha1', 9);
+      verdict(two, 'sha2', 30);
+      expect((await snapshotOf(three)).mergeReservedBy).toEqual({
+        itemId: two,
+        issueNumber: 2,
+        since: at(30),
+      });
+    });
+
+    test('the run starts at the first approve after the newest request-changes', async () => {
+      verdict(itemId, 'old0', 55, 'request_changes');
+      verdict(itemId, 'old1', 25);
+      verdict(itemId, 'sha1', 9);
+      verdict(two, 'sha2', 20);
+      expect((await snapshotOf(three)).mergeReservedBy).toMatchObject({ itemId, since: at(25) });
+    });
+
+    test('expiry still counts from the newest verdict on the recorded head', async () => {
+      verdict(itemId, 'old1', 50);
+      verdict(itemId, 'sha1', 31);
+      verdict(two, 'sha2', 30);
+      expect((await snapshotOf(three)).mergeReservedBy?.itemId).toBe(two);
+      // Carried again within the window, A holds once more, by its first approve.
+      verdict(itemId, 'sha1', 1);
+      expect((await snapshotOf(three)).mergeReservedBy?.itemId).toBe(itemId);
+    });
+
+    test('on_turn: a holder whose branch the forge just updated keeps its place until the carry', async () => {
+      w.zone = { ...w.zone, baseSync: 'on_turn' };
+      verdict(itemId, 'old1', 20);
+      verdict(two, 'sha2', 10);
+      // No verdict on sha1 yet: only an update the forge made from old1 keeps A's place.
+      expect((await snapshotOf(three)).mergeReservedBy?.itemId).toBe(two);
+      setBranchUpdateOutcome(w.db, itemId, 'old1', 'b1', 'updated', now);
+      expect((await snapshotOf(three)).mergeReservedBy).toMatchObject({ itemId, since: at(20) });
+      // `always` is as before: the new head holds nothing until its approval is carried.
+      w.zone = { ...w.zone, baseSync: 'always' };
+      expect((await snapshotOf(three)).mergeReservedBy?.itemId).toBe(two);
+    });
+
+    test('a tie in run start still goes to the lower item id', async () => {
+      verdict(three, 'old3', 40);
+      verdict(three, 'sha3', 5);
+      verdict(two, 'old2', 40);
+      verdict(two, 'sha2', 3);
+      expect((await snapshotOf(itemId)).mergeReservedBy?.itemId).toBe(two);
+    });
+  });
+
   test('mergeReservationMinutes 0 turns it off', async () => {
     w.zone = { ...w.zone, mergeReservationMinutes: 0 };
     verdict(itemId, 'sha1', 5);

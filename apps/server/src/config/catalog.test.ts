@@ -155,6 +155,18 @@ describe('kinds, options and bounds from the schema', () => {
     expect(row(zoneRows(), 'mergeMethod').options).toEqual(['squash']);
   });
 
+  test('baseSync (#1007): a free pace select, on_turn by default', () => {
+    const r = row(zoneRows(), 'baseSync');
+    expect(r.entry).toMatchObject({
+      group: 'pace',
+      kind: 'select',
+      label: 'When to bring a pull request up to date',
+    });
+    expect(r.entry.help).toMatch(/^On its turn: only the pull request next to merge/);
+    expect(r).toMatchObject({ guard: 'free', options: ['on_turn', 'always'], value: 'on_turn' });
+    expect(r.defaultValue).toBe('on_turn');
+  });
+
   test('a number has its bounds and integrality, and a positive bound is exclusive', () => {
     const rows = zoneRows();
     expect(row(rows, 'crew.cycleMinutes')).toMatchObject({ min: 0 });
