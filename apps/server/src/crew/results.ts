@@ -30,7 +30,7 @@ import type { Feedback } from '../flow/decide.js';
 import { log as serverLog } from '../log.js';
 import type { ForgePair } from '../outbox.js';
 import { type CrewInputJson, promptVersions } from '../payloads.js';
-import { type ResultDeps, STALE_REASON } from '../results.js';
+import { HEAL_CI_ONLY_PREFIX, type ResultDeps, STALE_REASON } from '../results.js';
 import { retryParkedItem } from '../sync.js';
 import {
   applyCrewActions,
@@ -480,6 +480,13 @@ const isUniqueViolation = (e: unknown): boolean =>
 const PR_PARK_REASONS = new Set(['budget exhausted: resolve', 'budget exhausted: base-sync']);
 /** The park of a heal that changed nothing on findings it had already seen. */
 export const HEAL_NO_CHANGES = 'heal made no changes for the same findings';
+/**
+ * A park of a heal that changed nothing on findings it had already seen: `HEAL_NO_CHANGES`, or
+ * its CI-only form (`HEAL_CI_ONLY_PREFIX`, #990), which takes the same path. A function, not a
+ * module-level value: `results.ts` and this module import each other.
+ */
+export const isHealNoChanges = (reason: string): boolean =>
+  reason === HEAL_NO_CHANGES || reason.startsWith(HEAL_CI_ONLY_PREFIX);
 /** The reason of a heal that failed a gate, and so did not push (`roles/heal.ts` in the trooper). */
 const HEAL_GATE_FAILED = /^gate .+ failed$/;
 /** The gate-script guard's park reason opens with this (`flow/guards.ts`, `decide`). */
@@ -529,7 +536,7 @@ function parkKind(db: Db, zone: DropZoneConfig, itemId: number): CrewParkKind | 
   if (PR_PARK_REASONS.has(reason)) return 'pr';
   if (reason.startsWith(GATE_SCRIPT_PARK)) return 'gate';
   const ciHeal = lastHealFeedback(db, itemId)?.source === 'ci';
-  if (reason === HEAL_NO_CHANGES) return ciHeal ? 'pr' : null;
+  if (isHealNoChanges(reason)) return ciHeal ? 'pr' : null;
   if (newest?.role !== 'heal') return null;
   let result: { status?: unknown; reason?: unknown } = {};
   try {

@@ -35,7 +35,7 @@ import {
 } from './db/repo.js';
 import { egressFor } from './egress-for.js';
 import { chooseModel, type ModelChoice, type SecurityReason } from './fable.js';
-import type { CodeScanning, Feedback } from './flow/decide.js';
+import type { CiRunner, CodeScanning, Feedback } from './flow/decide.js';
 import { malformedDrops } from './flow/malformed.js';
 import { forgeKind } from './forge/kind.js';
 import { type CrewRetryNote, lastFailure, renderLastFailure } from './gate-output.js';
@@ -316,32 +316,107 @@ export const ciAnnotationsOf = (raw: unknown): CodeScanning[] => codeScanningOf(
 
 /**
  * A heal's GitHub Actions failure annotations (#720), one line each, `<check>: <path>:<startLine>
- * <title>: <message>`, each message cut after redaction, and the whole text redacted again. Not
- * neutralised or fenced: the caller does both. Empty when there is no annotation.
+ * <title>: <message>`, each message cut after redaction, then one `ciRunnerLines` line per failed
+ * check's runner (#990), and the whole text redacted again. Not neutralised or fenced: the caller
+ * does both. Empty when there is neither.
  */
-export function ciFailureLines(entries: CodeScanning[], secrets: string[]): string {
+export function ciFailureLines(
+  entries: CodeScanning[],
+  secrets: string[],
+  runners: CiRunner[] = [],
+): string {
   const lines = entries.flatMap((e) =>
     e.annotations.map((a) => {
       const message = [...redact(oneLine(a.message), secrets)].slice(0, MAX_CI_MESSAGE).join('');
       return oneLine(`${e.check}: ${a.path}:${a.startLine} ${a.title}: ${message}`);
     }),
   );
-  return redact(lines.join('\n'), secrets);
+  return redact([...lines, ...ciRunnerLines(runners, secrets)].join('\n'), secrets);
+}
+
+/** The most runner labels of one failed check an agent sees (#990). */
+const MAX_RUNNER_LABELS = 20;
+/** The most characters of one runner label, or of a job page's URL, an agent sees (#990). */
+const MAX_RUNNER_TEXT = 200;
+const RUNNER_OSES: ReadonlySet<string> = new Set(['Linux', 'macOS', 'Windows', 'unknown']);
+
+/** The failed checks' runners in a heal's `input_json` (#990), malformed entries dropped. */
+export function storedCiRunners(raw: unknown): CiRunner[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((e: unknown) => {
+    const r = e as Partial<CiRunner> | null;
+    if (typeof r?.check !== 'string' || typeof r.os !== 'string' || !RUNNER_OSES.has(r.os)) {
+      return [];
+    }
+    if (!Array.isArray(r.labels)) return [];
+    const labels = r.labels.filter((l): l is string => typeof l === 'string');
+    return [
+      {
+        check: r.check,
+        os: r.os,
+        labels,
+        ...(typeof r.url === 'string' && r.url !== '' ? { url: r.url } : {}),
+      },
+    ];
+  });
+}
+
+/** Forge-supplied runner text: one line, redacted, then cut. */
+const runnerText = (text: string, secrets: string[]): string =>
+  [...redact(oneLine(text), secrets)].slice(0, MAX_RUNNER_TEXT).join('');
+
+/**
+ * One line per failed check's runner (#990), `<check>: ran on <os> (<labels, comma-separated>)
+ * <url>`, labels and URL redacted and cut. Not neutralised or fenced: the caller does both.
+ */
+export function ciRunnerLines(runners: CiRunner[], secrets: string[]): string[] {
+  return runners.map((r) => {
+    const labels = r.labels.slice(0, MAX_RUNNER_LABELS).map((l) => runnerText(l, secrets));
+    const parts = [`${r.check}: ran on ${r.os}`];
+    if (labels.length > 0) parts.push(`(${labels.join(', ')})`);
+    if (r.url) parts.push(runnerText(r.url, secrets));
+    return oneLine(parts.join(' '));
+  });
 }
 
 /**
- * A heal's GitHub Actions failure annotations (#720), redacted, neutralised and fenced as data as
- * `renderCodeScanning` does, the fixed instruction after it, outside the fence. Empty when there
- * is no annotation.
+ * The non-Linux OSes the failed checks ran on when none ran on Linux (#990), in the order first
+ * seen: a failure the heal's Linux drop may not reproduce. Empty when any failed check ran on
+ * Linux or none ran on a known OS.
+ */
+export function ciOnlyOses(runners: readonly CiRunner[]): string[] {
+  if (runners.some((r) => r.os === 'Linux')) return [];
+  return [...new Set(runners.map((r) => r.os).filter((os) => os !== 'unknown'))];
+}
+
+/**
+ * Follows the ci-failures section, outside every fence, when `ciOnlyOses` names any (#990);
+ * `<os list>` is replaced by them.
+ */
+export const CI_ONLY_RUNNER_INSTRUCTION =
+  'These checks failed on <os list> runners. Your drop runs on Linux, so the gates may pass here. Fix only what the failure output shows. If you find no cause, return no_changes and say the failure is CI-only.';
+
+/** `CI_ONLY_RUNNER_INSTRUCTION` naming `oses`. */
+export const ciOnlyRunnerInstruction = (oses: readonly string[]): string =>
+  CI_ONLY_RUNNER_INSTRUCTION.replace('<os list>', oses.join(', '));
+
+/**
+ * A heal's GitHub Actions failure annotations (#720) and its failed checks' runner lines (#990),
+ * redacted, neutralised and fenced as data as `renderCodeScanning` does, the fixed instruction
+ * after it, outside the fence, then `CI_ONLY_RUNNER_INSTRUCTION` when `ciOnlyOses` names any.
+ * Empty when there is neither.
  */
 export function renderCiFailures(
   entries: CodeScanning[],
   dropId: string,
   secrets: string[],
+  runners: CiRunner[] = [],
 ): string {
-  const lines = ciFailureLines(entries, secrets);
+  const lines = ciFailureLines(entries, secrets, runners);
   if (lines === '') return '';
-  return `## CI failures (data)\n\n${fence(dropId, 'ci-failures', neutralise(lines))}\n\n${CI_FAILURES_INSTRUCTION}`;
+  const oses = ciOnlyOses(runners);
+  const ciOnly = oses.length > 0 ? `\n\n${ciOnlyRunnerInstruction(oses)}` : '';
+  return `## CI failures (data)\n\n${fence(dropId, 'ci-failures', neutralise(lines))}\n\n${CI_FAILURES_INSTRUCTION}${ciOnly}`;
 }
 
 /** How many of the latest author reports a reviewer sees. */
@@ -852,13 +927,19 @@ export function buildPayload(
         feedback?: Feedback;
         codeScanning?: unknown;
         ciAnnotations?: unknown;
+        ciRunners?: unknown;
       };
       if (!input.feedback) throw new Error(`heal drop ${drop.id} has no feedback`);
       const feedback = renderFeedback(input.feedback, drop.id);
       // Each set of annotations in its own fence (#652, #720).
       const sections = [
         renderCodeScanning(codeScanningOf(input.codeScanning), drop.id, redactionList(secrets)),
-        renderCiFailures(ciAnnotationsOf(input.ciAnnotations), drop.id, redactionList(secrets)),
+        renderCiFailures(
+          ciAnnotationsOf(input.ciAnnotations),
+          drop.id,
+          redactionList(secrets),
+          storedCiRunners(input.ciRunners),
+        ),
       ].filter((x) => x !== '');
       return {
         ...common,

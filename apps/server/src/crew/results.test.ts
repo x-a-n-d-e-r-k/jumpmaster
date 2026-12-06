@@ -28,11 +28,11 @@ import {
   upsertPullRequest,
 } from '../db/repo.js';
 import { zonePass } from '../flow/snapshot.js';
-import { GitHubForge } from '../forge/github.js';
+import { type ChecksFacts, GitHubForge } from '../forge/github.js';
 import { expireLeases } from '../leases.js';
 import { type ForgePair, unsanitizeForgeText } from '../outbox.js';
 import { buildPayload, promptVersions } from '../payloads.js';
-import { applyResult, type ResultDeps } from '../results.js';
+import { applyResult, HEAL_CI_ONLY_PREFIX, type ResultDeps } from '../results.js';
 import { syncDropZone } from '../sync.js';
 import { crewOn, crewWorld, ISSUE_BODY, parsedCrew } from '../test/crew.js';
 import { makeZone, usageCfg, type ZoneWorld } from '../test/fixtures.js';
@@ -57,6 +57,8 @@ import {
   crewMayRetry,
   crewParkKind,
   foundByAudit,
+  HEAL_NO_CHANGES,
+  isHealNoChanges,
 } from './results.js';
 import { enqueueCrew, nextCrewWork } from './schedule.js';
 import {
@@ -2293,6 +2295,7 @@ describe('the crew acts once on a parked PR on its own diagnosis (#420)', () => 
     | 'budget exhausted: resolve'
     | 'budget exhausted: base-sync'
     | 'heal made no changes (CI)'
+    | 'heal made no changes (CI-only, macOS)'
     | 'heal blocked (CI)'
     | 'gate script changed'
     | 'human hold'
@@ -2340,7 +2343,7 @@ describe('the crew acts once on a parked PR on its own diagnosis (#420)', () => 
   const plain = () => harness({ zone: { crew: crewOn, triage: { gate: false } } });
 
   /** PR at head 1, approved, the `images` check failed: a heal on CI feedback is queued. */
-  async function toCiHeal(h: Harness): Promise<void> {
+  async function toCiHeal(h: Harness, failed: ChecksFacts = IMAGES_FAILED): Promise<void> {
     await toPrOpen(h, headN(1));
     await h.reconcile();
     await h.finishDrop('review', {
@@ -2348,7 +2351,7 @@ describe('the crew acts once on a parked PR on its own diagnosis (#420)', () => 
       gates: [gateOk],
       verdict: { decision: 'approve', summary: 'ok', findings: [] },
     });
-    h.forge.state.checks.set(headN(1), IMAGES_FAILED);
+    h.forge.state.checks.set(headN(1), failed);
     for (let n = 0; n < 5 && !h.queuedRoles().includes('heal'); n++) await h.reconcile();
     expect(h.queuedRoles()).toEqual(['heal']);
   }
@@ -2438,6 +2441,22 @@ describe('the crew acts once on a parked PR on its own diagnosis (#420)', () => 
         await toCiHeal(h);
         await healsNoChanges(h);
         break;
+      case 'heal made no changes (CI-only, macOS)':
+        // The `images` check is an Actions job that ran on a macOS runner (#990).
+        h = await ciHarness();
+        h.forge.state.jobs.set(41, {
+          labels: ['macos-14'],
+          url: 'https://github.com/o/r/actions/runs/4/job/41',
+        });
+        await toCiHeal(h, {
+          ...IMAGES_FAILED,
+          failed: [
+            { name: 'images', conclusion: 'failure', checkRunId: 41, app: 'github-actions' },
+          ],
+        });
+        await healsNoChanges(h);
+        expect(item(h)?.reason).toBe("heal can't reproduce a CI-only failure: images on macOS");
+        break;
       case 'heal blocked (CI)':
         h = await ciHarness();
         await toCiHeal(h);
@@ -2511,6 +2530,7 @@ describe('the crew acts once on a parked PR on its own diagnosis (#420)', () => 
     'budget exhausted: resolve',
     'budget exhausted: base-sync',
     'heal made no changes (CI)',
+    'heal made no changes (CI-only, macOS)',
     'heal blocked (CI)',
     'heal failed a gate (CI)',
     'heal failed a gate (review)',
@@ -3064,5 +3084,16 @@ describe('the crew acts once on a parked PR on its own diagnosis (#420)', () => 
       expect(rows(h)).toBe(0);
       expect(openBriefing(h)).toBeDefined();
     });
+  });
+});
+
+describe('isHealNoChanges matches every no-changes heal park (#990)', () => {
+  test('HEAL_NO_CHANGES and the CI-only reason; nothing else', () => {
+    expect(isHealNoChanges(HEAL_NO_CHANGES)).toBe(true);
+    expect(isHealNoChanges(`${HEAL_CI_ONLY_PREFIX}preflight on macOS`)).toBe(true);
+    expect(isHealNoChanges(`${HEAL_CI_ONLY_PREFIX}a on macOS, b on Windows`)).toBe(true);
+    for (const other of ['budget exhausted: heal', 'heal blocked', '', 'gate test failed']) {
+      expect(isHealNoChanges(other)).toBe(false);
+    }
   });
 });

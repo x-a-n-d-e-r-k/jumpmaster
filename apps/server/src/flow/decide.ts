@@ -6,9 +6,11 @@ import {
   type ChecksFacts,
   CODE_SCANNING_APP,
   type CompareFacts,
+  type FailedCheck,
   type ForgeReview,
   type PullFacts,
   RUNNER_CONCLUSIONS,
+  type RunnerOs,
 } from '../forge/github.js';
 import type { OpResult } from '../outbox.js';
 import { fingerprint } from './budgets.js';
@@ -162,6 +164,25 @@ export type Feedback = { source: 'human' | 'review' | 'ci' | 'crew'; text: strin
 /** One failed code-scanning check and its alerts' annotations (#652). */
 export type CodeScanning = { check: string; annotations: CheckAnnotation[] };
 
+/** The runner and job page of one failed check (#990), as a `ci` heal's input stores it. */
+export type CiRunner = { check: string; os: RunnerOs; labels: string[]; url?: string };
+
+/** One entry per failed check that has a runner or a page (#990), in `checks.failed` order. */
+export function ciRunnersOf(failed: readonly FailedCheck[]): CiRunner[] {
+  return failed.flatMap((f) =>
+    f.runner || f.url
+      ? [
+          {
+            check: f.name,
+            os: f.runner?.os ?? 'unknown',
+            labels: f.runner?.labels ?? [],
+            ...(f.url ? { url: f.url } : {}),
+          },
+        ]
+      : [],
+  );
+}
+
 /** `title|path` of an alert: what a code-scanning key is made of. */
 const alertKey = (a: CheckAnnotation): string => `${a.title}|${a.path}`;
 
@@ -211,6 +232,8 @@ export type Action =
       codeScanning?: CodeScanning[];
       /** A `ci` heal's GitHub Actions failure annotations, when any failed check had some (#720). */
       ciAnnotations?: CodeScanning[];
+      /** A `ci` heal's failed checks' runners and job pages, when any had them (#990). */
+      ciRunners?: CiRunner[];
     }
   | { kind: 'post_review'; verdictId: string }
   /** Copy verdict `fromVerdictId` to `headSha` (see `carriable`). */
@@ -473,7 +496,7 @@ export function decide(s: Snapshot): Action {
     const failed = s.checks.failed;
     // A runner that dropped or never started the jobs: a heal drop has nothing to reproduce.
     if (failed.length > 0 && failed.every((f) => RUNNER_CONCLUSIONS.has(f.conclusion))) {
-      const list = failed.map((f) => `${f.name} (${f.conclusion})`).join(', ');
+      const list = [...new Set(failed.map((f) => `${f.name} (${f.conclusion})`))].join(', ');
       return {
         kind: 'park',
         reason: `CI did not run to completion on ${head.slice(0, 7)}: ${list}; rerun the jobs, then Retry`,
@@ -481,8 +504,10 @@ export function decide(s: Snapshot): Action {
     }
     const loop = codeScanningLoop(s);
     if (loop) return loop;
-    const lines = failed.map((f) => `\n- ${f.name}: ${f.conclusion}`).join('');
+    // One line per name and conclusion: a matrix's two failed jobs of one name are one line.
+    const lines = [...new Set(failed.map((f) => `\n- ${f.name}: ${f.conclusion}`))].join('');
     const ciAnnotations = s.ciAnnotations.filter((c) => c.annotations.length > 0);
+    const ciRunners = ciRunnersOf(failed);
     return {
       kind: 'enqueue',
       role: 'heal',
@@ -493,6 +518,7 @@ export function decide(s: Snapshot): Action {
       },
       ...(s.codeScanning.length > 0 ? { codeScanning: s.codeScanning } : {}),
       ...(ciAnnotations.length > 0 ? { ciAnnotations } : {}),
+      ...(ciRunners.length > 0 ? { ciRunners } : {}),
     };
   }
   // 25: an older approved item waiting on CI reserves the next merge, so main stops moving under

@@ -23,6 +23,7 @@ import {
   fence,
   gatherAuthorReports,
   neutralise,
+  storedCiRunners,
 } from '../payloads.js';
 import { isCrewFiled } from '../sync.js';
 import { crewIssueSlots } from './actions.js';
@@ -787,8 +788,8 @@ export function diagnoseInput(
 }
 
 /**
- * The `ci-failures` section of a diagnose input (#720): the GitHub Actions failure annotations the
- * item's newest heal stored, when that heal was a `ci` heal, redacted here with the configured
+ * The `ci-failures` section of a diagnose input (#720): the GitHub Actions failure annotations and
+ * the failed checks' runner lines (#990) the item's newest heal stored, when that heal was a `ci` heal, redacted here with the configured
  * secrets and the scrub set (as the heal's `redactionList` does), and neutralised and fenced by
  * `assemble`. A ci heal that pushed leaves the PR on a newer head than the one its failures were
  * read on (the usual heal-budget park), so the section then names both heads. None for any other
@@ -808,17 +809,18 @@ function ciFailuresSection(
     )
     .get(itemId) as { inputJson: string | null; headSha: string | null } | undefined;
   if (!row) return [];
-  let input: { feedback?: Feedback | null; ciAnnotations?: unknown } | null;
+  let input: { feedback?: Feedback | null; ciAnnotations?: unknown; ciRunners?: unknown } | null;
   try {
     input = JSON.parse(row.inputJson ?? 'null');
   } catch {
     return [];
   }
   if (input?.feedback?.source !== 'ci') return [];
-  const text = ciFailureLines(ciAnnotationsOf(input.ciAnnotations), [
-    ...secrets,
-    ...serverScrubSet.values(),
-  ]);
+  const text = ciFailureLines(
+    ciAnnotationsOf(input.ciAnnotations),
+    [...secrets, ...serverScrubSet.values()],
+    storedCiRunners(input.ciRunners),
+  );
   if (text === '') return [];
   const note =
     headSha !== null && row.headSha !== null && row.headSha !== headSha
