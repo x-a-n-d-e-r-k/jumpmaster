@@ -16,6 +16,19 @@ import { fingerprint } from './budgets.js';
 /** Everything `decide` may look at. Assembled fresh each pass; `decide` reads no other state. */
 export const HOLD_REASON = 'held by jm:hold label';
 
+/**
+ * The queued checks that hold up a head: only the required ones when branch rules name any,
+ * otherwise every queued check. Shared by decide step 26 and the zone's CI backlog check
+ * (`ciBacklog`, #997), so the two never disagree.
+ */
+export const stuckChecks = (
+  queued: readonly string[] | undefined,
+  requiredChecks: readonly string[],
+): string[] => {
+  const q = queued ?? [];
+  return requiredChecks.length > 0 ? q.filter((n) => requiredChecks.includes(n)) : [...q];
+};
+
 export interface Snapshot {
   item: WorkItem;
   zone: DropZoneConfig;
@@ -499,9 +512,7 @@ export function decide(s: Snapshot): Action {
       return { kind: 'park', reason: `no CI result: missing ${missing.join(', ')}` };
     }
     // A check that never left the queue usually means no runner matches its labels.
-    const queued = s.checks.queued ?? [];
-    const stuck =
-      s.requiredChecks.length > 0 ? queued.filter((n) => s.requiredChecks.includes(n)) : queued;
+    const stuck = stuckChecks(s.checks.queued, s.requiredChecks);
     if (stuck.length > 0) {
       return {
         kind: 'park',

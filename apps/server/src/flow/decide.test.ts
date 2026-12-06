@@ -23,7 +23,15 @@ import { usageCfg, zoneWorld } from '../test/fixtures.js';
 import { type GitLabPipelineCase, gitlabPipelineReads } from '../test/gitlab-pipeline-reads.js';
 import { t0 } from '../test/helpers.js';
 import { fingerprint } from './budgets.js';
-import { decide, gateParkAllowable, HOLD_REASON, OVERRIDE_HINT, type Snapshot } from './decide.js';
+import { ciBacklog } from './ci-backlog.js';
+import {
+  decide,
+  gateParkAllowable,
+  HOLD_REASON,
+  OVERRIDE_HINT,
+  type Snapshot,
+  stuckChecks,
+} from './decide.js';
 import { protectedPathHits } from './guards.js';
 import { reconcileZone } from './reconcile.js';
 import { buildSnapshot, zonePass } from './snapshot.js';
@@ -1039,6 +1047,29 @@ describe('rules in order', () => {
       reason:
         'no CI result: preflight queued and never started (is a runner available for its labels?)',
     }));
+
+  test('26 and ciBacklog name the same stuck checks: a queued non-required check is left out of both (#997)', () => {
+    const queued = ['lint', 'preflight'];
+    const requiredChecks = ['preflight'];
+    const s = mergeable({
+      checks: { state: 'pending', names: ['preflight', 'lint'], failed: [], queued },
+      requiredChecks,
+      headFirstSeenAt: minutesAgo(46),
+    });
+    const shared = stuckChecks(queued, requiredChecks);
+    expect(shared).toEqual(['preflight']);
+    expect(decide(s)).toEqual({
+      kind: 'park',
+      reason: `no CI result: ${shared.join(', ')} queued and never started (is a runner available for its labels?)`,
+    });
+    const entries = [1, 2].map((prNumber) => ({
+      prNumber,
+      queued,
+      requiredChecks,
+      headFirstSeenAt: s.headFirstSeenAt,
+    }));
+    expect(ciBacklog(entries, now, { minutes: 45, prs: 2 })?.checks).toEqual(shared);
+  });
 
   test('26: a missing required check is named before a queued one', () =>
     expect(

@@ -2,10 +2,17 @@ import { randomUUID } from 'node:crypto';
 import { agentBranch, type GateResult, type Role, type Verdict } from '@jumpmaster/protocol';
 import {
   applyPendingRulings,
+  raiseBriefing,
   syncObjectiveDoneBriefings,
   syncParkBriefings,
+  withdrawBriefing,
 } from '../briefings.js';
-import type { ClaudeConfig, DropZoneConfig, UsageConfig } from '../config.js';
+import {
+  type ClaudeConfig,
+  ciBacklogSettings,
+  type DropZoneConfig,
+  type UsageConfig,
+} from '../config.js';
 import { flushCrewOps } from '../crew/flush.js';
 import type { ImageFetchOpts } from '../crew/images.js';
 import { applyArbitrations, applyCrewRetries } from '../crew/results.js';
@@ -54,6 +61,7 @@ import {
 } from '../outbox.js';
 import { renderReviewBody } from '../results.js';
 import {
+  ciBacklogHold,
   enqueueImplement,
   enqueueNext,
   isBlocked,
@@ -61,6 +69,12 @@ import {
   readyCandidates,
 } from '../scheduler.js';
 import { baseSyncExhausted, chargeBudget, creditBaseSync } from './budgets.js';
+import {
+  type CiBacklogEntry,
+  ciBacklog,
+  ciBacklogBriefing,
+  ciBacklogSubject,
+} from './ci-backlog.js';
 import {
   type Action,
   decide,
@@ -469,6 +483,26 @@ async function merge(
   return true;
 }
 
+/**
+ * The zone's one `ci_backlog` briefing (#997), from the snapshots this pass already built (no
+ * forge read of its own): raised or refreshed while enough open PRs wait for a runner, withdrawn
+ * once they do not. A pass that could not read every open PR's checks does neither: absence is
+ * not proof, and withdrawing on missing data would lift the implement hold.
+ */
+function syncCiBacklogBriefing(
+  db: Db,
+  zone: DropZoneConfig,
+  entries: CiBacklogEntry[],
+  complete: boolean,
+  now: Date,
+): void {
+  if (!complete) return;
+  const cfg = ciBacklogSettings(zone);
+  const backlog = ciBacklog(entries, now, cfg);
+  if (backlog) raiseBriefing(db, ciBacklogBriefing(zone.id, backlog, cfg), now);
+  else withdrawBriefing(db, zone.id, ciBacklogSubject(zone.id), now);
+}
+
 /** Observe mode's record of a decision, in place of performing it. */
 function observeDecision(db: Db, zoneId: string, s: Snapshot, a: Action, now: Date): void {
   const head = `head ${s.pr?.headSha ?? 'unknown'}`;
@@ -567,10 +601,22 @@ export async function reconcileZone(
     pass.authorLogins,
   );
 
+  // Each open PR's CI facts for the zone's backlog check (#997); a snapshot that throws ends the
+  // pass before the check, and one with a failed read leaves the pass incomplete.
+  const backlogEntries: CiBacklogEntry[] = [];
+  let backlogComplete = true;
   for (const listed of listWorkItems(db, zone.id, 'pr_open')) {
     const item: WorkItem | undefined = getWorkItem(db, listed.id);
     if (!item) continue;
     const s = await buildSnapshot(db, forges, zone, item, pass, now);
+    if (s.pr === null || s.forgeUnavailable !== null) backlogComplete = false;
+    else if (s.pr.state === 'open' && !s.pr.merged)
+      backlogEntries.push({
+        prNumber: s.pr.number,
+        queued: s.checks.queued ?? [],
+        requiredChecks: s.requiredChecks,
+        headFirstSeenAt: s.headFirstSeenAt,
+      });
     const a = decide(s);
     if (mode === 'observe') {
       observeDecision(db, zone.id, s, a, now);
@@ -632,6 +678,8 @@ export async function reconcileZone(
     }
   }
 
+  syncCiBacklogBriefing(db, zone, backlogEntries, backlogComplete, now);
+
   if (mode === 'observe') {
     const ready = listWorkItems(db, zone.id, 'ready');
     for (const i of ready.filter(isBlocked)) {
@@ -642,13 +690,16 @@ export async function reconcileZone(
     const resumes = listObservations(db, zone.id).filter(
       (o) => o.action === 'would_enqueue:resume' && o.lastAt === now.toISOString(),
     ).length;
-    // The same holds as enqueueNext (#291): an open PR changing a file the Placement names, and
-    // the zone's open PR cap.
+    // The same holds as enqueueNext (#291): an open PR changing a file the Placement names, the
+    // zone's open PR cap, and its CI backlog (#997).
     const candidates = readyCandidates(db, zone.id, branchUnknown);
     for (const { item: i, overlap } of candidates)
       if (overlap !== null)
         recordObservation(db, zone.id, i.id, 'would_wait:overlap', overlap, now);
-    const capped = openPrCap(zone, listWorkItems(db, zone.id, 'pr_open').length) !== null;
+    const ciHold = ciBacklogHold(db, zone.id);
+    if (ciHold !== null) recordObservation(db, zone.id, null, 'would_wait:ci_backlog', ciHold, now);
+    const capped =
+      openPrCap(zone, listWorkItems(db, zone.id, 'pr_open').length) !== null || ciHold !== null;
     const slots = capped ? 0 : Math.max(0, (zone.maxConcurrentImplement ?? 1) - resumes);
     const picks = candidates.filter((c) => c.overlap === null).map((c) => c.item);
     for (const pick of picks.slice(0, slots)) {
