@@ -177,4 +177,50 @@ describe('a CI failure shared by 4 open PRs (#991)', () => {
     expect(sharedBriefings(h)).toEqual([]);
     expect(roleRows(h, 'heal').map((r) => r.itemId)).toEqual([1, 2, 3, 4]);
   });
+
+  test('a pass with a failed read keeps the briefing and its holds: no heal, no second briefing', async () => {
+    const h = await fivePrs();
+    for (const n of [1, 2, 3]) preflightFails(h, n, [failing]);
+    await h.reconcile();
+    expect(sharedBriefings(h, 'open')).toHaveLength(1);
+    const reason = 'waiting: shared CI failure (preflight) on 3 PRs';
+
+    const author = h.forge.author;
+    const readAnnotations = author.checkAnnotations.bind(author);
+    const readChecks = author.checksFor.bind(author);
+    const stillHeld = () => {
+      expect(sharedBriefings(h)).toHaveLength(1);
+      expect(sharedBriefings(h, 'open')).toHaveLength(1);
+      expect(roleRows(h, 'heal')).toEqual([]);
+      for (const n of [1, 2, 3]) {
+        expect(getAttempts(h.db, n, 'heal').count).toBe(0);
+        expect(getWorkItem(h.db, n)).toMatchObject({ state: 'pr_open', reason });
+      }
+    };
+
+    // Item 3's annotation read fails: only 2 PRs show the signature this pass.
+    author.checkAnnotations = async (id) => {
+      if (id === 903) throw Object.assign(new Error('boom'), { status: 502 });
+      return readAnnotations(id);
+    };
+    h.at(1);
+    await h.reconcile();
+    stillHeld();
+    author.checkAnnotations = readAnnotations;
+
+    // Item 2's checks read fails.
+    author.checksFor = async (sha) => {
+      if (sha === headN(2)) throw Object.assign(new Error('boom'), { status: 502 });
+      return readChecks(sha);
+    };
+    h.at(1);
+    await h.reconcile();
+    stillHeld();
+    author.checksFor = readChecks;
+
+    // Reads recover: still the one briefing, not a second row.
+    h.at(1);
+    await h.reconcile();
+    stillHeld();
+  });
 });

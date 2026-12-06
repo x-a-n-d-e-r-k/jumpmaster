@@ -71,10 +71,13 @@ import {
 import {
   failureSignature,
   isSharedFailureReason,
+  type OpenSharedFailure,
   openSharedFailureHold,
+  openSharedFailures,
   type SharedFailure,
   type SharedFailureItem,
   sharedFailureReason,
+  sharedFailureSubject,
   sharedFailures,
   syncSharedFailureBriefings,
 } from '../shared-failure.js';
@@ -572,11 +575,33 @@ function sharedFailureItem(s: Snapshot): SharedFailureItem[] {
 const otherHolder = (holder: MergeReservation | null, itemId: number): MergeReservation | null =>
   holder !== null && holder.itemId !== itemId ? holder : null;
 
-/** The snapshot with the first open shared failure its head carries, if any (#991). */
-function withSharedFailure(s: Snapshot, shared: readonly SharedFailure[]): Snapshot {
-  const mine = new Set(sharedFailureItem(s).flatMap((i) => i.signatures));
-  const hit = shared.find((f) => mine.has(f.signature));
-  return hit ? { ...s, sharedFailure: { check: hit.check, prs: hit.prNumbers.length } } : s;
+/**
+ * The snapshot with the first open shared failure its head carries, if any (#991): one found this
+ * pass, or, when the pass could not read every open PR (`kept`), one whose briefing stays open. A
+ * CI-failed head whose annotations could not be read is held by an open briefing on one of its
+ * failed checks: it cannot be shown free of the shared cause.
+ */
+function withSharedFailure(
+  s: Snapshot,
+  shared: readonly SharedFailure[],
+  kept: ReadonlyMap<string, OpenSharedFailure>,
+): Snapshot {
+  const mine = sharedFailureItem(s).flatMap((i) => i.signatures);
+  const hit = shared.find((f) => mine.includes(f.signature));
+  if (hit) return { ...s, sharedFailure: { check: hit.check, prs: hit.prNumbers.length } };
+  for (const signature of [...mine].sort()) {
+    const check = signature.slice(0, signature.lastIndexOf('|'));
+    const open = kept.get(sharedFailureSubject({ check, signature }));
+    if (open) return { ...s, sharedFailure: { check, prs: open.prs } };
+  }
+  if (s.ciAnnotationsUnread && s.checks.state === 'failure') {
+    const failed = new Set(s.checks.failed.map((f) => f.name));
+    const open = [...kept.values()]
+      .filter((o) => failed.has(o.check))
+      .sort((a, b) => (a.check < b.check ? -1 : a.check > b.check ? 1 : 0))[0];
+    if (open) return { ...s, sharedFailure: { check: open.check, prs: open.prs } };
+  }
+  return s;
 }
 
 /**
@@ -658,12 +683,15 @@ export async function reconcileZone(
   const snapshots: Snapshot[] = [];
   const backlogEntries: CiBacklogEntry[] = [];
   let backlogComplete = true;
+  let sharedComplete = true;
   for (const listed of listWorkItems(db, zone.id, 'pr_open')) {
     const item: WorkItem | undefined = getWorkItem(db, listed.id);
     if (!item) continue;
     const s = await buildSnapshot(db, forges, zone, item, pass, now);
     snapshots.push(s);
     if (s.pr === null || s.forgeUnavailable !== null) backlogComplete = false;
+    if (s.pr === null || s.forgeUnavailable !== null || s.ciAnnotationsUnread)
+      sharedComplete = false;
     else if (s.pr.state === 'open' && !s.pr.merged)
       backlogEntries.push({
         prNumber: s.pr.number,
@@ -673,9 +701,14 @@ export async function reconcileZone(
       });
   }
   const shared = sharedFailures(snapshots.flatMap(sharedFailureItem));
-  syncSharedFailureBriefings(db, zone.id, shared, now);
+  // A pass with a failed read withdraws no shared-failure briefing and keeps the holds of those
+  // still open, as the backlog check does: absence is not proof.
+  syncSharedFailureBriefings(db, zone.id, shared, now, sharedComplete);
+  const kept = sharedComplete
+    ? new Map<string, OpenSharedFailure>()
+    : openSharedFailures(db, zone.id);
 
-  const held = snapshots.map((s) => withSharedFailure(s, shared));
+  const held = snapshots.map((s) => withSharedFailure(s, shared, kept));
   const heldIds = new Set(held.filter((s) => s.sharedFailure).map((s) => s.item.id));
   for (const h of held) {
     // An item held by the shared failure keeps no green PR from merging (a reservation).
@@ -698,7 +731,10 @@ export async function reconcileZone(
         : a.kind === 'wait' && a.on === 'shared-failure' && s.sharedFailure
           ? sharedFailureReason(s.sharedFailure.check, s.sharedFailure.prs)
           : null;
-    const ours = isReservationReason(item.reason) || isSharedFailureReason(item.reason);
+    // A snapshot with a failed read cannot show the shared failure gone: its reason stays.
+    const unread = s.pr === null || s.forgeUnavailable !== null || s.ciAnnotationsUnread === true;
+    const ours =
+      isReservationReason(item.reason) || (isSharedFailureReason(item.reason) && !unread);
     if (waiting !== item.reason && (waiting !== null || ours)) {
       setWorkItemReason(db, item.id, waiting);
     }

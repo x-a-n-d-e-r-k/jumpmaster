@@ -99,13 +99,16 @@ const decisionText = (f: SharedFailure): string =>
 
 /**
  * Raises (or refreshes) one briefing per shared failure and withdraws every open shared-failure
- * briefing of the zone no longer among them.
+ * briefing of the zone no longer among them. A pass that could not read every open PR's checks
+ * and annotations (`complete` false) withdraws none: absence is not proof, and withdrawing on
+ * missing data would lift the holds while the shared cause is still there.
  */
 export function syncSharedFailureBriefings(
   db: Db,
   zoneId: string,
   shared: readonly SharedFailure[],
   now: Date,
+  complete = true,
 ): void {
   const keep = new Set<string>();
   for (const f of shared) {
@@ -127,14 +130,35 @@ export function syncSharedFailureBriefings(
       now,
     );
   }
-  const open = db
-    .prepare(
-      `SELECT subject FROM briefings WHERE zone_id = ? AND kind = 'shared_failure' AND state = 'open'`,
-    )
-    .all(zoneId) as { subject: string }[];
-  for (const { subject } of open) {
+  if (!complete) return;
+  for (const subject of openSharedFailures(db, zoneId).keys()) {
     if (!keep.has(subject)) withdrawBriefing(db, zoneId, subject, now);
   }
+}
+
+/** The PR count a shared-failure briefing's decision text opens with. */
+const decisionPrs = (decision: string): number =>
+  Number(/^(\d+) /.exec(decision)?.[1] ?? SHARED_FAILURE_MIN_PRS);
+
+/** The check name in a shared-failure briefing's subject. */
+const subjectCheck = (subject: string): string => {
+  const rest = subject.slice(SUBJECT_PREFIX.length);
+  return rest.slice(0, rest.lastIndexOf(':'));
+};
+
+export type OpenSharedFailure = { check: string; prs: number };
+
+/** The zone's open shared-failure briefings, by subject, each with its check and PR count. */
+export function openSharedFailures(db: Db, zoneId: string): Map<string, OpenSharedFailure> {
+  const rows = db
+    .prepare(
+      `SELECT subject, decision FROM briefings WHERE zone_id = ? AND kind = 'shared_failure'
+         AND state = 'open'`,
+    )
+    .all(zoneId) as { subject: string; decision: string }[];
+  return new Map(
+    rows.map((r) => [r.subject, { check: subjectCheck(r.subject), prs: decisionPrs(r.decision) }]),
+  );
 }
 
 /**
@@ -149,8 +173,5 @@ export function openSharedFailureHold(db: Db, zoneId: string): string | null {
     )
     .get(zoneId) as { subject: string; decision: string } | undefined;
   if (!row) return null;
-  const rest = row.subject.slice(SUBJECT_PREFIX.length);
-  const check = rest.slice(0, rest.lastIndexOf(':'));
-  const prs = Number(/^(\d+) /.exec(row.decision)?.[1] ?? SHARED_FAILURE_MIN_PRS);
-  return sharedFailureReason(check, prs);
+  return sharedFailureReason(subjectCheck(row.subject), decisionPrs(row.decision));
 }

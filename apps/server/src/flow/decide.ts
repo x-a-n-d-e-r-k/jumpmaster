@@ -56,6 +56,8 @@ export interface Snapshot {
    * a check whose read failed has an empty list. [] when none. Never part of the loop break.
    */
   ciAnnotations: CodeScanning[];
+  /** True when a failed Actions check run's annotation read threw this pass (#991). */
+  ciAnnotationsUnread?: boolean;
   /**
    * The code-scanning key (`codeScanningKey`) of the item's latest succeeded `ci` heal whose
    * input carried code-scanning alerts, counting only heals created at or after the item's latest

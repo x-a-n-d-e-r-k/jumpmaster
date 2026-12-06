@@ -202,6 +202,17 @@ implement drop is queued. Near the usage limit only finishing work and doctor dr
   It reads only what each pass already reads, so it costs no forge request. Because a head past
   `ciDeadlineMinutes` (default 45) with approved review parks on its own queued checks, set
   `ciBacklogMinutes` below `ciDeadlineMinutes` if approved PRs should count too.
+- **Shared CI failure:** when 3 or more open PRs fail the same GitHub Actions check at the same
+  annotated file and line set, a pass raises one `shared_failure` briefing per such signature
+  naming the check, the locations and the PRs: the cause is likely on the default branch or in
+  CI. While it is open those PRs get no CI heal (no heal budget is charged; they are not parked)
+  and no new implement drop starts in the zone; both show
+  `waiting: shared CI failure (<check>) on <n> PRs`. Reviews, resolves and merges of green PRs
+  still run. Fix the cause on the default branch and re-run the PRs' CI: the briefing is
+  withdrawn, and heals and implements resume, on the first pass that reads every open PR's checks
+  and annotations and finds fewer than 3 carrying it; a pass with a failed read leaves it as it
+  is. Ruling it `Noted` closes the row, and a later pass raises it again while the failure lasts.
+  Failures with only the runner's exit-code line, and GitLab failures, carry no signature.
 - **Overlap hold:** a ready issue whose `## Placement` names a file an open PR changes is not
   started while that PR is open; the next ready issue in rank starts instead. Placement paths are
   the section's inline code spans that look like repository paths (they contain `/` or end in a

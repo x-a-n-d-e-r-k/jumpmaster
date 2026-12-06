@@ -613,6 +613,7 @@ async function failedCheckAnnotations(
   forges: ForgePair,
   checks: ChecksFacts,
   app: string,
+  onUnread: () => void = () => {},
 ): Promise<CodeScanning[]> {
   if (checks.state !== 'failure') return [];
   const out: CodeScanning[] = [];
@@ -622,6 +623,7 @@ async function failedCheckAnnotations(
     try {
       annotations = await forges.author.checkAnnotations(f.checkRunId);
     } catch (err) {
+      onUnread();
       log(
         `check run ${f.checkRunId} (${f.name}): its annotations could not be read (${(err as { status?: number }).status ?? 'error'}); the heal goes without them`,
       );
@@ -666,8 +668,9 @@ async function withRunnerFacts(forges: ForgePair, checks: ChecksFacts): Promise<
 async function ciFailureAnnotations(
   forges: ForgePair,
   checks: ChecksFacts,
+  onUnread?: () => void,
 ): Promise<CodeScanning[]> {
-  const read = await failedCheckAnnotations(forges, checks, ACTIONS_APP);
+  const read = await failedCheckAnnotations(forges, checks, ACTIONS_APP, onUnread);
   return read.map((c) => ({
     check: c.check,
     annotations: c.annotations.filter((a) => !EXIT_CODE_ONLY.test(a.message)),
@@ -765,6 +768,7 @@ export async function buildSnapshot(
   let files: PullFiles = { files: [], complete: false };
   let codeScanning: Snapshot['codeScanning'] = [];
   let ciAnnotations: Snapshot['ciAnnotations'] = [];
+  let ciAnnotationsUnread = false;
   if (pr && headSha) {
     try {
       compare = await forges.author.compare(base, headSha);
@@ -784,7 +788,9 @@ export async function buildSnapshot(
     // code-scanning check run (#652) and Actions check run (#720).
     checks = await withRunnerFacts(forges, checks);
     codeScanning = await failedCheckAnnotations(forges, checks, CODE_SCANNING_APP);
-    ciAnnotations = await ciFailureAnnotations(forges, checks);
+    ciAnnotations = await ciFailureAnnotations(forges, checks, () => {
+      ciAnnotationsUnread = true;
+    });
     try {
       reviews = await forges.author.listReviews(pr.number);
     } catch (err) {
@@ -894,6 +900,7 @@ export async function buildSnapshot(
     checks,
     codeScanning,
     ciAnnotations,
+    ...(ciAnnotationsUnread ? { ciAnnotationsUnread } : {}),
     lastCiHealKey: lastCiHealKey(db, item),
     forgeUnavailable,
     forgeDenied,
