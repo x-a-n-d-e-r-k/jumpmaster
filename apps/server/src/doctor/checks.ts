@@ -53,6 +53,7 @@ import {
   isRateLimited,
   type ReadProbe,
 } from '../forge/github.js';
+import { type BudgetRow, budgetSnapshot, hhmmUtc } from '../forge/github-budget.js';
 import { gitlabPushHost } from '../forge/gitlab-host.js';
 import {
   InstallationCheckError,
@@ -160,6 +161,7 @@ export const CHECK_IDS = [
   'forge.private-clone',
   'forge.reviewer',
   'forge.reviewer-reads',
+  'install.github-rate-limit',
   'server.image-mirror',
   'server.public-url',
   'stick.capabilities',
@@ -271,6 +273,8 @@ export type DoctorDeps = {
    * `all`). `zone.egress` asks it for a GitLab zone's host, bound to `LOOKUP_TIMEOUT_MS` (#908).
    */
   lookupHost?(host: string): Promise<string[]>;
+  /** Each GitHub credential's rate-limit budget (default: this process's `budgetSnapshot`). */
+  githubBudget?(): BudgetRow[];
 };
 
 /** The chat service's `GET /healthz`: its own state and whether it reaches Claude and the forge. */
@@ -4230,6 +4234,60 @@ function transcriptsCheck(d: DoctorDeps): DoctorCheck {
   return { ...base, status: 'info', summary: setting };
 }
 
+/** A credential whose last-seen remaining calls are under this share of its limit is warned. */
+const LOW_BUDGET_SHARE = 0.1;
+/** A rate limit hit this recently is warned. */
+const LIMITED_WINDOW_MS = 60 * 60_000;
+
+/**
+ * GitHub's rate limit per credential (issue #995): `warn` when one was rate-limited in the last
+ * hour or its remaining calls are under 10% of its limit; `pass` when every credential has data
+ * and none is; `skip` when nothing is recorded yet (absence is not health). Keys are shortened
+ * hashes, never a credential.
+ */
+export function githubRateLimitCheck(rows: BudgetRow[], now: Date): DoctorCheck {
+  const base = { id: 'install.github-rate-limit', zoneId: null };
+  if (rows.length === 0)
+    return { ...base, status: 'skip', summary: 'no GitHub reads yet since the server started' };
+  const said = (r: BudgetRow) =>
+    `credential ${r.key}: ${r.remaining ?? '?'}/${r.limit ?? '?'}${r.resetAt ? `, resets ${hhmmUtc(r.resetAt)}` : ''}`;
+  const problems = rows.flatMap((r) => {
+    const limited =
+      r.lastLimitedAt !== null && now.getTime() - Date.parse(r.lastLimitedAt) < LIMITED_WINDOW_MS;
+    const low =
+      r.limit !== null && r.remaining !== null && r.remaining < r.limit * LOW_BUDGET_SHARE;
+    if (!limited && !low) return [];
+    const why = [
+      ...(limited ? [`rate-limited at ${hhmmUtc(r.lastLimitedAt as string)}`] : []),
+      ...(low ? ['under 10% of its limit left'] : []),
+      ...(r.blockedUntil && Date.parse(r.blockedUntil) > now.getTime()
+        ? [`its projects wait until ${hhmmUtc(r.blockedUntil)}`]
+        : []),
+      ...(r.skippedPasses > 0 ? [`${r.skippedPasses} passes skipped since start`] : []),
+    ];
+    return [`${said(r)} (${why.join('; ')})`];
+  });
+  if (problems.length > 0)
+    return {
+      ...base,
+      status: 'warn',
+      summary: `GitHub's API rate limit runs short: ${problems.join('; ')}`,
+      fix: 'Passes for the limited credential wait for its reset on their own. If it keeps happening, give each project its own credential or move it to the GitHub App, or raise pollSeconds.',
+    };
+  const known = rows.filter((r) => r.limit !== null && r.remaining !== null);
+  if (known.length < rows.length)
+    return {
+      ...base,
+      status: 'skip',
+      summary: 'no GitHub rate-limit headers seen yet for every credential',
+    };
+  return {
+    ...base,
+    status: 'pass',
+    summary: `GitHub's API rate limit has room: ${known.map(said).join('; ')}`,
+  };
+}
+
 /** Every check, global ones first, then each zone's (zones in parallel). */
 export async function runChecks(
   d: DoctorDeps,
@@ -4255,6 +4313,9 @@ export async function runChecks(
       : []),
     g('usage.gate', null, () => usageCheck(d)),
     g('transcripts.retention', null, () => transcriptsCheck(d)),
+    g('install.github-rate-limit', null, () =>
+      githubRateLimitCheck((d.githubBudget ?? budgetSnapshot)(), d.now()),
+    ),
     g('stick.seen', null, () => stickSeenCheck(d, sticks)),
     g('stick.image-policy', null, () => imagePolicyCheck(d, sticks)),
     g('stick.volumes', null, () => stickVolumesCheck(d, sticks)),

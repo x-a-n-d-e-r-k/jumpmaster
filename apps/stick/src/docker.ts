@@ -461,6 +461,31 @@ export class DockerDriver implements ContainerDriver, ImageLoader, ImageGcDriver
     labels: Record<string, string>,
     pool: string,
   ): Promise<DropNet> {
+    return this.createPoolNetwork(name, pool, {
+      Internal: true,
+      Labels: { ...labels, [EGRESS_LABEL]: 'drop' },
+      // No address on the host's side of the bridge: the drop can't reach the host through
+      // its gateway, whatever the host listens on.
+      Options: { 'com.docker.network.bridge.inhibit_ipv4': 'true' },
+    });
+  }
+
+  async createCloneNetwork(
+    name: string,
+    labels: Record<string, string>,
+    pool: string,
+  ): Promise<string> {
+    // Not internal and with a gateway: the clone reaches its forge directly. No egress label.
+    await this.createPoolNetwork(name, pool, { Labels: { ...labels } });
+    return name;
+  }
+
+  /** A bridge network on a free /28 of `pool`, retrying with the next subnet on a conflict. */
+  private async createPoolNetwork(
+    name: string,
+    pool: string,
+    extra: { Internal?: true; Labels: Record<string, string>; Options?: Record<string, string> },
+  ): Promise<DropNet> {
     const refused: string[] = [];
     for (let attempt = 0; attempt < SUBNET_ATTEMPTS; attempt++) {
       const held = await this.networkSubnets();
@@ -468,13 +493,11 @@ export class DockerDriver implements ContainerDriver, ImageLoader, ImageGcDriver
       try {
         await this.docker.createNetwork({
           Name: name,
-          Internal: true,
+          ...(extra.Internal ? { Internal: true } : {}),
           CheckDuplicate: true,
           EnableIPv6: false,
-          Labels: { ...labels, [EGRESS_LABEL]: 'drop' },
-          // No address on the host's side of the bridge: the drop can't reach the host through
-          // its gateway, whatever the host listens on.
-          Options: { 'com.docker.network.bridge.inhibit_ipv4': 'true' },
+          Labels: extra.Labels,
+          ...(extra.Options ? { Options: extra.Options } : {}),
           IPAM: {
             Driver: 'default',
             Config: [{ Subnet: net.subnet, IPRange: net.ipRange, Gateway: net.gateway }],
@@ -897,6 +920,7 @@ export class DockerDriver implements ContainerDriver, ImageLoader, ImageGcDriver
     // A clone container sees only its mirror, which it fills.
     if (o.clone && o.mount) throw new Error('a clone container takes no repo mount');
     if (o.clone && !o.mirror) throw new Error('a clone container needs its mirror volume');
+    const cloneNet = o.clone && o.network && !o.egress ? o.network : undefined;
     const container = await this.docker.createContainer({
       Image: o.image,
       name: o.name,
@@ -928,6 +952,8 @@ export class DockerDriver implements ContainerDriver, ImageLoader, ImageGcDriver
         Ulimits: [{ Name: 'core', Soft: 0, Hard: 0 }],
         // Egress: created on the drop network only, so it never touches a network with a route.
         ...(o.egress ? egressHostConfig(o.egress) : {}),
+        // A clone without egress: created on its own network, never on the default bridge.
+        ...(cloneNet ? { NetworkMode: cloneNet } : {}),
         ...(o.mount || o.mirror ? trooperMounts(o.mount, o.mirror, o.clone === true) : {}),
       },
       ...(o.egress
@@ -941,7 +967,7 @@ export class DockerDriver implements ContainerDriver, ImageLoader, ImageGcDriver
         : {}),
     });
 
-    if (o.network && !o.egress)
+    if (o.network && !o.egress && !cloneNet)
       await this.docker.getNetwork(o.network).connect({ Container: container.id });
 
     // Attach before start so no output is missed; the payload (with tokens)

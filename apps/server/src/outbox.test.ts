@@ -18,6 +18,7 @@ import {
 } from './db/repo.js';
 import { GitHubForge, type TokenProvider } from './forge/github.js';
 import { USE_PERMISSIONS } from './forge/github-app.js';
+import { gitlabNoAuthorToken } from './forge/kind.js';
 import {
   appPushToken,
   COMMENT_BODY_MAX,
@@ -1684,7 +1685,7 @@ describe('a GitLab zone without gitlabTokens gets no forge pair (issue #667)', (
         thrown = e;
       }
       expect(thrown).toBeInstanceOf(Error);
-      expect((thrown as Error).message).toBe('GitLab zones are not supported yet');
+      expect((thrown as Error).message).toBe(gitlabNoAuthorToken('lab'));
       expect(JSON.stringify(thrown)).not.toContain('acme');
     }
     expect(appTokens).not.toHaveBeenCalled();
@@ -1695,8 +1696,8 @@ describe('a GitLab zone without gitlabTokens gets no forge pair (issue #667)', (
 
   test('ForgePairs.for throws for the GitLab zone and caches nothing; a GitHub zone still gets its pair', () => {
     const pairs = new ForgePairs();
-    expect(() => pairs.for(gitlab, tokens)).toThrow('GitLab zones are not supported yet');
-    expect(() => pairs.for(gitlab, tokens)).toThrow('GitLab zones are not supported yet');
+    expect(() => pairs.for(gitlab, tokens)).toThrow(gitlabNoAuthorToken('lab'));
+    expect(() => pairs.for(gitlab, tokens)).toThrow(gitlabNoAuthorToken('lab'));
     expect(pairs.for(github, tokens).author).toBeInstanceOf(GitHubForge);
   });
 

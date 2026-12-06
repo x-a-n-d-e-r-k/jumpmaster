@@ -1,6 +1,7 @@
 import type { DropResult, GateResult, Verdict } from '@jumpmaster/protocol';
 import { describe, expect, test } from 'vitest';
 import type { DropZoneConfig } from './config.js';
+import { HEAL_NO_CHANGES, isHealNoChanges } from './crew/results.js';
 import type { Db } from './db/open.js';
 import { openDb } from './db/open.js';
 import {
@@ -26,15 +27,17 @@ import {
   verdictsForHead,
 } from './db/repo.js';
 import { serverScrubSet } from './forge/scrub-set.js';
-import { promptVersions } from './payloads.js';
+import { ciOnlyRunnerInstruction, promptVersions } from './payloads.js';
 import {
   applyResult,
   applyUsage,
   gateTable,
+  HEAL_CI_ONLY_PREFIX,
   type ResultDeps,
   renderReviewBody,
 } from './results.js';
 import { fakeForgePair } from './test/fakes.js';
+import { type Harness, harness, headN, toApproved } from './test/flowHarness.js';
 import { plus, t0, tmpDbFile, workItem } from './test/helpers.js';
 
 const zone: DropZoneConfig = {
@@ -1010,5 +1013,108 @@ describe('applyResult: doctor', () => {
     expect(getDrop(db, 'doc')?.state).toBe('failed');
     await applyResult(db, deps, 'doc', { status: 'completed', gates: [] }, t0);
     expect(getDrop(db, 'doc')?.state).toBe('failed');
+  });
+});
+
+describe('a heal that cannot reproduce a CI-only failure parks plainly (#990)', () => {
+  const head = headN(1);
+  const url = 'https://github.com/o/r/actions/runs/1/job/2';
+
+  /**
+   * Issue 1 approved on head 1, then CI fails there: one Actions check run per job id, each job's
+   * labels served by the fake forge. Reconciles until the ci heal is queued.
+   */
+  async function ciHealQueued(jobs: Record<number, string[]>): Promise<Harness> {
+    const h = await harness({ zone: { ciRequired: true } });
+    for (const id of ['author', 'reviewer'] as const) {
+      const r = h.forge.state.rules[id];
+      if (r.kind === 'ok') r.rules.requiredChecks = ['preflight'];
+    }
+    await toApproved(h, head);
+    const ids = Object.keys(jobs).map(Number);
+    h.forge.state.checks.set(head, {
+      state: 'failure',
+      names: ['preflight'],
+      failed: ids.map((checkRunId) => ({
+        name: 'preflight',
+        conclusion: 'failure',
+        checkRunId,
+        app: 'github-actions',
+      })),
+    });
+    for (const id of ids) h.forge.state.jobs.set(id, { labels: jobs[id] ?? [], url });
+    for (let n = 0; n < 5 && !h.queuedRoles().includes('heal'); n++) await h.reconcile();
+    expect(h.queuedRoles()).toContain('heal');
+    return h;
+  }
+
+  /** Two heals in a row that change nothing, as the flow runs them; the first one's brief. */
+  async function twoNoChangeHeals(h: Harness): Promise<string> {
+    const { dropId, epoch, payload } = await h.lease();
+    if (payload.role !== 'heal') throw new Error(`leased ${payload.role}`);
+    const result: DropResult = { status: 'no_changes', summary: 'the gates pass here', gates: [] };
+    await h.postResult(dropId, epoch, result);
+    for (let n = 0; n < 5 && !h.queuedRoles().includes('heal'); n++) await h.reconcile();
+    await h.finishDrop('heal', result);
+    await h.reconcile();
+    return payload.feedback;
+  }
+
+  const itemOf = (h: Harness) => h.db.prepare('SELECT state, reason FROM work_items').get();
+
+  test('after a macOS-only failure: the CI-only reason, and the brief that asked for it', async () => {
+    const h = await ciHealQueued({ 2: ['self-hosted', 'macOS', 'ARM64'] });
+    const brief = await twoNoChangeHeals(h);
+    expect(brief).toContain(`preflight: ran on macOS (self-hosted, macOS, ARM64) ${url}`);
+    expect(brief).toContain(ciOnlyRunnerInstruction(['macOS']));
+    expect(itemOf(h)).toEqual({
+      state: 'parked',
+      reason: "heal can't reproduce a CI-only failure: preflight on macOS",
+    });
+    expect(HEAL_CI_ONLY_PREFIX).toBe("heal can't reproduce a CI-only failure: ");
+    // The same park path: the crew may act on it as on HEAL_NO_CHANGES.
+    expect(isHealNoChanges(String((itemOf(h) as { reason: string }).reason))).toBe(true);
+  });
+
+  test('several checks on non-Linux runners: each named, comma-separated', async () => {
+    const h = await ciHealQueued({ 2: ['macos-14'], 3: ['windows-latest'], 4: ['self-hosted'] });
+    await twoNoChangeHeals(h);
+    expect(itemOf(h)).toEqual({
+      state: 'parked',
+      reason: "heal can't reproduce a CI-only failure: preflight on macOS, preflight on Windows",
+    });
+  });
+
+  test('after a Linux failure: the old reason', async () => {
+    const h = await ciHealQueued({ 2: ['ubuntu-latest'] });
+    const brief = await twoNoChangeHeals(h);
+    expect(brief).toContain('preflight: ran on Linux (ubuntu-latest)');
+    expect(brief).not.toContain('Your drop runs on Linux');
+    expect(itemOf(h)).toEqual({ state: 'parked', reason: HEAL_NO_CHANGES });
+  });
+
+  test('after a failure on Linux and macOS: the old reason', async () => {
+    const h = await ciHealQueued({ 2: ['ubuntu-latest'], 3: ['macos-14'] });
+    await twoNoChangeHeals(h);
+    expect(itemOf(h)).toEqual({ state: 'parked', reason: HEAL_NO_CHANGES });
+  });
+
+  test('after a job read that failed: no runner, the old reason', async () => {
+    const h = await harness({ zone: { ciRequired: true } });
+    for (const id of ['author', 'reviewer'] as const) {
+      const r = h.forge.state.rules[id];
+      if (r.kind === 'ok') r.rules.requiredChecks = ['preflight'];
+    }
+    await toApproved(h, head);
+    h.forge.state.checks.set(head, {
+      state: 'failure',
+      names: ['preflight'],
+      failed: [{ name: 'preflight', conclusion: 'failure', checkRunId: 2, app: 'github-actions' }],
+    });
+    // No job 2 in the fake: every read 404s.
+    for (let n = 0; n < 5 && !h.queuedRoles().includes('heal'); n++) await h.reconcile();
+    const brief = await twoNoChangeHeals(h);
+    expect(brief).not.toContain('ran on');
+    expect(itemOf(h)).toEqual({ state: 'parked', reason: HEAL_NO_CHANGES });
   });
 });

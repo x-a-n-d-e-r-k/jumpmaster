@@ -6,7 +6,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from 'vite
 import { GitHubForge } from './forge/github.js';
 import { GitLabForge } from './forge/gitlab.js';
 import { gitlabFetchFor } from './forge/gitlab-ca.js';
-import { GITLAB_UNSUPPORTED } from './forge/kind.js';
+import { gitlabNoAuthorToken } from './forge/kind.js';
 import { ForgePairs, type PairOptions, pairFor, pairKey, pairOptionsFor } from './outbox.js';
 import { ACCESS, type FakeGitLab, fakeGitLab } from './test/fake-gitlab.js';
 import type { Resolved } from './vault/credentials.js';
@@ -149,12 +149,28 @@ describe('pairFor for a GitLab zone with gitlabTokens', () => {
     expect(gl.requests).toEqual([]);
   });
 
-  test('without gitlabTokens it still throws GITLAB_UNSUPPORTED and makes no request', () => {
+  test('without gitlabTokens it names the missing author token and makes no request', () => {
     const gl = setup();
     for (const zone of [twoBot, starter]) {
       const e = thrown(() => pairFor(zone, github));
-      expect(e.message).toBe('GitLab zones are not supported yet');
+      expect(e.message).toBe(gitlabNoAuthorToken('lab'));
+      expect(e.message).toContain('gitlab-pat/lab/author');
+      expect(e.message).not.toContain(GITLAB);
+      expect(e.message).not.toContain('gitlab.example.com');
+      expect(e.message).not.toContain(PROJECT.path);
+      expectClean(e, AUTHOR, REVIEWER, github.githubAuthorToken, github.githubReviewerToken);
     }
+    expect(gl.requests).toEqual([]);
+  });
+
+  test('a zone without an id gets the gitlab-pat/<zone>/author text', () => {
+    const gl = setup();
+    const { id: _, ...noId } = twoBot;
+    const e = thrown(() => pairFor(noId, github));
+    expect(e.message).toBe(gitlabNoAuthorToken());
+    expect(e.message).toContain('gitlab-pat/<zone>/author');
+    expect(e.message).not.toContain(PROJECT.path);
+    expect(e.message).not.toContain('gitlab.example.com');
     expect(gl.requests).toEqual([]);
   });
 
@@ -274,13 +290,13 @@ describe('pairOptionsFor for a GitLab zone (issue #764)', () => {
     expect(src.fresh).not.toHaveBeenCalled();
   });
 
-  test('no author pat gives no gitlabTokens, and pairFor refuses with GITLAB_UNSUPPORTED', () => {
+  test('no author pat gives no gitlabTokens, and pairFor refuses naming the author token', () => {
     for (const pats of [undefined, new Map(), patsOf({}), patsOf({ reviewer: REVIEWER })]) {
       const opts = of(twoBot, pats);
       expect(opts.gitlabTokens).toBeUndefined();
-      expect(thrown(() => pairFor(twoBot, github, opts)).message).toBe(GITLAB_UNSUPPORTED);
+      expect(thrown(() => pairFor(twoBot, github, opts)).message).toBe(gitlabNoAuthorToken('lab'));
       expect(thrown(() => new ForgePairs().for(twoBot, github, opts)).message).toBe(
-        GITLAB_UNSUPPORTED,
+        gitlabNoAuthorToken('lab'),
       );
     }
     // Another zone's pats are not this zone's.

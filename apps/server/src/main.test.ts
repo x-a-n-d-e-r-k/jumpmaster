@@ -2,15 +2,19 @@ import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { appendMessage, createThread, setToolResult } from './chat/store.js';
 import { openDb } from './db/open.js';
+import { GitHubForge } from './forge/github.js';
+import { budgetSnapshot, resetBudgets } from './forge/github-budget.js';
 import {
   APP_MANIFEST_SWEEP_MS,
   chatResultPruner,
+  githubBudgetKeys,
   listeningLine,
   pollTimer,
   start,
+  zonePasses,
 } from './main.js';
 import { PRUNE_EVERY_MS } from './transcripts.js';
 
@@ -398,4 +402,111 @@ test('chatResultPruner prunes at most once per PRUNE_EVERY_MS and logs one line 
   // A run that prunes nothing logs nothing.
   prune(new Date(t + 2 * PRUNE_EVERY_MS));
   expect(lines).toHaveLength(2);
+});
+
+describe('zonePasses: a rate-limited GitHub credential waits for its reset (#995)', () => {
+  const LIMITED = 'ghp_' + 'limitedlimitedlimitedlimited0123456';
+  const FINE = 'ghp_' + 'finefinefinefinefinefinefinefine0123';
+  const RESET = Date.parse('2026-12-06T23:06:00Z');
+
+  /** A fake fetch: the limited token gets 403 remaining 0 until RESET, then 200; counts per token. */
+  function stubForges(clock: { now: number }) {
+    const sent: Record<string, number> = {};
+    vi.setSystemTime(clock.now);
+    vi.stubGlobal('fetch', async (_input: unknown, init: RequestInit = {}) => {
+      const auth = new Headers(init.headers).get('authorization') ?? '';
+      const tok = auth.replace(/^token /, '');
+      sent[tok] = (sent[tok] ?? 0) + 1;
+      const limited = tok === LIMITED && clock.now < RESET;
+      return new Response(
+        JSON.stringify(
+          limited ? { message: 'API rate limit exceeded' } : { default_branch: 'main' },
+        ),
+        {
+          status: limited ? 403 : 200,
+          headers: {
+            'content-type': 'application/json',
+            'x-ratelimit-limit': '5000',
+            'x-ratelimit-remaining': limited ? '0' : '4000',
+            'x-ratelimit-reset': String(RESET / 1000),
+          },
+        },
+      );
+    });
+    return sent;
+  }
+
+  beforeEach(() => {
+    resetBudgets();
+    vi.useFakeTimers({ toFake: ['Date'] });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  test('the blocked zone sends nothing and is said once over three intervals; the other runs; it resumes after the reset', async () => {
+    const clock = { now: Date.parse('2026-12-06T22:50:00Z') };
+    const sent = stubForges(clock);
+    const forges: Record<string, GitHubForge> = {
+      a: new GitHubForge('o', 'a', LIMITED),
+      b: new GitHubForge('o', 'b', FINE),
+    };
+    const lines: string[] = [];
+    const passes = zonePasses({ log: (m) => lines.push(m), now: () => new Date(clock.now) });
+    const ran: string[] = [];
+    const pass = {
+      keysOf: (z: { id: string }) =>
+        githubBudgetKeys({ author: forges[z.id] as GitHubForge, reviewer: null }),
+      run: async (z: { id: string }) => {
+        ran.push(z.id);
+        await (forges[z.id] as GitHubForge).getDefaultBranch();
+      },
+    };
+    const zones = [{ id: 'a' }, { id: 'b' }];
+    // The first pass meets the limit (as today, it fails once).
+    await passes(zones, pass);
+    expect(lines).toEqual([expect.stringMatching(/^pass failed for zone a: .*rate limit/)]);
+    lines.length = 0;
+    ran.length = 0;
+    const before = { ...sent };
+    for (let i = 0; i < 3; i++) {
+      clock.now += 60_000;
+      vi.setSystemTime(clock.now);
+      await passes(zones, pass);
+    }
+    expect(sent[LIMITED]).toBe(before[LIMITED]);
+    expect(sent[FINE]).toBe((before[FINE] ?? 0) + 3);
+    expect(ran).toEqual(['b', 'b', 'b']);
+    expect(lines).toEqual(['zone a waits for the GitHub rate limit until 23:06 UTC']);
+    expect(budgetSnapshot().find((r) => r.remaining === 0)?.skippedPasses).toBe(3);
+    // The first interval at or after the reset runs it again.
+    clock.now = RESET;
+    vi.setSystemTime(clock.now);
+    ran.length = 0;
+    await passes(zones, pass);
+    expect(ran).toEqual(['a', 'b']);
+    expect(sent[LIMITED]).toBe((before[LIMITED] ?? 0) + 1);
+    expect(lines).toHaveLength(1);
+    for (const l of lines) expect(l).not.toContain(LIMITED);
+  });
+
+  test('a GitLab zone is never skipped, even when keys it is handed are blocked', async () => {
+    const clock = { now: Date.parse('2026-12-06T22:50:00Z') };
+    stubForges(clock);
+    const limited = new GitHubForge('o', 'a', LIMITED);
+    await expect(limited.getDefaultBranch()).rejects.toThrow();
+    const lines: string[] = [];
+    const passes = zonePasses({ log: (m) => lines.push(m), now: () => new Date(clock.now) });
+    const ran: string[] = [];
+    const keysOf = () => [limited.budgetKey];
+    await passes([{ id: 'gl', forge: 'gitlab' as const }, { id: 'gh' }], {
+      keysOf,
+      run: async (z) => {
+        ran.push(z.id);
+      },
+    });
+    expect(ran).toEqual(['gl']);
+    expect(lines).toEqual(['zone gh waits for the GitHub rate limit until 23:06 UTC']);
+  });
 });

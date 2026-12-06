@@ -95,6 +95,8 @@ const PACE_KEYS = [
   'maxConcurrentImplement',
   'maxOpenPrs',
   'mergeStallHours',
+  'ciBacklogMinutes',
+  'ciBacklogPrs',
   'mergeReservationMinutes',
   'ciDeadlineMinutes',
   'outboxDeadlineMinutes',
@@ -554,6 +556,18 @@ const WORDS: Words[] = [
     'mergeStallHours',
     'Hours without a merge before new work waits',
     'No new implement drop starts while the project has 3 or more open pull requests and none has merged for this many hours. 0 turns it off.',
+    'number',
+  ),
+  z_(
+    'ciBacklogMinutes',
+    'Minutes CI checks may wait for a runner',
+    'When enough open pull requests have checks that have waited this long for a runner, you get one briefing and no new implement drop starts until the checks start. 0 turns it off. Unset, 60.',
+    'number',
+  ),
+  z_(
+    'ciBacklogPrs',
+    'Pull requests waiting before the CI backlog hold',
+    'How many open pull requests must have checks waiting for a runner before the briefing is raised and new implements hold. Unset, 3.',
     'number',
   ),
   z_(

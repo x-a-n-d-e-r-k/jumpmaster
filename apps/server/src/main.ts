@@ -20,8 +20,11 @@ import { type Db, openDb } from './db/open.js';
 import { reconcileZone } from './flow/reconcile.js';
 import { createAppBrokers } from './forge/app-brokers.js';
 import { createAppTokenSource } from './forge/app-tokens.js';
+import { GitHubForge } from './forge/github.js';
+import { blockedUntil, hhmmUtc, noteSkipped } from './forge/github-budget.js';
 import { createHeldDropTokens } from './forge/held-tokens.js';
 import { appRefusal } from './forge/installation-verifier.js';
+import { type ForgeKind, forgeKind } from './forge/kind.js';
 import { makeReadForgeFor, TIMED_REQUEST_MS } from './forge/read-forge.js';
 import { serverScrubSet } from './forge/scrub-set.js';
 import { imageLockPath, startImageMirror } from './images/run.js';
@@ -72,6 +75,62 @@ export function chatResultPruner(db: Db, log: (message: string) => void): (now: 
       }
     } catch (e) {
       log(`chat tool result prune failed: ${errorMessage(e)}`);
+    }
+  };
+}
+
+/** The GitHub rate-limit budget keys of a pair's forges (`GitHubForge.budgetKey`); none for GitLab. */
+export function githubBudgetKeys(pair: ForgePair): string[] {
+  const keys = new Set<string>();
+  for (const f of [pair.author, pair.reviewer, pair.merger])
+    if (f instanceof GitHubForge) keys.add(f.budgetKey);
+  return [...keys];
+}
+
+/**
+ * One pass over the zones (issue #995): a GitHub zone whose credential waits for its rate limit
+ * to reset is skipped, with no forge request, and said once per blocked window; any other zone
+ * runs. `keysOf` names a zone's GitHub budget keys (none for a GitLab zone, which never waits).
+ * The returned function keeps the windows already said between passes.
+ */
+export function zonePasses(deps: {
+  log: (message: string) => void;
+  now: () => Date;
+}): <Z extends { id: string; forge?: ForgeKind | undefined }>(
+  zones: readonly Z[],
+  pass: { keysOf: (zone: Z) => string[]; run: (zone: Z) => Promise<void> },
+) => Promise<void> {
+  const said = new Map<string, number>();
+  return async (zones, pass) => {
+    for (const zone of zones) {
+      const now = deps.now();
+      let until: Date | null = null;
+      if (forgeKind(zone) !== 'gitlab') {
+        let keys: string[] = [];
+        try {
+          keys = pass.keysOf(zone);
+        } catch {
+          // A zone whose forges can't be built is left to the pass, which parks or fails it.
+        }
+        for (const key of keys) {
+          const at = blockedUntil(key, now);
+          if (!at) continue;
+          noteSkipped(key);
+          if (!until || at > until) until = at;
+        }
+      }
+      if (until) {
+        if (said.get(zone.id) !== until.getTime())
+          deps.log(`zone ${zone.id} waits for the GitHub rate limit until ${hhmmUtc(until)}`);
+        said.set(zone.id, until.getTime());
+        continue;
+      }
+      said.delete(zone.id);
+      try {
+        await pass.run(zone);
+      } catch (e) {
+        deps.log(`pass failed for zone ${zone.id}: ${errorMessage(e)}`);
+      }
     }
   };
 }
@@ -317,6 +376,8 @@ export async function start(configPath?: string, env: NodeJS.ProcessEnv = proces
   } catch (e) {
     log(`orphan briefing sweep failed: ${errorMessage(e)}`);
   }
+  // A zone whose GitHub credential is rate-limited waits for the reset (issue #995).
+  const runZones = zonePasses({ log, now: () => new Date() });
   // One config per pass, read at its start: a revision applied mid-pass is the next pass's. A
   // running drop keeps the payload it was leased with.
   const pass = async () => {
@@ -331,8 +392,9 @@ export async function start(configPath?: string, env: NodeJS.ProcessEnv = proces
       log(`credits step failed: ${errorMessage(e)}`);
     }
     const resolved = live.resolved();
-    for (const zone of config.dropZones) {
-      try {
+    await runZones(config.dropZones, {
+      keysOf: (zone) => githubBudgetKeys(pairs.for(zone, config.secrets, pairOptionsOf(zone))),
+      run: async (zone) => {
         // A zone with a credential problem is parked with it as the reason (vault/problems.ts),
         // and so is one whose recorded app ids GitHub refuses (issue #267).
         await zonePass(
@@ -365,10 +427,8 @@ export async function start(configPath?: string, env: NodeJS.ProcessEnv = proces
           // A zone whose recorded app ids GitHub refuses is parked too (issue #267).
           () => appRefusal(appTokens, zone, live.resolvedApps()),
         );
-      } catch (e) {
-        log(`pass failed for zone ${zone.id}: ${errorMessage(e)}`);
-      }
-    }
+      },
+    });
   };
   let passRunning = false;
   const guardedPass = async () => {

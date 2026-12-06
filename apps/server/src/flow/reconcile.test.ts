@@ -980,6 +980,57 @@ describe('a CodeQL failure heals with its code-scanning alerts (#652)', () => {
   });
 });
 
+describe("an Actions failure heals with its failed checks' runners (#990)", () => {
+  const mac = 'https://github.com/o/r/actions/runs/1/job/2';
+  const linux = 'https://github.com/o/r/actions/runs/1/job/3';
+  const failPreflight = (...ids: number[]) =>
+    w.f.state.checks.set('sha1', {
+      state: 'failure',
+      names: ['preflight'],
+      failed: ids.map((checkRunId) => ({
+        name: 'preflight',
+        conclusion: 'failure',
+        checkRunId,
+        app: 'github-actions',
+      })),
+    });
+
+  test("the heal drop stores each failed check's runner and url in input_json, raw", async () => {
+    const id = w.prItem(1, 'sha1');
+    approve(id, 'sha1');
+    failPreflight(2, 3);
+    w.f.state.jobs.set(2, { labels: ['self-hosted', 'macOS', 'ARM64'], url: mac });
+    w.f.state.jobs.set(3, { labels: ['ubuntu-latest'], url: linux });
+    await pass();
+    const drop = activeDropFor(w.db, id);
+    expect(drop).toMatchObject({ role: 'heal' });
+    expect(JSON.parse(drop?.inputJson ?? '{}')).toEqual({
+      feedback: {
+        source: 'ci',
+        // One line for the two jobs of one name.
+        text: 'CI failed on sha1; reproduce with the gates and fix.\n- preflight: failure',
+      },
+      ciRunners: [
+        { check: 'preflight', os: 'macOS', labels: ['self-hosted', 'macOS', 'ARM64'], url: mac },
+        { check: 'preflight', os: 'Linux', labels: ['ubuntu-latest'], url: linux },
+      ],
+    });
+  });
+
+  test('a job read that throws still enqueues the heal, without runners, and parks nothing (D2)', async () => {
+    const id = w.prItem(1, 'sha1');
+    approve(id, 'sha1');
+    failPreflight(2);
+    w.f.state.jobs.set(2, { labels: ['macOS'], url: mac });
+    w.f.author.failNext('actionsJob', 'throw');
+    await pass();
+    const drop = activeDropFor(w.db, id);
+    expect(drop).toMatchObject({ role: 'heal' });
+    expect(Object.keys(JSON.parse(drop?.inputJson ?? '{}'))).toEqual(['feedback']);
+    expect(item(id).state).toBe('pr_open');
+  });
+});
+
 describe('an Actions failure heals with its failure annotations (#720)', () => {
   const failing = {
     path: 'apps/trooper/src/git.test.ts',

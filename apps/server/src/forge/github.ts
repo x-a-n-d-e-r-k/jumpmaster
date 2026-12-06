@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isOwnerName, isRepoName } from '@jumpmaster/protocol';
 import { Octokit } from '@octokit/rest';
+import { credentialKey, noteHeaders, noteLimited } from './github-budget.js';
 
 export type ForgeIssue = {
   number: number;
@@ -95,12 +96,60 @@ export type ForgeReview = {
 };
 
 export type ChecksState = 'success' | 'pending' | 'failure' | 'none';
+/** The operating system a runner's labels name (`runnerOs`). */
+export type RunnerOs = 'Linux' | 'macOS' | 'Windows' | 'unknown';
+
+/** The runner a GitHub Actions job ran on (#990): its OS, derived from its labels. */
+export type RunnerFacts = { os: RunnerOs; labels: string[] };
+
 /**
  * A failed check run (its conclusion) or commit status (its state, `failure` or `error`).
  * `checkRunId` and `app` (the run's `app.slug`) are set only for check runs read from the checks
  * API: never for commit statuses or the Actions-jobs fallback a PAT forge takes.
+ * `runner` and `url` (#990) are the Actions job's runner and page: set by the fallback from the
+ * jobs it reads, and by the snapshot from one job read per failed Actions check run. Absent when
+ * the check is not an Actions job or its job could not be read.
  */
-export type FailedCheck = { name: string; conclusion: string; checkRunId?: number; app?: string };
+export type FailedCheck = {
+  name: string;
+  conclusion: string;
+  checkRunId?: number;
+  app?: string;
+  runner?: RunnerFacts;
+  url?: string;
+};
+
+/** An Actions job's runner labels and page, as `actionsJob` returns them (#990). */
+export type ActionsJobFacts = { labels: string[]; url?: string };
+
+/**
+ * The OS a runner's labels name (#990), case-insensitively and in this order: `macos` or
+ * `macos-*` is macOS, `windows` or `windows-*` is Windows, `linux` or `ubuntu-*` is Linux;
+ * otherwise unknown. Order matters: a set naming both macOS and Linux is macOS.
+ */
+export function runnerOs(labels: readonly string[]): RunnerOs {
+  const lower = labels.map((l) => l.toLowerCase());
+  const has = (exact: string, prefix: string) =>
+    lower.some((l) => l === exact || l.startsWith(prefix));
+  if (has('macos', 'macos-')) return 'macOS';
+  if (has('windows', 'windows-')) return 'Windows';
+  if (has('linux', 'ubuntu-')) return 'Linux';
+  return 'unknown';
+}
+
+/** A job's `labels` and `html_url` as runner facts; non-string labels and a missing URL dropped. */
+export function runnerFactsOf(job: {
+  labels?: unknown;
+  html_url?: unknown;
+}): Pick<FailedCheck, 'runner' | 'url'> {
+  const labels = Array.isArray(job.labels)
+    ? job.labels.filter((l): l is string => typeof l === 'string')
+    : null;
+  return {
+    ...(labels ? { runner: { os: runnerOs(labels), labels } } : {}),
+    ...(typeof job.html_url === 'string' && job.html_url !== '' ? { url: job.html_url } : {}),
+  };
+}
 
 /** A check run's annotation, as `checkAnnotations` returns it. */
 export type CheckAnnotation = {
@@ -388,6 +437,11 @@ export interface Forge {
    */
   checkAnnotations(checkRunId: number): Promise<CheckAnnotation[]>;
   /**
+   * GitHub only (#990): the runner labels and page of Actions job `jobId`
+   * (`GET …/actions/jobs/{job_id}`); an Actions check run's id is its job's. Rejects on any error.
+   */
+  actionsJob?(jobId: number): Promise<ActionsJobFacts>;
+  /**
    * A write (#420): re-runs the failed jobs (`POST …/actions/runs/{run_id}/rerun-failed-jobs`) of
    * each GitHub Actions workflow run on `headSha`, PR `prNumber`'s head, that has a failed job
    * named in `names`; once per run. Returns the runs it re-ran. A matching run whose `status` is not
@@ -512,12 +566,16 @@ export function isRateLimited(err: unknown): boolean {
   );
 }
 
-/** Sorted by name (then conclusion), with repeats of the same name and conclusion dropped. */
+/**
+ * Sorted by name (then conclusion), with repeats of the same name and conclusion dropped, unless
+ * they are different check runs or jobs.
+ */
 function uniqueFailures(failures: FailedCheck[]): FailedCheck[] {
   const seen = new Set<string>();
   const out: FailedCheck[] = [];
   for (const f of failures) {
-    const key = JSON.stringify([f.name, f.conclusion]);
+    // Two jobs of one name (a matrix on two runners) are two failures: their run or page differs.
+    const key = JSON.stringify([f.name, f.conclusion, f.checkRunId ?? null, f.url ?? null]);
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(f);
@@ -597,6 +655,8 @@ type CheckRunFacts = {
   conclusion: string | null;
   id?: number;
   app?: string;
+  runner?: RunnerFacts;
+  url?: string;
 };
 
 /**
@@ -688,22 +748,37 @@ function grantedPermissions(grant: Record<string, string>): Record<string, strin
 /** GitHub's app-slug rule: lowercase letters, digits and hyphens, and not empty. */
 const APP_SLUG = /^[a-z0-9-]+$/;
 
+/**
+ * The stable identity an app installation's rate-limit budget is keyed by (hashed by
+ * `credentialKey`): the app and the repository owner, never a token.
+ */
+export function appBudgetIdentity(owner: string, appId: string, slug: string): string {
+  return `github-app:${appId}:${slug}:${owner}`;
+}
+
 export class GitHubForge implements Forge {
   private readonly octokit: Octokit;
   private viewer: Promise<string> | undefined;
   private readonly app: Readonly<{ slug: string; appId: string }> | null;
   private readonly grant: (() => Promise<AppForgeGrant>) | null;
+  /**
+   * The credential's rate-limit budget key (`forge/github-budget.ts`): the SHA-256 of a token, or
+   * of an app installation's identity (its tokens rotate, its budget does not). Never the token.
+   */
+  readonly budgetKey: string;
 
   /**
    * `requestTimeoutMs` aborts any request that has not answered in time (the doctor's forges set
    * it, so one stalled connection can't hang a run); absent, requests wait as before.
    * `identity` marks an app installation's forge; absent, the forge is a token's (PAT mode).
+   * `budgetIdentity` names the rate-limit budget of a forge with no `identity` whose credential
+   * is an app installation's all the same (`appBudgetIdentity`): never a token.
    */
   constructor(
     private readonly owner: string,
     private readonly repo: string,
     token: string | TokenProvider,
-    opts: { requestTimeoutMs?: number; identity?: AppForgeIdentity } = {},
+    opts: { requestTimeoutMs?: number; identity?: AppForgeIdentity; budgetIdentity?: string } = {},
   ) {
     // A value in the wrong slot (a token as `owner`) would end up in every request path, and
     // Octokit logs request paths. Refuse it here, and never echo it in the error.
@@ -737,6 +812,35 @@ export class GitHubForge implements Forge {
           }),
     });
     if (typeof token !== 'string') this.authorizeEachRequest(token);
+    // An app installation's tokens rotate (every push mints one) but its budget does not: key by
+    // the identity whenever one is given, so short-lived forges share one row.
+    this.budgetKey = credentialKey(
+      id
+        ? appBudgetIdentity(owner, id.appId, id.slug)
+        : (opts.budgetIdentity ??
+            (typeof token === 'string' ? token : `provider:${owner}/${repo}`)),
+    );
+    this.recordBudget();
+  }
+
+  /**
+   * Records every response's rate-limit headers, and every rate-limited error, under the
+   * credential's budget key: REST and GraphQL alike, in both auth modes (issue #995).
+   */
+  private recordBudget(): void {
+    const key = this.budgetKey;
+    this.octokit.hook.wrap('request', async (request, options) => {
+      try {
+        const res = await request(options);
+        noteHeaders(key, res.headers as Record<string, unknown>);
+        return res;
+      } catch (err) {
+        const headers = (err as { response?: { headers?: Record<string, unknown> } } | undefined)
+          ?.response?.headers;
+        if (!noteLimited(key, err, new Date())) noteHeaders(key, headers);
+        throw err;
+      }
+    });
   }
 
   /**
@@ -1286,6 +1390,8 @@ export class GitHubForge implements Forge {
           conclusion: r.conclusion,
           ...(r.id !== undefined ? { checkRunId: r.id } : {}),
           ...(r.app !== undefined ? { app: r.app } : {}),
+          ...(r.runner !== undefined ? { runner: r.runner } : {}),
+          ...(r.url !== undefined ? { url: r.url } : {}),
         });
       }
     }
@@ -1357,10 +1463,27 @@ export class GitHubForge implements Forge {
         run_id: run.id,
         per_page: 100,
       });
-      // A job's id is not a check run's: the fallback's checks carry neither id nor app.
-      jobs.push(...page.map((j) => ({ name: j.name, status: j.status, conclusion: j.conclusion })));
+      // The fallback's checks carry neither id nor app, but the job's runner and page (#990).
+      jobs.push(
+        ...page.map((j) => ({
+          name: j.name,
+          status: j.status,
+          conclusion: j.conclusion,
+          ...runnerFactsOf(j),
+        })),
+      );
     }
     return jobs;
+  }
+
+  async actionsJob(jobId: number): Promise<ActionsJobFacts> {
+    const { data } = await this.octokit.rest.actions.getJobForWorkflowRun({
+      owner: this.owner,
+      repo: this.repo,
+      job_id: jobId,
+    });
+    const facts = runnerFactsOf(data);
+    return { labels: facts.runner?.labels ?? [], ...(facts.url ? { url: facts.url } : {}) };
   }
 
   async checkAnnotations(checkRunId: number): Promise<CheckAnnotation[]> {

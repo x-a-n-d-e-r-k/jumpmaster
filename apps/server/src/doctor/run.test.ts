@@ -1,6 +1,7 @@
 import nock from 'nock';
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'vitest';
 import { secretList } from '../config.js';
+import { resetBudgets } from '../forge/github-budget.js';
 import { GitLabForge } from '../forge/gitlab.js';
 import { serverScrubSet } from '../forge/scrub-set.js';
 import { zoneGuidance } from '../github/guidance.js';
@@ -100,6 +101,7 @@ describe('runDoctor', () => {
   });
 
   test('a run is stored, the latest is read back, and a zone filter limits the zone checks', async () => {
+    resetBudgets();
     const w = world({ readToken: true });
     expect(latestDoctorRun(w.db)).toBeNull();
     const all = await runDoctor(w.deps);
@@ -110,10 +112,11 @@ describe('runDoctor', () => {
     expect(latest?.id).toBeGreaterThan(all.id);
     expect(latest?.finishedAt).toBeTruthy();
     expect(summarize(all.checks)).toEqual({
-      pass: all.checks.length - 4,
+      pass: all.checks.length - 5,
       warn: 0,
       fail: 0,
-      skip: 2,
+      // claude.token-age, zone.doctor-drop and install.github-rate-limit (no GitHub read yet).
+      skip: 3,
       info: 2,
     });
   });

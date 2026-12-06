@@ -1,4 +1,5 @@
 import type {
+  ActionsJobFacts,
   BranchRulesRead,
   ChangeDigest,
   CheckAnnotation,
@@ -121,6 +122,8 @@ export interface FakeForgeState {
   compares: Map<string, CompareFacts>;
   /** Each check run's annotations by check-run id, as GitHub lists them (all levels, uncapped). */
   annotations: Map<number, CheckAnnotation[]>;
+  /** Each Actions job's runner labels and page by job id (#990); `actionsJob` 404s on any other. */
+  jobs: Map<number, ActionsJobFacts>;
   /** Commits by SHA: their message and parents (first parent first), walked by `firstParentCommits`. */
   commitGraph: Map<string, { message: string; parents: string[] }>;
   /**
@@ -345,6 +348,7 @@ function createState(opts: {
     checks: new Map(),
     compares: new Map(),
     annotations: new Map(),
+    jobs: new Map(),
     commitGraph: new Map(),
     commit(branch, message, o = {}) {
       const sha = o.sha ?? `c${state.commitGraph.size + 1}`.padEnd(40, '0');
@@ -632,6 +636,11 @@ function forgeFor(
           .filter((a) => a.level === 'failure')
           .slice(0, MAX_CHECK_ANNOTATIONS),
       ),
+    actionsJob: async (id) => {
+      const job = state.jobs.get(id);
+      if (!job) throw forgeError(404, `no job ${id}`);
+      return structuredClone(job);
+    },
     rerunFailedChecks: async (n, headSha, names) => {
       state.reruns.push({ number: n, headSha, names: [...names], identity });
       return { runIds: names.map((_, i) => i + 1), running: false };

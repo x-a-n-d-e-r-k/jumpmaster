@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { canonicalJson } from './config/revisions.js';
 import {
+  ciBacklogSettings,
   DEFAULT_PROTECTED_PATHS,
   DropZoneObject,
   gateSecretsOf,
@@ -149,6 +150,39 @@ describe('loadConfig', () => {
     expect(problemsOf(minimal, { ...fullEnv, JM_GITHUB_REVIEWER_TOKEN: undefined })).toEqual([
       ['missing', 'githubReviewerToken'],
     ]));
+
+  describe('the CI backlog check (#997)', () => {
+    const settings = (file: string) => {
+      const zone = loadConfig(file, fullEnv).dropZones[0];
+      if (!zone) throw new Error('no zone');
+      return ciBacklogSettings(zone);
+    };
+
+    test('is on by default: 60 minutes and 3 pull requests', () =>
+      expect(settings(minimal)).toEqual({ minutes: 60, prs: 3 }));
+
+    test('0 minutes turns it off, and the range ends are accepted', () => {
+      expect(settings(withZone({ ciBacklogMinutes: 0, ciBacklogPrs: 2 }))).toEqual({
+        minutes: 0,
+        prs: 2,
+      });
+      expect(settings(withZone({ ciBacklogMinutes: 1440, ciBacklogPrs: 50 }))).toEqual({
+        minutes: 1440,
+        prs: 50,
+      });
+    });
+
+    test.each([
+      { ciBacklogMinutes: -1 },
+      { ciBacklogMinutes: 1441 },
+      { ciBacklogMinutes: 1.5 },
+      { ciBacklogPrs: 1 },
+      { ciBacklogPrs: 51 },
+      { ciBacklogPrs: 2.5 },
+    ])('%o is refused', (extra) =>
+      expect(() => loadConfig(withZone(extra), fullEnv)).toThrow(/ciBacklog/),
+    );
+  });
 
   describe('services and limits', () => {
     test('default to none and the 512 process limit', () =>

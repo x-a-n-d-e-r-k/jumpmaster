@@ -29,10 +29,12 @@ import {
   type CheckAnnotation,
   type ChecksFacts,
   CODE_SCANNING_APP,
+  type FailedCheck,
   type ForgeReview,
   isHeld,
   type PullFacts,
   type PullFiles,
+  runnerFactsOf,
 } from '../forge/github.js';
 import { log } from '../log.js';
 import { decidedResendDue, type ForgePair, type OpResult, opKeys } from '../outbox.js';
@@ -621,6 +623,34 @@ async function failedCheckAnnotations(
   return out;
 }
 
+/**
+ * The failed checks, each failed GitHub Actions check run given its job's runner and page (#990):
+ * read only while the checks are in `failure`, one job read per such check run (its job id is its
+ * check run id), none for a check that already has them (the PAT fallback's). A failed read
+ * leaves that check without them and never marks the forge unavailable: the heal still runs.
+ */
+async function withRunnerFacts(forges: ForgePair, checks: ChecksFacts): Promise<ChecksFacts> {
+  const read = forges.author.actionsJob?.bind(forges.author);
+  if (checks.state !== 'failure' || !read) return checks;
+  const failed: FailedCheck[] = [];
+  for (const f of checks.failed) {
+    if (f.app !== ACTIONS_APP || f.checkRunId === undefined || f.runner || f.url) {
+      failed.push(f);
+      continue;
+    }
+    try {
+      const job = await read(f.checkRunId);
+      failed.push({ ...f, ...runnerFactsOf({ labels: job.labels, html_url: job.url }) });
+    } catch (err) {
+      log(
+        `check run ${f.checkRunId} (${f.name}): its job could not be read (${(err as { status?: number }).status ?? 'error'}); the heal goes without its runner`,
+      );
+      failed.push(f);
+    }
+  }
+  return { ...checks, failed };
+}
+
 /** The annotation a runner adds to every failed step: it carries nothing a heal can use. */
 const EXIT_CODE_ONLY = /^Process completed with exit code \d+\.$/;
 
@@ -745,7 +775,9 @@ export async function buildSnapshot(
         unavailable('checksFor', err);
       }
     }
-    // The annotations of each failed code-scanning check run (#652) and Actions check run (#720).
+    // The runner of each failed Actions check run (#990), then the annotations of each failed
+    // code-scanning check run (#652) and Actions check run (#720).
+    checks = await withRunnerFacts(forges, checks);
     codeScanning = await failedCheckAnnotations(forges, checks, CODE_SCANNING_APP);
     ciAnnotations = await ciFailureAnnotations(forges, checks);
     try {

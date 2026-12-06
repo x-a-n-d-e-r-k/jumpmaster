@@ -24,6 +24,7 @@ import {
   setZoneMode,
   stampStick,
 } from '../db/repo.js';
+import { credentialKey, noteHeaders, noteLimited, resetBudgets } from '../forge/github-budget.js';
 import { GitLabForge, GitLabForgeError } from '../forge/gitlab.js';
 import { InstallationCheckError } from '../forge/installation-verifier.js';
 import { ScrubSet } from '../forge/scrub-set.js';
@@ -62,12 +63,15 @@ import { processEnv } from './run.js';
 describe('a healthy install', () => {
   test('passes every check but those that cannot run yet, which say so', async () => {
     // Setup asks for the read token, which the chat reads the zone's code with (R3).
+    resetBudgets();
     const checks = await world({ readToken: true }).run();
     const notPass = checks.filter((c) => c.status !== 'pass');
     expect(notPass.map((c) => [c.id, c.status])).toEqual([
       ['claude.token-age', 'skip'],
       ['server.public-url', 'info'],
       ['transcripts.retention', 'info'],
+      // Its fake forges send GitHub nothing: no rate limit is known (#995).
+      ['install.github-rate-limit', 'skip'],
       ['zone.doctor-drop', 'skip'],
     ]);
     for (const c of checks) {
@@ -76,6 +80,92 @@ describe('a healthy install', () => {
     }
     expect(one(checks, 'forge.author').zoneId).toBe('main');
     expect(one(checks, 'config.listen').zoneId).toBeNull();
+  });
+});
+
+describe('install.github-rate-limit (#995)', () => {
+  const TOKEN = 'ghp_' + 'doctordoctordoctordoctordoctor012345';
+  const key = credentialKey(TOKEN);
+  const seen = (remaining: number, limit = 5000) =>
+    noteHeaders(key, {
+      'x-ratelimit-limit': String(limit),
+      'x-ratelimit-remaining': String(remaining),
+      'x-ratelimit-reset': String(Math.floor(NOW.getTime() / 1000) + 600),
+    });
+  const check = async () => one(await world().run(), 'install.github-rate-limit');
+  afterEach(() => resetBudgets());
+
+  test('nothing recorded is skip, never pass; one recorded credential is judged', async () => {
+    resetBudgets();
+    const skipped = await check();
+    expect(skipped.status).toBe('skip');
+    expect(skipped.summary).toContain('no GitHub reads yet');
+    // The same run once a read is recorded passes: skip came from "nothing recorded".
+    seen(4000);
+    expect((await check()).status).toBe('pass');
+  });
+
+  test('warn at 9.9% remaining, pass at 10%', async () => {
+    resetBudgets();
+    seen(99, 1000);
+    const low = await check();
+    expect(low.status).toBe('warn');
+    expect(low.summary).toContain(`credential ${key.slice(0, 8)}: 99/1000`);
+    seen(100, 1000);
+    expect((await check()).status).toBe('pass');
+    seen(400);
+    expect((await check()).status).toBe('warn');
+    seen(600);
+    expect((await check()).status).toBe('pass');
+  });
+
+  test('warn when rate-limited 59 minutes ago with plenty of calls left; pass after an hour', async () => {
+    resetBudgets();
+    const limited = Object.assign(new Error('API rate limit exceeded'), {
+      status: 429,
+      response: { headers: { 'retry-after': '30' } },
+    });
+    noteLimited(key, limited, new Date(NOW.getTime() - 59 * 60_000));
+    seen(4900);
+    const c = await check();
+    expect(c.status).toBe('warn');
+    expect(c.summary).toContain('rate-limited at');
+    resetBudgets();
+    noteLimited(key, limited, new Date(NOW.getTime() - 61 * 60_000));
+    seen(4900);
+    expect((await check()).status).toBe('pass');
+  });
+
+  test('a permission 403 is no rate limit: it is not counted', async () => {
+    resetBudgets();
+    const denied = Object.assign(new Error('Resource not accessible by integration'), {
+      status: 403,
+      response: { headers: { 'x-ratelimit-remaining': '4999' } },
+    });
+    expect(noteLimited(key, denied, NOW)).toBe(false);
+    seen(4999);
+    expect((await check()).status).toBe('pass');
+  });
+
+  test('one credential with data and one without is skip, not pass', async () => {
+    resetBudgets();
+    seen(4000);
+    expect((await check()).status).toBe('pass');
+    // A second credential seen only through a retry-after (no limit or remaining yet).
+    noteHeaders(credentialKey('other-credential'), {
+      'x-ratelimit-reset': String(Math.floor(NOW.getTime() / 1000) + 600),
+    });
+    const c = await check();
+    expect(c.status).toBe('skip');
+    expect(c.summary).toContain('for every credential');
+  });
+
+  test('no raw token in the check', async () => {
+    resetBudgets();
+    seen(1);
+    const c = await check();
+    expect(JSON.stringify(c)).not.toContain(TOKEN);
+    expect(JSON.stringify(c)).not.toContain(key);
   });
 });
 
@@ -1300,11 +1390,13 @@ describe('starter identity', () => {
   });
 
   test('a healthy starter install warns only on its identity', async () => {
+    resetBudgets();
     const checks = await world({ zone: { identity: 'starter' }, readToken: true }).run();
     expect(checks.filter((c) => c.status !== 'pass').map((c) => [c.id, c.status])).toEqual([
       ['claude.token-age', 'skip'],
       ['server.public-url', 'info'],
       ['transcripts.retention', 'info'],
+      ['install.github-rate-limit', 'skip'],
       ['forge.reviewer', 'skip'],
       ['forge.reviewer-reads', 'skip'],
       ['zone.identity', 'warn'],

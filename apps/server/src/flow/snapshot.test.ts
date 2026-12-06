@@ -991,6 +991,76 @@ describe('CI failure annotations for a failed GitHub Actions check (#720)', () =
   });
 });
 
+describe("checksFor's failed checks get their Actions job's runner, with a fake forge (#990)", () => {
+  const fail = (failed: ChecksFacts['failed']) =>
+    w.f.state.checks.set('sha1', { state: 'failure', names: failed.map((f) => f.name), failed });
+  const url = 'https://github.com/o/r/actions/runs/1/job/78';
+
+  test('a failed Actions check run: runner and url from its job, read once', async () => {
+    fail([{ name: 'preflight', conclusion: 'failure', checkRunId: 78, app: 'github-actions' }]);
+    w.f.state.jobs.set(78, { labels: ['self-hosted', 'macOS', 'ARM64'], url });
+    const s = await snapshotOf();
+    expect(s.checks.failed).toEqual([
+      {
+        name: 'preflight',
+        conclusion: 'failure',
+        checkRunId: 78,
+        app: 'github-actions',
+        runner: { os: 'macOS', labels: ['self-hosted', 'macOS', 'ARM64'] },
+        url,
+      },
+    ]);
+    expect(w.f.author.calls.filter((c) => c.method === 'actionsJob')).toEqual([
+      expect.objectContaining({ args: [78] }),
+    ]);
+    expect(s.forgeUnavailable).toBeNull();
+  });
+
+  test('a commit status and a code-scanning run: no runner, and no job read', async () => {
+    fail([
+      { name: 'ci/x', conclusion: 'failure' },
+      { name: 'CodeQL', conclusion: 'failure', checkRunId: 77, app: 'github-advanced-security' },
+    ]);
+    w.f.state.jobs.set(77, { labels: ['ubuntu-latest'], url });
+    const s = await snapshotOf();
+    expect(s.checks.failed.every((f) => f.runner === undefined && f.url === undefined)).toBe(true);
+    expect(w.f.author.calls.some((c) => c.method === 'actionsJob')).toBe(false);
+  });
+
+  test('a PAT fallback check that already has its runner is not read again', async () => {
+    const runner = { os: 'Windows' as const, labels: ['windows-latest'] };
+    fail([{ name: 'ci', conclusion: 'failure', runner, url }]);
+    const s = await snapshotOf();
+    expect(s.checks.failed).toEqual([{ name: 'ci', conclusion: 'failure', runner, url }]);
+    expect(w.f.author.calls.some((c) => c.method === 'actionsJob')).toBe(false);
+  });
+
+  test('no job read while the checks are not failing', async () => {
+    w.f.state.checks.set('sha1', { state: 'pending', names: ['ci'] });
+    await snapshotOf();
+    expect(w.f.author.calls.some((c) => c.method === 'actionsJob')).toBe(false);
+  });
+
+  test.each([
+    ['refused 403', { status: 403 }],
+    ['a network error', 'throw'],
+  ] as const)(
+    'a job read %s: fields absent, the snapshot resolves and stays available (D2)',
+    async (_, mode) => {
+      fail([{ name: 'preflight', conclusion: 'failure', checkRunId: 78, app: 'github-actions' }]);
+      w.f.state.jobs.set(78, { labels: ['macOS'], url });
+      w.f.author.failNext('actionsJob', mode);
+      const s = await snapshotOf();
+      expect(s.checks.failed).toEqual([
+        { name: 'preflight', conclusion: 'failure', checkRunId: 78, app: 'github-actions' },
+      ]);
+      expect(s.forgeUnavailable).toBeNull();
+      expect(s.forgeDenied).toBeNull();
+      expect(['wait', 'park']).not.toContain(decide(s).kind);
+    },
+  );
+});
+
 describe('lastCiHealKey: the code-scanning key of the last counted ci heal (#653)', () => {
   const alert = (title: string, path: string) => ({
     path,
