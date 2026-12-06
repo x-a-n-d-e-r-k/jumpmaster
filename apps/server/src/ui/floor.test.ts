@@ -24,6 +24,7 @@ import {
   listHref,
   NEEDS_CAP,
   type NeedsRow,
+  needsRows,
   rankNeeds,
 } from './floor.js';
 import { BOARD_COLUMNS, type HomeState, renderBoard, renderHome } from './pages.js';
@@ -961,4 +962,58 @@ test('the Home row of a credits stop on a removed zone leads to a page that show
       expect(next.statusCode, link).toBe(200);
     }
   }
+});
+
+describe('needsRows lists a parked item once (#988)', () => {
+  const parkedItem = (id: number, zoneId = 'a'): WorkItem => ({ ...wi(zoneId, 'parked'), id });
+  const itemBrief = (id: number, zoneId = 'a'): Briefing =>
+    ({ ...br(zoneId), kind: 'parked', subject: `item:${id}` }) as Briefing;
+  const zones = [zone('a'), zone('b')];
+
+  test('a parked item with its open item:<id> briefing in the same zone is one briefing row', () => {
+    const rows = needsRows({
+      zones,
+      items: [parkedItem(7)],
+      briefings: [itemBrief(7)],
+      now: NOW,
+    });
+    expect(rows.map((r) => r.kind)).toEqual(['briefing']);
+  });
+
+  test('a parked item with no briefing keeps its parked row', () => {
+    const rows = needsRows({ zones, items: [parkedItem(7)], briefings: [], now: NOW });
+    expect(rows.map((r) => r.kind)).toEqual(['parked']);
+  });
+
+  test('an item:<id> briefing in another zone does not hide the parked row', () => {
+    const rows = needsRows({
+      zones,
+      items: [parkedItem(7, 'a')],
+      briefings: [itemBrief(7, 'b')],
+      now: NOW,
+    });
+    expect(rows.map((r) => r.kind)).toEqual(['briefing', 'parked']);
+  });
+
+  test('a briefing held by a paused zone does not hide the parked row', () => {
+    const rows = needsRows({
+      zones,
+      modes: { a: 'paused' },
+      items: [parkedItem(7)],
+      briefings: [itemBrief(7)],
+      now: NOW,
+    });
+    expect(rows.map((r) => r.kind)).toEqual(['parked']);
+  });
+
+  test('3 parked items with their briefings plus 2 unrelated briefings are 5 rows', () => {
+    const rows = needsRows({
+      zones,
+      items: [parkedItem(7), parkedItem(8), parkedItem(9)],
+      briefings: [itemBrief(7), br('a'), itemBrief(8), br('b'), itemBrief(9)],
+      now: NOW,
+    });
+    expect(rows).toHaveLength(5);
+    expect(rows.every((r) => r.kind === 'briefing')).toBe(true);
+  });
 });
