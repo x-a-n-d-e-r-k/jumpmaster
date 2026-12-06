@@ -1,8 +1,10 @@
 import { describe, expect, test } from 'vitest';
 import { type Briefing, listBriefings, ruleBriefing } from '../briefings.js';
 import { getGateAllowance, getWorkItem, recordGateAllowance } from '../db/repo.js';
+import type { CompareFile } from '../forge/github.js';
 import { promptVersions } from '../payloads.js';
 import { syncParked } from '../sync.js';
+import { BASE_MOVE } from '../test/base-move.js';
 import { usageCfg, type ZoneWorld, zoneWorld } from '../test/fixtures.js';
 import { plus, t0 } from '../test/helpers.js';
 import { decide } from './decide.js';
@@ -48,14 +50,17 @@ const rowsFor = (w: ZoneWorld, head: string) =>
  * Head A changes the `test` gate script, is parked and briefed, and Command allows it; the item is
  * back on pr_open at A. The branch's change digest at A is `d`.
  */
-async function allowedAtA(): Promise<{ w: ZoneWorld; id: number; rulingId: number }> {
+async function allowedAtA(
+  files?: CompareFile[],
+): Promise<{ w: ZoneWorld; id: number; rulingId: number }> {
   const w = zoneWorld();
   const id = w.prItem(1, A);
   w.f.state.pullFiles.set(1, { files: [{ path: 'package.json' }], complete: true });
   w.f.state.files.set('base0:package.json', BASE);
   w.f.state.files.set(`${A}:package.json`, HEAD);
   w.f.state.checks.set(A, { state: 'success', names: ['ci'] });
-  w.f.state.digests.set(`main...${A}`, { digest: 'd', complete: true });
+  if (files) w.f.state.compareFiles.set(`main...${A}`, files);
+  else w.f.state.digests.set(`main...${A}`, { digest: 'd', complete: true });
   await reconcile(w, t0);
   expect(stateOf(w, id)).toBe('parked');
   await reconcile(w, plus(t0, MIN));
@@ -72,7 +77,10 @@ async function allowedAtA(): Promise<{ w: ZoneWorld; id: number; rulingId: numbe
 }
 
 /** The flow merged main into the branch: head B on the new merge base `base1`. */
-function mergedMain(w: ZoneWorld, opts: { mainScript?: string; digest?: string } = {}): void {
+function mergedMain(
+  w: ZoneWorld,
+  opts: { mainScript?: string; digest?: string; files?: CompareFile[] } = {},
+): void {
   w.f.state.setHead(1, B);
   w.f.state.compares.set(`main...${B}`, {
     aheadBy: 2,
@@ -83,7 +91,8 @@ function mergedMain(w: ZoneWorld, opts: { mainScript?: string; digest?: string }
   w.f.state.files.set('base1:package.json', pkg({ test: opts.mainScript ?? 'vitest' }));
   w.f.state.files.set(`${B}:package.json`, HEAD);
   w.f.state.checks.set(B, { state: 'success', names: ['ci'] });
-  w.f.state.digests.set(`main...${B}`, { digest: opts.digest ?? 'd', complete: true });
+  if (opts.files) w.f.state.compareFiles.set(`main...${B}`, opts.files);
+  else w.f.state.digests.set(`main...${B}`, { digest: opts.digest ?? 'd', complete: true });
 }
 
 /** The item parks on B and the next pass briefs it again; nothing is recorded for B. */
@@ -118,6 +127,21 @@ describe("carrying Command's gate allowance across a merge of main (issue #422)"
       carriedFromHead: A,
     });
     expect(rowsFor(w, B)).toHaveLength(1);
+  });
+
+  test('a base move that only shifts line numbers and context carries (#1008)', async () => {
+    const { w, id, rulingId } = await allowedAtA(BASE_MOVE.before);
+    mergedMain(w, { files: BASE_MOVE.shifted });
+    await reconcile(w, plus(t0, 11 * MIN));
+    expect(stateOf(w, id)).toBe('pr_open');
+    expect(openParked(w)).toEqual([]);
+    expect(getGateAllowance(w.db, id, 1, B)).toMatchObject({ rulingId, carriedFromHead: A });
+  });
+
+  test('the same base move with one `+` line different parks (#1008)', async () => {
+    const { w, id } = await allowedAtA(BASE_MOVE.before);
+    mergedMain(w, { files: BASE_MOVE.changedLine });
+    await parksAndBriefs(w, id);
   });
 
   test('main changed the gate script itself: the gate digest differs, so it parks', async () => {

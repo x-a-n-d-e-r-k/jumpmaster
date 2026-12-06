@@ -43,6 +43,23 @@ test('migrate is idempotent', () => {
   expect(count(db, 'schema_version')).toBe(MIGRATIONS.length);
 });
 
+test('no column stores a change digest (#1008): storing one would need a digest version', () => {
+  const db = openDb(tmpDbFile());
+  const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as {
+    name: string;
+  }[];
+  const columns = tables.flatMap(({ name }) =>
+    (db.prepare(`SELECT name FROM pragma_table_info(?)`).all(name) as { name: string }[]).map(
+      (c) => `${name}.${c.name}`,
+    ),
+  );
+  expect(columns.length).toBeGreaterThan(0);
+  expect(columns.filter((c) => /change_digest|patch_digest/i.test(c))).toEqual([]);
+  // No migration's SQL names one either, even for a table a later migration drops.
+  const sql = [M0_SCHEMA_SQL, ...MIGRATIONS.map((m) => m.sql)].join('\n');
+  expect(sql).not.toMatch(/change_digest|patch_digest/i);
+});
+
 test('usage_state row 1 is seeded', () => {
   const db = openDb(tmpDbFile());
   expect(count(db, 'usage_state')).toBe(1);
