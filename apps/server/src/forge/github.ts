@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { isOwnerName, isRepoName } from '@jumpmaster/protocol';
 import { Octokit } from '@octokit/rest';
 import { credentialKey, noteHeaders, noteLimited } from './github-budget.js';
@@ -689,6 +689,14 @@ function grantedPermissions(grant: Record<string, string>): Record<string, strin
 /** GitHub's app-slug rule: lowercase letters, digits and hyphens, and not empty. */
 const APP_SLUG = /^[a-z0-9-]+$/;
 
+/**
+ * The stable identity an app installation's rate-limit budget is keyed by (hashed by
+ * `credentialKey`): the app and the repository owner, never a token.
+ */
+export function appBudgetIdentity(owner: string, appId: string, slug: string): string {
+  return `github-app:${appId}:${slug}:${owner}`;
+}
+
 export class GitHubForge implements Forge {
   private readonly octokit: Octokit;
   private viewer: Promise<string> | undefined;
@@ -704,12 +712,14 @@ export class GitHubForge implements Forge {
    * `requestTimeoutMs` aborts any request that has not answered in time (the doctor's forges set
    * it, so one stalled connection can't hang a run); absent, requests wait as before.
    * `identity` marks an app installation's forge; absent, the forge is a token's (PAT mode).
+   * `budgetIdentity` names the rate-limit budget of a forge with no `identity` whose credential
+   * is an app installation's all the same (`appBudgetIdentity`): never a token.
    */
   constructor(
     private readonly owner: string,
     private readonly repo: string,
     token: string | TokenProvider,
-    opts: { requestTimeoutMs?: number; identity?: AppForgeIdentity } = {},
+    opts: { requestTimeoutMs?: number; identity?: AppForgeIdentity; budgetIdentity?: string } = {},
   ) {
     // A value in the wrong slot (a token as `owner`) would end up in every request path, and
     // Octokit logs request paths. Refuse it here, and never echo it in the error.
@@ -743,12 +753,13 @@ export class GitHubForge implements Forge {
           }),
     });
     if (typeof token !== 'string') this.authorizeEachRequest(token);
+    // An app installation's tokens rotate (every push mints one) but its budget does not: key by
+    // the identity whenever one is given, so short-lived forges share one row.
     this.budgetKey = credentialKey(
-      typeof token === 'string'
-        ? token
-        : id
-          ? `github-app:${id.appId}:${id.slug}:${owner}`
-          : `provider:${randomUUID()}`,
+      id
+        ? appBudgetIdentity(owner, id.appId, id.slug)
+        : (opts.budgetIdentity ??
+            (typeof token === 'string' ? token : `provider:${owner}/${repo}`)),
     );
     this.recordBudget();
   }

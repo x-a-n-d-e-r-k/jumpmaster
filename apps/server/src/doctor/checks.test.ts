@@ -147,6 +147,19 @@ describe('install.github-rate-limit (#995)', () => {
     expect((await check()).status).toBe('pass');
   });
 
+  test('one credential with data and one without is skip, not pass', async () => {
+    resetBudgets();
+    seen(4000);
+    expect((await check()).status).toBe('pass');
+    // A second credential seen only through a retry-after (no limit or remaining yet).
+    noteHeaders(credentialKey('other-credential'), {
+      'x-ratelimit-reset': String(Math.floor(NOW.getTime() / 1000) + 600),
+    });
+    const c = await check();
+    expect(c.status).toBe('skip');
+    expect(c.summary).toContain('for every credential');
+  });
+
   test('no raw token in the check', async () => {
     resetBudgets();
     seen(1);

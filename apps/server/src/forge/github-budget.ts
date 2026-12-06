@@ -14,6 +14,8 @@ type Budget = {
   blockedUntil: number | null;
   skippedPasses: number;
   lastLimitedAt: number | null;
+  /** When anything was last recorded for it, in epoch milliseconds. */
+  seenAt: number;
 };
 
 export type BudgetRow = {
@@ -29,16 +31,30 @@ export type BudgetRow = {
 /** A block whose reset is unknown is short, never unbounded (D2). */
 export const UNKNOWN_RESET_BLOCK_MS = 60_000;
 
+/**
+ * A row nothing was recorded for in this long, and that is not blocked, is dropped: GitHub's
+ * window is an hour, so it says nothing current, and a forge whose key is gone adds no line.
+ */
+export const STALE_BUDGET_MS = 2 * 60 * 60_000;
+
 const budgets = new Map<string, Budget>();
+
+/** Drops every row unseen for `STALE_BUDGET_MS` that is not blocked at `now`. */
+function pruneStale(now: number): void {
+  for (const [key, b] of budgets)
+    if (now - b.seenAt > STALE_BUDGET_MS && (b.blockedUntil === null || b.blockedUntil <= now))
+      budgets.delete(key);
+}
 
 /** The SHA-256 (hex) of a credential, or of a stable credential identity: the budget's key. */
 export function credentialKey(credential: string): string {
   return createHash('sha256').update(credential, 'utf8').digest('hex');
 }
 
-function budgetOf(key: string): Budget {
+function budgetOf(key: string, now: number = Date.now()): Budget {
   let b = budgets.get(key);
   if (!b) {
+    pruneStale(now);
     b = {
       limit: null,
       remaining: null,
@@ -46,9 +62,11 @@ function budgetOf(key: string): Budget {
       blockedUntil: null,
       skippedPasses: 0,
       lastLimitedAt: null,
+      seenAt: now,
     };
     budgets.set(key, b);
   }
+  b.seenAt = Math.max(b.seenAt, now);
   return b;
 }
 
@@ -63,12 +81,12 @@ function num(headers: Headers, name: string): number | null {
 }
 
 /** Records a GitHub response's rate-limit headers; a response without them changes nothing. */
-export function noteHeaders(key: string, headers: Headers): void {
+export function noteHeaders(key: string, headers: Headers, now: Date = new Date()): void {
   const limit = num(headers, 'x-ratelimit-limit');
   const remaining = num(headers, 'x-ratelimit-remaining');
   const reset = num(headers, 'x-ratelimit-reset');
   if (limit === null && remaining === null && reset === null) return;
-  const b = budgetOf(key);
+  const b = budgetOf(key, now.getTime());
   if (limit !== null) b.limit = limit;
   if (remaining !== null) b.remaining = remaining;
   if (reset !== null) b.resetAt = reset * 1000;
@@ -81,7 +99,7 @@ export function noteHeaders(key: string, headers: Headers): void {
 export function noteLimited(key: string, err: unknown, now: Date): boolean {
   if (!isRateLimited(err)) return false;
   const headers = (err as { response?: { headers?: Record<string, unknown> } }).response?.headers;
-  noteHeaders(key, headers);
+  noteHeaders(key, headers, now);
   const at = now.getTime();
   const retryAfter = num(headers, 'retry-after');
   const reset = num(headers, 'x-ratelimit-reset');
@@ -91,7 +109,7 @@ export function noteLimited(key: string, err: unknown, now: Date): boolean {
       : reset !== null && reset * 1000 > at
         ? reset * 1000
         : at + UNKNOWN_RESET_BLOCK_MS;
-  const b = budgetOf(key);
+  const b = budgetOf(key, at);
   b.blockedUntil = Math.max(b.blockedUntil ?? 0, until);
   b.lastLimitedAt = at;
   return true;

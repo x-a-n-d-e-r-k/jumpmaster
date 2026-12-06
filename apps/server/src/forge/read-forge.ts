@@ -10,7 +10,7 @@
 import type { Config } from '../config.js';
 import { isAppReviewerZone, type ResolvedApps } from '../vault/resolution.js';
 import type { AppTokenSource } from './app-tokens.js';
-import { type Forge, GitHubForge } from './github.js';
+import { appBudgetIdentity, type Forge, GitHubForge } from './github.js';
 import { forgeKind } from './kind.js';
 
 /** How long one request on the timed forges (doctor reads, intake writes) may take. */
@@ -31,13 +31,22 @@ export function makeReadForgeFor(
     if (forgeKind(zone) === 'gitlab') return undefined;
     const [owner = '', name = ''] = zone.repo.split('/');
     const opts = { requestTimeoutMs: TIMED_REQUEST_MS };
-    if (appTokens && isAppReviewerZone(zone, live.resolvedApps()))
+    const apps = live.resolvedApps();
+    if (appTokens && isAppReviewerZone(zone, apps)) {
+      // The reviewer app installation's budget (issue #995): the same row as the pair's reviewer
+      // forge, however often this forge is rebuilt.
+      const read = apps.get(owner.toLowerCase())?.reviewer;
+      const budget =
+        read && read.source !== 'missing'
+          ? { budgetIdentity: appBudgetIdentity(owner, read.entry.appId, read.entry.slug) }
+          : {};
       return new GitHubForge(
         owner,
         name,
         appTokens.provider(zone.id, 'reviewer', 'drop-read-reviewer'),
-        opts,
+        { ...opts, ...budget },
       );
+    }
     const readToken = config.secrets.githubReadToken;
     return readToken ? new GitHubForge(owner, name, readToken, opts) : undefined;
   };
