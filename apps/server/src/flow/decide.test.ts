@@ -701,6 +701,16 @@ describe('rules in order', () => {
       feedback: { source: 'ci', text: 'CI failed on s; reproduce with the gates and fix.' },
     }));
 
+  test('24: a CI failure shared by many open PRs waits, no heal (#991)', () => {
+    const sharedFailure = { check: 'preflight', prs: 4 };
+    expect(decide(mergeable({ checks: failing, sharedFailure }))).toEqual({
+      kind: 'wait',
+      on: 'shared-failure',
+    });
+    // Green CI merges whatever the hold says: it only holds a failing head's heal.
+    expect(decide(mergeable({ sharedFailure }))).toMatchObject({ kind: 'merge' });
+  });
+
   test('24: a CodeQL failure heals with ci feedback and the code-scanning alerts (#652)', () => {
     const codeScanning = [
       {

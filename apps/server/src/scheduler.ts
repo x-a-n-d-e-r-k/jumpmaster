@@ -14,6 +14,7 @@ import {
   setWorkItemState,
   type WorkItem,
 } from './db/repo.js';
+import { isSharedFailureReason, openSharedFailureHold } from './shared-failure.js';
 import { rankItems } from './sync.js';
 import { dispatchGate, gateQueuesImplement } from './usage.js';
 import type { CredentialProblem } from './vault/problems.js';
@@ -262,7 +263,9 @@ export function readyCandidates(
  * Enqueue the top-ranked unblocked ready item no open PR overlaps (#291), within the zone's
  * implement concurrency, its `maxOpenPrs` cap, its merge-stall hold (#989) and its CI backlog hold
  * (`ciBacklogHold`, #997). Each ready item's overlap is kept as its reason
- * (`waiting: overlaps #<pr> on <path>`), cleared once the PR no longer overlaps it.
+ * (`waiting: overlaps #<pr> on <path>`), cleared once the PR no longer overlaps it. While a shared
+ * CI failure is open in the zone (#991) nothing starts, and every ready item carries its reason
+ * instead, since it names the cause.
  */
 export function enqueueNext(
   db: Db,
@@ -274,10 +277,13 @@ export function enqueueNext(
   skip: ReadonlySet<number> = new Set(),
 ): string | null {
   const candidates = readyCandidates(db, zone.id, skip);
+  const shared = openSharedFailureHold(db, zone.id);
   for (const { item, overlap } of candidates) {
-    if (overlap !== item.reason && (overlap !== null || isOverlapReason(item.reason)))
-      setWorkItemReason(db, item.id, overlap);
+    const reason = shared ?? overlap;
+    const ours = isOverlapReason(item.reason) || isSharedFailureReason(item.reason);
+    if (reason !== item.reason && (reason !== null || ours)) setWorkItemReason(db, item.id, reason);
   }
+  if (shared !== null) return null;
   if (implementHold(db, zone, now) !== null) return null;
   if (ciBacklogHold(db, zone.id) !== null) return null;
   const top = candidates.find((c) => c.overlap === null)?.item;

@@ -782,6 +782,14 @@ describe('round 3', () => {
     expect(mixed.headline).toBe('1 ready issue waits for the next pass');
   });
 
+  test('a ready issue a shared CI failure holds says so, even at the open PR cap (#991)', () => {
+    const reason = 'waiting: shared CI failure (preflight) on 4 PRs';
+    const open = (id: number) => item({ id, issueNumber: id + 10, state: 'pr_open' });
+    const items = [open(1), open(2), item({ id: 3, state: 'ready', reason })];
+    const s = statusOf(base({ zones: [zone({ items, maxOpenPrs: 2 })] }), NOW);
+    expect(s.headline).toBe(`1 ready issue waits: ${reason}`);
+  });
+
   test('a zone at maxOpenPrs says so, and its ready issues are not counted as startable (#291)', () => {
     const open = (id: number) => item({ id, issueNumber: id + 10, state: 'pr_open' });
     const items = [open(1), open(2), item({ id: 3, state: 'ready' })];

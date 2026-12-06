@@ -68,7 +68,9 @@ export type BriefingKind =
   | 'credits_required'
   | 'objective_done'
   | 'goal_change'
-  | 'ci_backlog';
+  | 'ci_backlog'
+  /** One CI failure shared by many open PRs (#991). */
+  | 'shared_failure';
 /** Every option effect the server defines. */
 export const EFFECTS = [
   'none',
@@ -99,6 +101,8 @@ export const EFFECT_TEXT: Record<
       parked: 'the item stays parked; nothing runs and nothing changes on GitHub',
       credits_required: 'recorded; nothing runs on credits and nothing changes on GitHub',
       ci_backlog: 'Noted: the hold lifts by itself once checks start',
+      shared_failure:
+        'Noted: the hold lifts by itself once fewer than 3 open PRs fail this way; fix the cause on the default branch',
     },
   },
   retry_item: {

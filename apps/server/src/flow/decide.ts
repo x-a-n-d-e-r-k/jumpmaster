@@ -56,6 +56,8 @@ export interface Snapshot {
    * a check whose read failed has an empty list. [] when none. Never part of the loop break.
    */
   ciAnnotations: CodeScanning[];
+  /** True when a failed Actions check run's annotation read threw this pass (#991). */
+  ciAnnotationsUnread?: boolean;
   /**
    * The code-scanning key (`codeScanningKey`) of the item's latest succeeded `ci` heal whose
    * input carried code-scanning alerts, counting only heals created at or after the item's latest
@@ -128,7 +130,16 @@ export interface Snapshot {
    * into this head (a conflict, repeated failures, or no push token), so a resolve drop runs.
    */
   updateConflict: boolean;
+  /**
+   * The open shared CI failure (#991) one of this head's failed checks carries: its check and how
+   * many open PRs fail it. Set by the reconcile pass from every open PR's snapshot; absent or null
+   * when none.
+   */
+  sharedFailure?: SharedFailureHold | null;
 }
+
+/** A shared CI failure holding an item's CI heal: its check, and the PRs failing it. */
+export type SharedFailureHold = { check: string; prs: number };
 
 const RESERVATION_PREFIX = 'waiting to merge after #';
 /** A pr_open item's reason while it waits on another item's merge reservation. */
@@ -222,7 +233,10 @@ function codeScanningLoop(s: Snapshot): Action | null {
 }
 
 export type Action =
-  | { kind: 'wait'; on: 'drop' | 'ci' | 'forge' | 'outbox' | 'merge-reservation' }
+  | {
+      kind: 'wait';
+      on: 'drop' | 'ci' | 'forge' | 'outbox' | 'merge-reservation' | 'shared-failure';
+    }
   | {
       kind: 'enqueue';
       role: 'review' | 'heal' | 'resolve';
@@ -493,6 +507,9 @@ export function decide(s: Snapshot): Action {
   }
   // 24
   if (s.checks.state === 'failure') {
+    // One failure shared by many open PRs (#991): its cause is elsewhere, so no heal runs and no
+    // budget is spent; the item is decided afresh each pass until it clears.
+    if (s.sharedFailure) return { kind: 'wait', on: 'shared-failure' };
     const failed = s.checks.failed;
     // A runner that dropped or never started the jobs: a heal drop has nothing to reproduce.
     if (failed.length > 0 && failed.every((f) => RUNNER_CONCLUSIONS.has(f.conclusion))) {

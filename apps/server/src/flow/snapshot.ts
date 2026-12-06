@@ -38,6 +38,7 @@ import {
 } from '../forge/github.js';
 import { log } from '../log.js';
 import { decidedResendDue, type ForgePair, type OpResult, opKeys } from '../outbox.js';
+import { EXIT_CODE_ONLY } from '../shared-failure.js';
 import {
   type CarryFacts,
   type CodeScanning,
@@ -573,14 +574,21 @@ async function carryAllowance(
  * The zone's merge reservation holder, from the database alone: among pr_open items whose newest
  * verdict on their recorded PR head is an approve made no more than `zone.mergeReservationMinutes`
  * ago (carried verdicts included), the one approved first, ties to the lower item id. null when
- * there is none, or the zone sets 0.
+ * there is none, or the zone sets 0. Items in `skip` hold none: a head held by a shared CI failure
+ * (#991) cannot merge until it clears, so it keeps no green PR waiting.
  */
-export function mergeHolder(db: Db, zone: DropZoneConfig, now: Date): MergeReservation | null {
+export function mergeHolder(
+  db: Db,
+  zone: DropZoneConfig,
+  now: Date,
+  skip: ReadonlySet<number> = new Set(),
+): MergeReservation | null {
   const minutes = zone.mergeReservationMinutes ?? 0;
   if (minutes <= 0) return null;
   const limit = minutes * 60_000;
   let holder: MergeReservation | null = null;
   for (const item of listWorkItems(db, zone.id, 'pr_open')) {
+    if (skip.has(item.id)) continue;
     const pr = getPullRequest(db, item.id);
     if (!pr || pr.state !== 'open') continue;
     const latest = verdictsForHead(db, item.id, pr.headSha).at(-1);
@@ -605,6 +613,7 @@ async function failedCheckAnnotations(
   forges: ForgePair,
   checks: ChecksFacts,
   app: string,
+  onUnread: () => void = () => {},
 ): Promise<CodeScanning[]> {
   if (checks.state !== 'failure') return [];
   const out: CodeScanning[] = [];
@@ -614,6 +623,7 @@ async function failedCheckAnnotations(
     try {
       annotations = await forges.author.checkAnnotations(f.checkRunId);
     } catch (err) {
+      onUnread();
       log(
         `check run ${f.checkRunId} (${f.name}): its annotations could not be read (${(err as { status?: number }).status ?? 'error'}); the heal goes without them`,
       );
@@ -651,9 +661,6 @@ async function withRunnerFacts(forges: ForgePair, checks: ChecksFacts): Promise<
   return { ...checks, failed };
 }
 
-/** The annotation a runner adds to every failed step: it carries nothing a heal can use. */
-const EXIT_CODE_ONLY = /^Process completed with exit code \d+\.$/;
-
 /**
  * The failure annotations of each failed GitHub Actions check run (#720), less the runner's
  * "Process completed with exit code N." line.
@@ -661,8 +668,9 @@ const EXIT_CODE_ONLY = /^Process completed with exit code \d+\.$/;
 async function ciFailureAnnotations(
   forges: ForgePair,
   checks: ChecksFacts,
+  onUnread?: () => void,
 ): Promise<CodeScanning[]> {
-  const read = await failedCheckAnnotations(forges, checks, ACTIONS_APP);
+  const read = await failedCheckAnnotations(forges, checks, ACTIONS_APP, onUnread);
   return read.map((c) => ({
     check: c.check,
     annotations: c.annotations.filter((a) => !EXIT_CODE_ONLY.test(a.message)),
@@ -760,6 +768,7 @@ export async function buildSnapshot(
   let files: PullFiles = { files: [], complete: false };
   let codeScanning: Snapshot['codeScanning'] = [];
   let ciAnnotations: Snapshot['ciAnnotations'] = [];
+  let ciAnnotationsUnread = false;
   if (pr && headSha) {
     try {
       compare = await forges.author.compare(base, headSha);
@@ -779,7 +788,9 @@ export async function buildSnapshot(
     // code-scanning check run (#652) and Actions check run (#720).
     checks = await withRunnerFacts(forges, checks);
     codeScanning = await failedCheckAnnotations(forges, checks, CODE_SCANNING_APP);
-    ciAnnotations = await ciFailureAnnotations(forges, checks);
+    ciAnnotations = await ciFailureAnnotations(forges, checks, () => {
+      ciAnnotationsUnread = true;
+    });
     try {
       reviews = await forges.author.listReviews(pr.number);
     } catch (err) {
@@ -889,6 +900,7 @@ export async function buildSnapshot(
     checks,
     codeScanning,
     ciAnnotations,
+    ...(ciAnnotationsUnread ? { ciAnnotationsUnread } : {}),
     lastCiHealKey: lastCiHealKey(db, item),
     forgeUnavailable,
     forgeDenied,
