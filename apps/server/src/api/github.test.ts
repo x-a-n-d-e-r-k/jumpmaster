@@ -15,6 +15,7 @@ import type { Config, DropZoneConfig } from '../config.js';
 import { runCtl } from '../ctl.js';
 import { openDb } from '../db/open.js';
 import { AppTokenError, type AppTokenSource } from '../forge/app-tokens.js';
+import { GITLAB_NO_GITHUB_GUIDANCE } from '../forge/kind.js';
 import { mergeRulesetJson } from '../github/guidance.js';
 import { APP_ENTRIES, APP_SECRETS } from '../test/app-guidance-fixture.js';
 import { makeZone } from '../test/fixtures.js';
@@ -264,7 +265,9 @@ describe('guidanceFor, app-first', () => {
       now: () => t0,
       appTokens: s.source,
     });
-    expect(r).toEqual({ ok: false, status: 400, error: 'GitLab zones are not supported yet' });
+    expect(r).toEqual({ ok: false, status: 400, error: GITLAB_NO_GITHUB_GUIDANCE });
+    expect(JSON.stringify(r)).not.toContain('acme');
+    expect(JSON.stringify(r)).not.toContain('gitlab.example.com');
     expect(f.calls).toEqual([]);
     expect(f.tokens).toEqual([]);
     expect(s.asked).toEqual([]);
@@ -363,7 +366,7 @@ describe('the callers', () => {
     const w = routeWorld(baseEnv, new Map(), gitlab);
     const r = await w.get('/api/control/zones/demo/github?reviewer=alice');
     expect(r.statusCode).toBe(400);
-    expect(r.json()).toEqual({ error: 'GitLab zones are not supported yet' });
+    expect(r.json()).toEqual({ error: GITLAB_NO_GITHUB_GUIDANCE });
     expect(r.body).not.toContain('acme');
     expect(r.body).not.toContain('gitlab.example.com');
     expect(w.f.calls).toEqual([]);

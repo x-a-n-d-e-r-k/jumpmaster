@@ -6,9 +6,9 @@
 // `isTrusted`, `isMaintainer` and `repoAccess`, the namespace as `ownerType` (#705), and
 // protected branches, approval rules and approval settings as `getBranchRules` (#715). `pairFor`
 // builds a pair of these from the GitLab tokens a caller passes in (#718); the live server builds a
-// GitLab zone's pair from its gitlab-pat entries (#764), so GITLAB_UNSUPPORTED remains only for a
-// caller that passes no tokens. `getBranchRules` also flags whether the approval rules could be
-// read (`approvalRules`, #790), and REST calls trust a zone's `gitlab.caCert` (#919).
+// GitLab zone's pair from its gitlab-pat entries (#764), and refuses a zone with no author token
+// by naming its missing gitlab-pat entry (#1005). `getBranchRules` also flags whether the approval
+// rules could be read (`approvalRules`, #790), and REST calls trust a zone's `gitlab.caCert` (#919).
 //
 // GitLab mapping notes:
 // - An issue's `number` is its project-scoped `iid`, and its body is the `description`.
