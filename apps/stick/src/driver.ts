@@ -160,6 +160,12 @@ export interface ContainerDriver {
    * when the engine reports a conflict. No gateway address on the host side.
    */
   createDropNetwork(name: string, labels: Record<string, string>, pool: string): Promise<DropNet>;
+  /**
+   * Creates a clone network without egress on a free /28 of `pool`: a plain bridge with a route
+   * out (the clone reaches its forge directly), no egress label, the drop's labels so the sweep
+   * finds it. Only the clone container joins it. Returns its name.
+   */
+  createCloneNetwork(name: string, labels: Record<string, string>, pool: string): Promise<string>;
   /** Starts the drop's proxy at `net.proxy`, also on the shared `jm-egress-out` network. */
   startEgressProxy(o: {
     name: string;
