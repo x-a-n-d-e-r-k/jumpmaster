@@ -50,18 +50,36 @@ export function capComments(
 }
 
 /**
+ * Whether a comment body ends with a Jumpmaster marker line (`<!-- jm:... -->`), as every
+ * comment Jumpmaster posts does (`commentMarker`). Text Jumpmaster relays is escaped so it cannot
+ * carry one.
+ */
+export const endsWithJmMarker = (body: string): boolean => {
+  const last = (body.trimEnd().split('\n').pop() ?? '').trim();
+  return last.startsWith('<!-- jm:') && last.endsWith(' -->');
+};
+
+/**
  * Which comments are listened to: by a login with write access (`trusted`), not a bot by type,
- * not one of the zone's `botLogins`, and not Jumpmaster's own author or reviewer account.
- * Logins compare case-insensitively, as GitHub's do.
+ * not one of `excluded` (the zone's `botLogins` and Jumpmaster's own two-bot logins). A login in
+ * `marked` is one a person shares with Jumpmaster (starter mode, #1014): its comments are kept
+ * unless they end with a Jumpmaster marker. Logins compare case-insensitively, as GitHub's do.
  */
 export async function keepComments(
   comments: readonly IssueComment[],
-  o: { excluded: readonly string[]; trusted: (login: string) => Promise<boolean> },
+  o: {
+    excluded: readonly string[];
+    marked?: readonly string[];
+    trusted: (login: string) => Promise<boolean>;
+  },
 ): Promise<KeptComment[]> {
   const excluded = new Set(o.excluded.map((l) => l.toLowerCase()));
+  const marked = new Set((o.marked ?? []).map((l) => l.toLowerCase()));
   const kept: KeptComment[] = [];
   for (const c of comments) {
-    if (c.author === '' || c.authorType === 'Bot' || excluded.has(c.author.toLowerCase())) continue;
+    const login = c.author.toLowerCase();
+    if (c.author === '' || c.authorType === 'Bot' || excluded.has(login)) continue;
+    if (marked.has(login) && endsWithJmMarker(c.body)) continue;
     if (!(await o.trusted(c.author))) continue;
     kept.push({ author: c.author, createdAt: c.createdAt, updatedAt: c.updatedAt, body: c.body });
   }
@@ -70,13 +88,14 @@ export async function keepComments(
 
 /**
  * A reader of an issue's kept comments, capped, for one pass: the zone's `botLogins` and both of
- * Jumpmaster's own logins are left out, and each author's write access is read once (a failed
+ * Jumpmaster's own logins are left out. In a starter zone the author login is the operator's own
+ * account, so only its comments ending with a Jumpmaster marker are left out (#1014). Each author's write access is read once (a failed
  * lookup counts as no access). `trust` may be shared with the caller's own trust cache. A failed
  * comment listing rejects.
  */
 export function issueCommentReader(
   forges: Pick<ForgePair, 'author' | 'reviewer'>,
-  zone: Pick<DropZoneConfig, 'botLogins'>,
+  zone: Pick<DropZoneConfig, 'botLogins'> & Partial<Pick<DropZoneConfig, 'identity'>>,
   trust: Map<string, boolean> = new Map(),
 ): (issueNumber: number) => Promise<IssueComments> {
   let own: Promise<string[]> | undefined;
@@ -105,8 +124,10 @@ export function issueCommentReader(
   return async (issueNumber) => {
     const all = await forges.author.listIssueComments(issueNumber);
     if (all.length === 0) return NO_COMMENTS;
-    const excluded = [...(zone.botLogins ?? []), ...(await ownLogins())];
-    return capComments(await keepComments(all, { excluded, trusted }));
+    const own = await ownLogins();
+    const starter = zone.identity === 'starter';
+    const excluded = [...(zone.botLogins ?? []), ...(starter ? [] : own)];
+    return capComments(await keepComments(all, { excluded, marked: starter ? own : [], trusted }));
   };
 }
 

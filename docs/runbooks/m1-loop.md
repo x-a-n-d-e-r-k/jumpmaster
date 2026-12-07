@@ -442,6 +442,10 @@ body, oldest first, each with its author and time.
 
 - Only comments by people with write access count. Comments by anyone else, by a bot, by a login
   in the zone's `botLogins`, and by Jumpmaster's own author and reviewer accounts are left out.
+- **Starter mode:** your account is also Jumpmaster's author account, and your comments still
+  count. Only the comments Jumpmaster posts itself under your login (status and briefing
+  comments, which end with a hidden `<!-- jm:... -->` marker line) are left out. Don't end a
+  comment of your own with such a line.
 - Comments are data, fenced like the issue text. They never change what a drop may do: its
   protected paths, gates, egress and tokens come from the config alone.
 - Over 20,000 characters of comments, the oldest are left out first and the newest kept.

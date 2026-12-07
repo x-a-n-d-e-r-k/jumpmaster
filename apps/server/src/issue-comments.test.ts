@@ -112,6 +112,75 @@ describe('keepComments', () => {
     );
     expect(r.map((x) => x.author)).toEqual(['Owner']);
   });
+  test('marked logins keep comments unless they end with a Jumpmaster marker (#1014)', async () => {
+    const at = '2026-01-01T00:00:00Z';
+    const c = (author: string, body: string) => ({
+      author,
+      authorType: 'User',
+      createdAt: at,
+      updatedAt: at,
+      body,
+    });
+    const r = await keepComments(
+      [
+        c('Operator', 'Pick option A.'),
+        c('operator', 'Parked: heal budget.\n\n<!-- jm:comment:main:park:1 -->\n'),
+        c('operator', 'Done.\n\n<!-- jm:op:x -->'),
+        c('helper', 'not ours\n\n<!-- jm:comment:main:k -->'),
+      ],
+      { excluded: [], marked: ['OPERATOR'], trusted: async () => true },
+    );
+    expect(r.map((x) => x.body)).toEqual([
+      'Pick option A.',
+      'not ours\n\n<!-- jm:comment:main:k -->',
+    ]);
+  });
+});
+
+describe('starter mode: the operator is the author account (#1014)', () => {
+  const OWN = 'Parked: budget exhausted. Rule on it.\n\n<!-- jm:comment:main:park:1 -->';
+
+  test("the operator, who is the author account, is still heard; Jumpmaster's own posts are not", async () => {
+    const h = await harness({ zone: { identity: 'starter' } });
+    const s = h.forge.state;
+    s.trusted.push(s.logins.author);
+    comment(s, 1, s.logins.author, OWN, '2026-01-01T00:00:30Z');
+    comment(s, 1, s.logins.author, RULING, '2026-01-01T00:01:00Z');
+    await h.reconcile();
+    const p = await leaseRole(h, 'implement');
+    const text = fenced(p.prompt, p.dropId, 'issue-comments');
+    expect(text).toContain(RULING);
+    expect(p.prompt).not.toContain('Parked: budget exhausted');
+    expect(p.prompt).not.toContain('jm:comment');
+  });
+
+  test("a starter refute drop gets the operator's comment, not Jumpmaster's", async () => {
+    const w = await crewWorld({ identity: 'starter' });
+    const me = w.f.state.logins.author;
+    w.f.state.trusted.push(me);
+    const r = applyCrewActions(
+      w.db,
+      w.zone,
+      {
+        fileIssues: [
+          { key: 'k', objective: 'document-every-endpoint', title: 'Do k', body: ISSUE_BODY },
+        ],
+      },
+      { kind: 'drop', dropId: 'd0' },
+      t0,
+    );
+    const crewId = r.filed[0] ?? -1;
+    w.f.state.addIssue({ number: 40, title: 'Do k', body: ISSUE_BODY, author: me });
+    setCrewIssue(w.db, crewId, { state: 'staged', number: 40, bodySha: 'sha-1' }, t0);
+    comment(w.f.state, 40, me, OWN, '2026-01-01T00:09:00Z');
+    comment(w.f.state, 40, me, RULING, '2026-01-01T00:10:00Z');
+    const pass = await zonePass(w.forges, w.zone, 'main');
+    const id = await enqueueCrew(w.db, w.forges, w.zone, pass, promptVersions(), usageCfg, t0);
+    const stored = JSON.parse(getDrop(w.db, id ?? '')?.inputJson ?? '{}') as CrewInputJson;
+    expect(stored.work.role).toBe('refute');
+    expect(fenced(stored.input, id ?? '', 'issue-comments')).toContain(RULING);
+    expect(stored.input).not.toContain('Parked: budget exhausted');
+  });
 });
 
 describe('owner comments reach the drops that work the issue (#957)', () => {

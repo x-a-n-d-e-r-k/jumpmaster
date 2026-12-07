@@ -15,6 +15,14 @@ those come from the zone's config alone.
 the same check as for an issue's author). Left out: GitHub `Bot` accounts, the zone's
 `botLogins`, and Jumpmaster's own author and reviewer logins. Logins compare without case.
 
+**Starter mode (#1014).** In a starter zone the author login is the operator's own account, so
+leaving it out would drop every comment the owner writes. There the author login is not left
+out by login: its comments are kept, except those whose last line is a Jumpmaster marker
+(`<!-- jm:... -->`). Every comment Jumpmaster posts ends with one (`commentMarker`, sent only
+through the outbox's `comment_issue`), and text it relays is escaped so it cannot carry one. Why
+markers and not login: the login is shared, the marker is what only Jumpmaster writes; it is the
+same signal `findIssueCommentByMarker` reads. Two-bot zones are unchanged.
+
 **Size cap.** 20,000 characters of comment bodies (`MAX_ISSUE_COMMENT_CHARS`). Over it, the
 oldest are left out first and the newest kept; the section says how many were left out. A newest
 comment alone over the cap is cut to it.
