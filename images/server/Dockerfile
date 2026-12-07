@@ -5,10 +5,10 @@
 # cosign v3.1.4 for each platform a stick runs on, served to the stick installer (issue #138) at
 # /install/cosign. The same image the stick image takes its cosign from, pinned by digest; the
 # installer checks each binary's SHA-256 (as images/stick/Dockerfile does) before it runs it.
-FROM --platform=linux/amd64 ghcr.io/sigstore/cosign/cosign:v3.1.4@sha256:0f06154836d2de34f887a5c273506d52ca43edaa1d9e53e6510fa78a48f69c2d AS cosign-amd64
-FROM --platform=linux/arm64 ghcr.io/sigstore/cosign/cosign:v3.1.4@sha256:0f06154836d2de34f887a5c273506d52ca43edaa1d9e53e6510fa78a48f69c2d AS cosign-arm64
+FROM --platform=linux/amd64 ghcr.io/sigstore/cosign/cosign:v3.1.6@sha256:7d08ec40d6f6fd9ced81a498c367ee6d4dd90d73218f58a791f78661bdbef769 AS cosign-amd64
+FROM --platform=linux/arm64 ghcr.io/sigstore/cosign/cosign:v3.1.6@sha256:7d08ec40d6f6fd9ced81a498c367ee6d4dd90d73218f58a791f78661bdbef769 AS cosign-arm64
 
-FROM node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS build
+FROM node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS build
 # better-sqlite3 is compiled here from source against the image's own Node headers, so nothing
 # is downloaded outside npm's integrity-checked lockfile and no prebuilt binary runs.
 RUN apt-get update \
@@ -43,7 +43,7 @@ RUN cp /src/package.json /src/package-lock.json ./ \
  && node -e "new (require('better-sqlite3'))(':memory:').close()" \
  && chmod 0755 apps/server/dist/cli.js
 
-FROM node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530
+FROM node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f
 ARG SOURCE_URL
 LABEL org.opencontainers.image.source="${SOURCE_URL}" \
       org.opencontainers.image.title="jumpmaster-server"

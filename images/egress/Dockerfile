@@ -1,7 +1,7 @@
 # The per-drop egress proxy: Node's standard library only, no npm dependency at runtime. The stick
 # runs one per drop with a read-only root, no capabilities and no-new-privileges, bound to the
 # drop-network address it passes in JM_EGRESS_BIND.
-FROM node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS build
+FROM node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS build
 WORKDIR /src
 COPY package.json package-lock.json tsconfig.base.json tsconfig.json ./
 COPY packages/protocol packages/protocol
@@ -15,7 +15,7 @@ RUN npm ci --ignore-scripts \
  && printf '{"type":"module"}\n' > /out/package.json \
  && cp -r packages/protocol/package.json packages/protocol/dist /out/node_modules/@jumpmaster/protocol/
 
-FROM node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530
+FROM node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f
 ARG SOURCE_URL
 LABEL org.opencontainers.image.source="${SOURCE_URL}" \
       org.opencontainers.image.title="jumpmaster-egress"
