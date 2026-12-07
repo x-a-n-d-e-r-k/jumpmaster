@@ -213,7 +213,18 @@ implement, review and merge loop.
     two replacements) has merged; until then the wait is on the newest issue of that chain. When the chain ends
     in an issue that is rejected or failed, or closed on the forge without merging, the issue
     waiting on it raises one briefing with **Promote anyway** (promote it without that issue) or
-    **Reject** (close it and free its slot), once per dependency;
+    **Reject** (close it and free its slot), once per dependency. An end the lead could still
+    replace (rejected by a refute, not by Command's ruling, with fewer than two replacements
+    behind it) raises nothing until the lead has had its chance: a crew-lead drop of the zone
+    created after the rejection has finished (succeeded, failed, lost or cancelled). The rejection
+    time is the rejected issue's `updated_at`, written when it moved to `rejected` and not
+    changed after. A target rejected by Command, a failed or closed one, or the end of a full
+    chain briefs on the first flush. If the replacement is rejected too, the next briefing names
+    the new end of the chain. **Promote anyway** waives the whole replacement chain of the
+    `after` key it was raised for, so a ruling made after a replacement was filed still promotes.
+    Once the target is no longer dead (a replacement was filed, or it merged), the next flush
+    withdraws that briefing; a briefing on the issue that has since replaced it (another
+    `source_ref`) is left open;
   - its objective already has `maxConcurrentImplement` (default 1) promoted, unmerged issues, or
     one of them has no `after`.
 
@@ -222,7 +233,8 @@ implement, review and merge loop.
   one at a time, in `after` order. The goals page's **Crew issues** table says what a waiting
   issue waits for: `waiting: after <key> (#<n>), not merged yet`, `waiting: after <key> (#<n>),
   rejected with no replacement` (or `failed with no replacement`, or `closed without merging`)
-  while its briefing waits for a ruling, or `waiting: another issue of the objective is in
+  while its briefing waits for a ruling, `waiting: after <key> (#<n>), rejected; the crew lead
+  may replace it` while the lead's chance is still to come, or `waiting: another issue of the objective is in
   flight`. A crew issue closed on the forge while it waits is still noticed: it raises the usual
   closed-issue briefing instead of holding a slot.
 - Two builds that name the same file never run together: a ready item whose Placement overlaps
