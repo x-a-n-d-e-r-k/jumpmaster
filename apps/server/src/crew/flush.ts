@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { hasOpenBriefing, raiseBriefing, withdrawBriefing } from '../briefings.js';
 import type { DropZoneConfig } from '../config.js';
 import type { Db } from '../db/open.js';
-import { getOutbox, getZoneMode, isKilled } from '../db/repo.js';
+import { ACTIVE_STATES_SQL, getOutbox, getZoneMode, isKilled } from '../db/repo.js';
 import {
   bodyWithoutMarker,
   type CreateIssuePayload,
@@ -101,19 +101,42 @@ type DeadReason =
 /** An `after` target that will never merge (#956): the issue at the end of its chain. */
 export type DeadAfter = { key: string; number: number | null; reason: DeadReason };
 
-type AfterTarget =
+type AfterTarget = { chain: string[] } & (
   | { kind: 'merged' }
   | { kind: 'waits'; key: string; number: number | null }
-  | ({ kind: 'dead' } & DeadAfter);
+  /** Rejected by a refute, and the crew lead has not yet had its chance to replace it (#1016). */
+  | { kind: 'replaceable'; key: string; number: number | null }
+  | ({ kind: 'dead' } & DeadAfter)
+);
+
+/**
+ * Whether the crew lead has had its chance to replace an issue rejected at `rejectedAt` (#1016):
+ * a crew-lead drop of the zone created after the rejection has finished, so its result (and any
+ * replacement it filed) has been applied.
+ */
+function leadHadChance(db: Db, zoneId: string, rejectedAt: string): boolean {
+  return (
+    db
+      .prepare(
+        `SELECT 1 FROM drops WHERE drop_zone_id = ? AND role = 'crew-lead' AND created_at > ?
+           AND state NOT IN (${ACTIVE_STATES_SQL}) LIMIT 1`,
+      )
+      .get(zoneId, rejectedAt) !== undefined
+  );
+}
 
 /**
  * Where an `after` key stands: merged when it, or an issue of its replacement chain (followed
  * forward through `replaces`, at most `MAX_REPLACEMENTS` steps), has merged; else it waits on the
  * newest issue of the chain, which is dead when rejected or failed, or closed on the forge unmerged.
+ * A refute-rejected end the lead could still replace (not rejected by Command, chain not full) is
+ * `replaceable`, not dead, until a crew-lead drop created after the rejection has finished (#1016).
+ * `chain` lists the keys walked, the `after` key first.
  */
 function afterTarget(db: Db, zoneId: string, key: string): AfterTarget {
   const read = db.prepare(
-    `SELECT c.key, c.number, c.state, ${MERGED_SQL} AS merged,
+    `SELECT c.id, c.key, c.number, c.state, c.replaces, c.updated_at AS updatedAt,
+       ${MERGED_SQL} AS merged,
        EXISTS (SELECT 1 FROM work_items w WHERE w.drop_zone_id = c.zone_id
          AND w.issue_number = c.number AND w.state = 'done') AS done
      FROM crew_issues c WHERE c.zone_id = ? AND c.key = ?`,
@@ -121,17 +144,28 @@ function afterTarget(db: Db, zoneId: string, key: string): AfterTarget {
   const next = db.prepare(
     'SELECT key FROM crew_issues WHERE zone_id = ? AND replaces = ? ORDER BY id LIMIT 1',
   );
-  type Row = { key: string; number: number | null; state: string; merged: number; done: number };
+  type Row = {
+    id: number;
+    key: string;
+    number: number | null;
+    state: string;
+    replaces: string | null;
+    updatedAt: string;
+    merged: number;
+    done: number;
+  };
+  const chain = [key];
   const first = read.get(zoneId, key) as Row | undefined;
-  if (!first) return { kind: 'waits', key, number: null };
+  if (!first) return { kind: 'waits', key, number: null, chain };
   let at: Row = first;
   for (let steps = 0; ; steps++) {
-    if (at.merged === 1) return { kind: 'merged' };
+    if (at.merged === 1) return { kind: 'merged', chain };
     if (steps >= MAX_REPLACEMENTS) break;
     const by = next.get(zoneId, at.key) as { key: string } | undefined;
     const replacement = by && (read.get(zoneId, by.key) as Row | undefined);
     if (!replacement) break;
     at = replacement;
+    chain.push(at.key);
   }
   const dead: DeadReason | null =
     at.state === 'rejected'
@@ -141,42 +175,95 @@ function afterTarget(db: Db, zoneId: string, key: string): AfterTarget {
         : at.done === 1
           ? 'closed without merging'
           : null;
-  return dead === null
-    ? { kind: 'waits', key: at.key, number: at.number }
-    : { kind: 'dead', key: at.key, number: at.number, reason: dead };
+  if (dead === null) return { kind: 'waits', key: at.key, number: at.number, chain };
+  if (
+    at.state === 'rejected' &&
+    replaceable(db, zoneId, at) &&
+    !leadHadChance(db, zoneId, at.updatedAt)
+  ) {
+    return { kind: 'replaceable', key: at.key, number: at.number, chain };
+  }
+  return { kind: 'dead', key: at.key, number: at.number, reason: dead, chain };
 }
 
-/** Whether Command ruled Promote anyway on the dead-target briefing raised for `key` (#956). */
-function deadAfterWaived(db: Db, row: CrewIssue, key: string): boolean {
-  return (
-    db
-      .prepare(
-        `SELECT 1 FROM rulings r JOIN briefings b ON b.id = r.briefing_id
-           WHERE b.zone_id = ? AND b.subject = ? AND b.source_ref = ?
-             AND r.choice_effect = 'promote_issue' AND r.applied_at IS NOT NULL LIMIT 1`,
-      )
-      .get(row.zoneId, subjectOf(row), deadAfterRef(key)) !== undefined
+/**
+ * Whether a rejected crew issue could still be replaced by the lead, as `replacementRefusal`
+ * judges it: not rejected by Command, and fewer than `MAX_REPLACEMENTS` replacements behind it.
+ */
+function replaceable(
+  db: Db,
+  zoneId: string,
+  issue: { id: number; replaces: string | null },
+): boolean {
+  if (commandRejection(db, { id: issue.id, zoneId })) return false;
+  const back = db.prepare('SELECT replaces FROM crew_issues WHERE zone_id = ? AND key = ?');
+  let behind = 0;
+  for (let r = issue.replaces; r != null && behind <= MAX_REPLACEMENTS; ) {
+    behind++;
+    r = (back.get(zoneId, r) as { replaces: string | null } | undefined)?.replaces ?? null;
+  }
+  return behind < MAX_REPLACEMENTS;
+}
+
+/**
+ * Whether Command ruled Promote anyway on a dead-target briefing raised for any key of an `after`
+ * key's replacement chain (#956, #1016): the ruling waives the whole chain, so one ruled on A
+ * still holds once B replaces A.
+ */
+function deadAfterWaived(db: Db, row: CrewIssue, chain: string[]): boolean {
+  const waived = db.prepare(
+    `SELECT 1 FROM rulings r JOIN briefings b ON b.id = r.briefing_id
+       WHERE b.zone_id = ? AND b.subject = ? AND b.source_ref = ?
+         AND r.choice_effect = 'promote_issue' AND r.applied_at IS NOT NULL LIMIT 1`,
   );
+  return chain.some((k) => waived.get(row.zoneId, subjectOf(row), deadAfterRef(k)) !== undefined);
 }
 
 /** The waiting reason of a promotion held by an `after` target that will never merge (#956). */
 export const waitsOnDead = (d: DeadAfter): string =>
   `waiting: after ${d.key}${d.number === null ? '' : ` (#${d.number})`}, ${d.reason}`;
 
+/** The waiting reason of a promotion held by a rejected target the lead may still replace. */
+export const waitsOnReplacement = (key: string, number: number | null): string =>
+  `waiting: after ${key}${number === null ? '' : ` (#${number})`}, rejected; the crew lead may replace it`;
+
 /**
  * Why `row`'s `after` holds it, or null when every target has merged (or Command waived a dead
- * one): the first target still to merge, with `dead` set when it never will.
+ * one's chain): the first target still to merge, with `dead` set when it never will.
  */
 function afterWait(db: Db, row: CrewIssue): { reason: string; dead?: DeadAfter } | null {
   for (const key of row.after ?? []) {
     const t = afterTarget(db, row.zoneId, key);
     if (t.kind === 'merged') continue;
+    if (deadAfterWaived(db, row, t.chain)) continue;
     if (t.kind === 'waits') return { reason: waitsFor(t.key, t.number) };
+    if (t.kind === 'replaceable') return { reason: waitsOnReplacement(t.key, t.number) };
     const dead: DeadAfter = { key: t.key, number: t.number, reason: t.reason };
-    if (deadAfterWaived(db, row, dead.key)) continue;
     return { reason: waitsOnDead(dead), dead };
   }
   return null;
+}
+
+/**
+ * Withdraws `row`'s open dead-target briefing once its target is no longer dead (#1016): a
+ * replacement was filed, or it merged. Only a briefing whose `source_ref` is `after:<key>`; one
+ * that overwrote it carries another ref and stays open.
+ */
+function withdrawStaleDeadAfter(db: Db, zoneId: string, row: CrewIssue, now: Date): boolean {
+  const open = db
+    .prepare(
+      `SELECT id, source_ref AS ref FROM briefings
+         WHERE zone_id = ? AND subject = ? AND state = 'open' AND source_ref LIKE 'after:%'`,
+    )
+    .get(zoneId, subjectOf(row)) as { id: number; ref: string } | undefined;
+  if (!open) return false;
+  const key = open.ref.slice('after:'.length);
+  if (afterTarget(db, zoneId, key).kind === 'dead') return false;
+  db.prepare(
+    `UPDATE briefings SET state = 'withdrawn', updated_at = ?
+       WHERE id = ? AND state = 'open' AND source_ref = ?`,
+  ).run(now.toISOString(), open.id, open.ref);
+  return true;
 }
 
 /**
@@ -184,7 +271,8 @@ function afterWait(db: Db, row: CrewIssue): { reason: string; dead?: DeadAfter }
  * any other issue of its objective is in flight, so its issues land one at a time as before. With
  * `after` it waits until every issue it names has merged, or the newest issue of its replacement
  * chain has (#956); a target that never will (rejected, failed or closed, with no replacement)
- * holds it until Command rules Promote anyway on its briefing. It also waits while its objective
+ * holds it until Command rules Promote anyway on its briefing (a refute-rejected one the lead could
+ * still replace holds it unbriefed until the lead has had its chance, #1016). It also waits while its objective
  * has `maxConcurrentImplement` issues in flight, and while an in-flight issue has no `after`,
  * which still lands alone.
  */
@@ -272,7 +360,10 @@ async function file(
     now,
   );
   const number = (result.result as { number?: number } | undefined)?.number;
-  return { result, done: { state: 'staged', ...(number !== undefined ? { number } : {}) } };
+  return {
+    result,
+    done: { state: 'staged', ...(number !== undefined ? { number } : {}) },
+  };
 }
 
 /** `null` when the promotion must wait (or go back to staged) instead of writing labels. */
@@ -282,8 +373,8 @@ async function promote(
   zone: DropZoneConfig,
   row: CrewIssue,
   now: Date,
-  /** Called with the dead `after` target that holds the promotion, if one does (#956). */
-  onDead: (dead: DeadAfter) => void = () => {},
+  /** Called when the promotion waits, with the dead `after` target that holds it, if any (#956). */
+  onWait: (dead: DeadAfter | undefined) => void = () => {},
 ): Promise<Step | 'wait' | 'changed' | 'closed'> {
   if (row.number === null) return 'wait';
   // A label swap already recorded has its slot: it goes on without the check.
@@ -294,8 +385,7 @@ async function promote(
   // Closed on the forge since Command ruled: a label swap would "promote" an issue no sync lists.
   if (live.state === 'closed') return 'closed';
   if (!claimed && promotionWait(db, zone, row) !== null) {
-    const dead = row.after === null ? undefined : afterWait(db, row)?.dead;
-    if (dead) onDead(dead);
+    onWait(row.after === null ? undefined : afterWait(db, row)?.dead);
     return 'wait';
   }
   // A body edited on the forge since it was staged is not what Command approved.
@@ -313,7 +403,13 @@ async function promote(
   const result = await runOpIf(
     db,
     forges,
-    { kind: 'set_labels', opKey: opKeys.promote(row.id), zoneId: zone.id, itemId: null, payload },
+    {
+      kind: 'set_labels',
+      opKey: opKeys.promote(row.id),
+      zoneId: zone.id,
+      itemId: null,
+      payload,
+    },
     now,
     () => getCrewIssue(db, row.id)?.number === row.number && promotionWait(db, zone, row) === null,
   );
@@ -361,7 +457,13 @@ async function reject(
   const result = await runOp(
     db,
     forges,
-    { kind: 'update_issue', opKey: opKeys.close(row.id), zoneId: zone.id, itemId: null, payload },
+    {
+      kind: 'update_issue',
+      opKey: opKeys.close(row.id),
+      zoneId: zone.id,
+      itemId: null,
+      payload,
+    },
     now,
   );
   return { result, done: { state: 'rejected' } };
@@ -411,8 +513,9 @@ export async function flushCrewOps(
       if (row.state !== 'rejecting' || !rejectedByCommand(db, row)) continue;
     }
     let step: Step | 'wait' | 'changed' | 'closed';
-    const onDead = (dead: DeadAfter): void => {
-      if (briefDeadAfter(db, zone, row, dead, now)) moved++;
+    const onWait = (dead: DeadAfter | undefined): void => {
+      if (withdrawStaleDeadAfter(db, zone.id, row, now)) moved++;
+      if (dead && briefDeadAfter(db, zone, row, dead, now)) moved++;
     };
     try {
       switch (row.state) {
@@ -437,10 +540,10 @@ export async function flushCrewOps(
             withdrawBriefing(db, zone.id, subjectOf(row), now);
           })();
           moved++;
-          step = await promote(db, forges, zone, { ...row, state: 'promoting' }, now, onDead);
+          step = await promote(db, forges, zone, { ...row, state: 'promoting' }, now, onWait);
           break;
         case 'promoting':
-          step = await promote(db, forges, zone, row, now, onDead);
+          step = await promote(db, forges, zone, row, now, onWait);
           break;
         case 'revising':
           step = await revise(db, forges, zone, row, secrets, now);
