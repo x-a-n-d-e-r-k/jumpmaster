@@ -318,6 +318,8 @@ function enqueue(
             ...(a.ciAnnotations ? { ciAnnotations: a.ciAnnotations } : {}),
             // Its failed checks' runners and job pages (#990), raw: fenced by the payload builders.
             ...(a.ciRunners ? { ciRunners: a.ciRunners } : {}),
+            // Some failed check had no runner facts (#1035): the heal is never called CI-only.
+            ...(a.ciRunnersPartial ? { ciRunnersPartial: true } : {}),
           }),
           promptVersion: versions[a.role],
           image: zone.image,
