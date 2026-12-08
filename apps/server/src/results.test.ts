@@ -1117,4 +1117,57 @@ describe('a heal that cannot reproduce a CI-only failure parks plainly (#990)', 
     expect(brief).not.toContain('ran on');
     expect(itemOf(h)).toEqual({ state: 'parked', reason: HEAL_NO_CHANGES });
   });
+
+  /** A ci heal queued on head 1 for these failed checks; job ids map to their labels (#1035). */
+  async function mixedHealQueued(
+    failed: { name: string; conclusion: string; checkRunId?: number; app?: string }[],
+    jobs: Record<number, string[]>,
+  ): Promise<Harness> {
+    const h = await harness({ zone: { ciRequired: true } });
+    for (const id of ['author', 'reviewer'] as const) {
+      const r = h.forge.state.rules[id];
+      if (r.kind === 'ok') r.rules.requiredChecks = ['test-macos'];
+    }
+    await toApproved(h, head);
+    h.forge.state.checks.set(head, {
+      state: 'failure',
+      names: failed.map((f) => f.name),
+      failed,
+    });
+    for (const [id, labels] of Object.entries(jobs)) {
+      h.forge.state.jobs.set(Number(id), { labels, url });
+    }
+    for (let n = 0; n < 5 && !h.queuedRoles().includes('heal'); n++) await h.reconcile();
+    expect(h.queuedRoles()).toContain('heal');
+    return h;
+  }
+
+  test('a macOS job beside a job whose read 404s: the old reason, no instruction (#1035)', async () => {
+    const h = await mixedHealQueued(
+      [
+        { name: 'test-macos', conclusion: 'failure', checkRunId: 2, app: 'github-actions' },
+        { name: 'test-linux', conclusion: 'failure', checkRunId: 3, app: 'github-actions' },
+      ],
+      // No job 3 in the fake: its read 404s.
+      { 2: ['macos-14'] },
+    );
+    const brief = await twoNoChangeHeals(h);
+    expect(brief).toContain(`test-macos: ran on macOS (macos-14) ${url}`);
+    expect(brief).not.toContain('Your drop runs on Linux');
+    expect(itemOf(h)).toEqual({ state: 'parked', reason: HEAL_NO_CHANGES });
+  });
+
+  test('a macOS job beside a failed commit status: the old reason, no instruction (#1035)', async () => {
+    const h = await mixedHealQueued(
+      [
+        { name: 'test-macos', conclusion: 'failure', checkRunId: 2, app: 'github-actions' },
+        { name: 'ci/jenkins', conclusion: 'failure' },
+      ],
+      { 2: ['macos-14'] },
+    );
+    const brief = await twoNoChangeHeals(h);
+    expect(brief).toContain(`test-macos: ran on macOS (macos-14) ${url}`);
+    expect(brief).not.toContain('Your drop runs on Linux');
+    expect(itemOf(h)).toEqual({ state: 'parked', reason: HEAL_NO_CHANGES });
+  });
 });

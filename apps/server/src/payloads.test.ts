@@ -25,9 +25,9 @@ import {
   updateDrop,
   upsertWorkItem,
 } from './db/repo.js';
-import { ciRunnersOf } from './flow/decide.js';
+import { ciHealInput, ciRunnersOf } from './flow/decide.js';
 import { zonePass } from './flow/snapshot.js';
-import { runnerFactsOf } from './forge/github.js';
+import { CODE_SCANNING_APP, type FailedCheck, runnerFactsOf } from './forge/github.js';
 import { sanitizeCrewText, sanitizeForgeText } from './outbox.js';
 import {
   BASE_EGRESS,
@@ -1614,6 +1614,55 @@ describe("a CI heal's failed checks' runners (#990)", () => {
         secrets,
       );
       expect(p).toEqual(today);
+    }
+  });
+
+  /** The heal input `decide` stores for these failed checks (#1035). */
+  const stored = (failed: FailedCheck[]) => ciHealInput(failed);
+  const macJob: FailedCheck = {
+    name: 'test-macos',
+    conclusion: 'failure',
+    checkRunId: 1,
+    app: 'github-actions',
+    runner: { os: 'macOS', labels: ['macos-14'] },
+    url,
+  };
+
+  test('a macOS job and an Actions check whose job read failed: the runner line, no instruction (#1035)', () => {
+    const input = stored([
+      macJob,
+      { name: 'test-linux', conclusion: 'failure', checkRunId: 2, app: 'github-actions' },
+    ]);
+    const fb = feedbackOf(input.ciRunners, { ciRunnersPartial: input.ciRunnersPartial });
+    expect(section(fb)).toBe(`test-macos: ran on macOS (macos-14) ${url}`);
+    expect(fb).toContain(CI_FAILURES_INSTRUCTION);
+    expect(fb).not.toContain('Your drop runs on Linux');
+  });
+
+  test('a macOS job and a failed commit status, or a failed code-scanning run: no instruction (#1035)', () => {
+    for (const other of [
+      { name: 'ci/jenkins', conclusion: 'failure' },
+      { name: 'CodeQL', conclusion: 'failure', checkRunId: 3, app: CODE_SCANNING_APP },
+    ] satisfies FailedCheck[]) {
+      const input = stored([macJob, other]);
+      const fb = feedbackOf(input.ciRunners, { ciRunnersPartial: input.ciRunnersPartial });
+      expect(section(fb)).toBe(`test-macos: ran on macOS (macos-14) ${url}`);
+      expect(fb).not.toContain('Your drop runs on Linux');
+    }
+  });
+
+  test('every failed check with its runner: the instruction, and nothing new stored (#1035)', () => {
+    const input = stored([macJob]);
+    expect(input).toEqual({ ciRunners: ciRunnersOf([macJob]) });
+    const fb = feedbackOf(input.ciRunners);
+    expect(fb).toContain(macOnly);
+  });
+
+  test('a heal input stored before #1035 reads without error, as it did', () => {
+    const fb = feedbackOf(ran(['macos-14'], url));
+    expect(fb).toContain(macOnly);
+    for (const ciRunnersPartial of ['yes', 1, null, false]) {
+      expect(() => feedbackOf(ran(['macos-14'], url), { ciRunnersPartial })).not.toThrow();
     }
   });
 

@@ -361,6 +361,19 @@ export function storedCiRunners(raw: unknown): CiRunner[] {
   });
 }
 
+/**
+ * A heal's stored runners and whether its brief may call the failure CI-only (#990, #1035): read
+ * from its `input_json` alone, so the brief and the park reason agree. An input stored before
+ * #1035 has no `ciRunnersPartial` and reads as complete.
+ */
+export function storedCiRunnerFacts(input: { ciRunners?: unknown; ciRunnersPartial?: unknown }): {
+  runners: CiRunner[];
+  oses: string[];
+} {
+  const runners = storedCiRunners(input.ciRunners);
+  return { runners, oses: ciOnlyOses(runners, input.ciRunnersPartial === true) };
+}
+
 /** Forge-supplied runner text: one line, redacted, then cut. */
 const runnerText = (text: string, secrets: string[]): string =>
   [...redact(oneLine(text), secrets)].slice(0, MAX_RUNNER_TEXT).join('');
@@ -382,10 +395,10 @@ export function ciRunnerLines(runners: CiRunner[], secrets: string[]): string[] 
 /**
  * The non-Linux OSes the failed checks ran on when none ran on Linux (#990), in the order first
  * seen: a failure the heal's Linux drop may not reproduce. Empty when any failed check ran on
- * Linux or none ran on a known OS.
+ * Linux, none ran on a known OS, or `partial` says some failed check had no runner facts (#1035).
  */
-export function ciOnlyOses(runners: readonly CiRunner[]): string[] {
-  if (runners.some((r) => r.os === 'Linux')) return [];
+export function ciOnlyOses(runners: readonly CiRunner[], partial = false): string[] {
+  if (partial || runners.some((r) => r.os === 'Linux')) return [];
   return [...new Set(runners.map((r) => r.os).filter((os) => os !== 'unknown'))];
 }
 
@@ -411,10 +424,11 @@ export function renderCiFailures(
   dropId: string,
   secrets: string[],
   runners: CiRunner[] = [],
+  partial = false,
 ): string {
   const lines = ciFailureLines(entries, secrets, runners);
   if (lines === '') return '';
-  const oses = ciOnlyOses(runners);
+  const oses = ciOnlyOses(runners, partial);
   const ciOnly = oses.length > 0 ? `\n\n${ciOnlyRunnerInstruction(oses)}` : '';
   return `## CI failures (data)\n\n${fence(dropId, 'ci-failures', neutralise(lines))}\n\n${CI_FAILURES_INSTRUCTION}${ciOnly}`;
 }
@@ -928,6 +942,7 @@ export function buildPayload(
         codeScanning?: unknown;
         ciAnnotations?: unknown;
         ciRunners?: unknown;
+        ciRunnersPartial?: unknown;
       };
       if (!input.feedback) throw new Error(`heal drop ${drop.id} has no feedback`);
       const feedback = renderFeedback(input.feedback, drop.id);
@@ -939,6 +954,7 @@ export function buildPayload(
           drop.id,
           redactionList(secrets),
           storedCiRunners(input.ciRunners),
+          input.ciRunnersPartial === true,
         ),
       ].filter((x) => x !== '');
       return {

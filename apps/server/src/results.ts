@@ -50,7 +50,7 @@ import {
   runOp,
   sanitizeForgeText,
 } from './outbox.js';
-import { ciOnlyOses, promptVersions, storedCiRunners } from './payloads.js';
+import { promptVersions, storedCiRunnerFacts } from './payloads.js';
 import { ingestRateLimit, releaseProbe } from './usage.js';
 
 /** `usageCfg` and `rand` are consumed by the usage ingest and probe release (Task 10). */
@@ -408,10 +408,14 @@ export const HEAL_CI_ONLY_PREFIX = "heal can't reproduce a CI-only failure: ";
 /**
  * Why a heal that made no changes for the same findings parks: `HEAL_CI_ONLY_PREFIX` naming each
  * failed check and its OS when its brief carried `CI_ONLY_RUNNER_INSTRUCTION` (a `ci` heal whose
- * stored runners `ciOnlyOses` names), else `HEAL_NO_CHANGES`.
+ * stored runners `ciOnlyOses` names and no failed check lacked runner facts, #1035), else `HEAL_NO_CHANGES`.
  */
 function healNoChangesReason(drop: Drop): string {
-  type Stored = { feedback?: { source?: unknown } | null; ciRunners?: unknown } | null;
+  type Stored = {
+    feedback?: { source?: unknown } | null;
+    ciRunners?: unknown;
+    ciRunnersPartial?: unknown;
+  } | null;
   let input: Stored;
   try {
     input = JSON.parse(drop.inputJson ?? 'null') as Stored;
@@ -419,8 +423,8 @@ function healNoChangesReason(drop: Drop): string {
     return HEAL_NO_CHANGES;
   }
   if (input?.feedback?.source !== 'ci') return HEAL_NO_CHANGES;
-  const runners = storedCiRunners(input.ciRunners);
-  if (ciOnlyOses(runners).length === 0) return HEAL_NO_CHANGES;
+  const { runners, oses } = storedCiRunnerFacts(input);
+  if (oses.length === 0) return HEAL_NO_CHANGES;
   const named = [
     ...new Set(runners.filter((r) => r.os !== 'unknown').map((r) => `${r.check} on ${r.os}`)),
   ];
