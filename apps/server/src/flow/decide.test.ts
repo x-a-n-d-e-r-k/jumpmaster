@@ -1457,11 +1457,14 @@ describe('GitLab: the required pipeline (#885)', () => {
   test('a running pipeline waits for CI', async () =>
     expect(decide(await gitlabSnap('running'))).toEqual({ kind: 'wait', on: 'ci' }));
 
-  test.each(['failed', 'jobless-failed'] as const)('a %s pipeline never merges', async (c) => {
-    const a = decide(await gitlabSnap(c));
-    expect(a.kind).not.toBe('merge');
-    expect(a).toMatchObject({ kind: 'enqueue', role: 'heal' });
-  });
+  test.each(['failed', 'jobless-failed', 'failed-then-skipped'] as const)(
+    'a %s pipeline never merges',
+    async (c) => {
+      const a = decide(await gitlabSnap(c));
+      expect(a.kind).not.toBe('merge');
+      expect(a).toMatchObject({ kind: 'enqueue', role: 'heal' });
+    },
+  );
 
   test.each(['skipped', 'all-jobs-skipped'] as const)(
     'a %s pipeline never merges (#980)',

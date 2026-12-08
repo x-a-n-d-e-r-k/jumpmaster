@@ -16,7 +16,8 @@ export type GitLabPipelineCase =
   | 'failed'
   | 'jobless-failed'
   | 'skipped'
-  | 'all-jobs-skipped';
+  | 'all-jobs-skipped'
+  | 'failed-then-skipped';
 
 export async function gitlabPipelineReads(
   c: GitLabPipelineCase,
@@ -37,7 +38,11 @@ export async function gitlabPipelineReads(
     const job = { green: 'success', running: 'running', failed: 'failed' } as const;
     if (c === 'jobless-failed') gl.seedPipeline({ sha, jobs: [], status: 'failed' });
     else if (c === 'skipped') gl.seedPipeline({ sha, jobs: [], status: 'skipped' });
-    else if (c === 'all-jobs-skipped')
+    else if (c === 'failed-then-skipped') {
+      // An older pipeline whose build failed, then a newer one on the same SHA that skipped it.
+      gl.seedPipeline({ sha, jobs: [{ name: 'build', status: 'failed' }] });
+      gl.seedPipeline({ sha, jobs: [{ name: 'build', status: 'skipped' }] });
+    } else if (c === 'all-jobs-skipped')
       gl.seedPipeline({
         sha,
         jobs: [
