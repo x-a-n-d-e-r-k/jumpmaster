@@ -1,8 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { agentBranch, type GateResult, type Role, type Verdict } from '@jumpmaster/protocol';
 import {
+  answeredBriefingInForce,
   applyPendingRulings,
+  endAnsweredBriefing,
   raiseBriefing,
+  refreshAnsweredBriefing,
   syncObjectiveDoneBriefings,
   syncParkBriefings,
   withdrawBriefing,
@@ -509,7 +512,10 @@ async function merge(
  * The zone's one `ci_backlog` briefing (#997), from the snapshots this pass already built (no
  * forge read of its own): raised or refreshed while enough open PRs wait for a runner, withdrawn
  * once they do not. A pass that could not read every open PR's checks does neither: absence is
- * not proof, and withdrawing on missing data would lift the implement hold.
+ * not proof, and withdrawing on missing data would lift the implement hold. Once Command rules or
+ * dismisses it, it is not raised again while the same backlog lasts (#1031): its waiting pull
+ * requests are kept current, so the hold still counts them, until a pass that read every open
+ * PR's checks finds no backlog (or the check is off) and ends it.
  */
 function syncCiBacklogBriefing(
   db: Db,
@@ -518,11 +524,19 @@ function syncCiBacklogBriefing(
   complete: boolean,
   now: Date,
 ): void {
-  if (!complete) return;
   const cfg = ciBacklogSettings(zone);
+  if (!complete && cfg.minutes !== 0) return;
+  const subject = ciBacklogSubject(zone.id);
   const backlog = ciBacklog(entries, now, cfg);
-  if (backlog) raiseBriefing(db, ciBacklogBriefing(zone.id, backlog, cfg), now);
-  else withdrawBriefing(db, zone.id, ciBacklogSubject(zone.id), now);
+  if (!backlog) {
+    withdrawBriefing(db, zone.id, subject, now);
+    endAnsweredBriefing(db, zone.id, subject);
+    return;
+  }
+  const b = ciBacklogBriefing(zone.id, backlog, cfg);
+  const answered = answeredBriefingInForce(db, zone.id, subject);
+  if (answered) refreshAnsweredBriefing(db, answered.id, b.sourceRef);
+  else raiseBriefing(db, b, now);
 }
 
 /** Observe mode's record of a decision, in place of performing it. */

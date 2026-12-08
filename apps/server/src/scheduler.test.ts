@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, test } from 'vitest';
-import { raiseBriefing, withdrawBriefing } from './briefings.js';
+import { raiseBriefing, ruleBriefing, withdrawBriefing } from './briefings.js';
 import type { DropZoneConfig } from './config.js';
 import { type Db, openDb } from './db/open.js';
 import {
@@ -642,5 +642,30 @@ describe('an open ci_backlog briefing holds new implements in its zone (#997)', 
     const id = enqueueNext(db, { ...zone, id: 'b' }, 'v1', DEFAULT_USAGE_CONFIG, t0);
     expect(id === null ? null : getDrop(db, id)?.workItemId).toBe(inB.id);
     expect(enqueueNext(db, zone, 'v1', DEFAULT_USAGE_CONFIG, t0)).toBeNull();
+  });
+
+  test('a briefing ruled while the backlog lasts still holds its zone, and only its zone (#1031)', () => {
+    upsertDropZone(db, { id: 'b', repo: 'octo/b', defaultBranch: 'main', configJson: '{}' });
+    const inB = upsertWorkItem(db, {
+      dropZoneId: 'b',
+      issueNumber: 7,
+      title: 't',
+      body: 'b',
+      author: 'a',
+      priority: 0,
+      isFix: false,
+      issueCreatedAt: t0.toISOString(),
+    });
+    const top = add(1, 0);
+    const id = raise('main', [10, 11, 12]);
+    expect(ruleBriefing(db, id, 'noted', '', t0).ok).toBe(true);
+    expect(ciBacklogHold(db, 'main')).toBe(
+      'waiting: CI backlog (3 pull requests waiting for a runner)',
+    );
+    expect(enqueueNext(db, zone, 'v1', DEFAULT_USAGE_CONFIG, t0)).toBeNull();
+    expect(getWorkItem(db, top.id)?.state).toBe('ready');
+    expect(ciBacklogHold(db, 'b')).toBeNull();
+    const inBDrop = enqueueNext(db, { ...zone, id: 'b' }, 'v1', DEFAULT_USAGE_CONFIG, t0);
+    expect(inBDrop === null ? null : getDrop(db, inBDrop)?.workItemId).toBe(inB.id);
   });
 });
