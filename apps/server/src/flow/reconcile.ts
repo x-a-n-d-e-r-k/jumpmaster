@@ -780,16 +780,21 @@ export async function reconcileZone(
     if (!item) continue;
     const s = await buildSnapshot(db, forges, zone, item, pass, now);
     snapshots.push(s);
-    if (s.pr === null || s.forgeUnavailable !== null) backlogComplete = false;
-    if (s.pr === null || s.forgeUnavailable !== null || s.ciAnnotationsUnread)
-      sharedComplete = false;
-    else if (s.pr.state === 'open' && !s.pr.merged)
+    // The backlog needs only the PR's checks, not their annotations (#1044): a failed
+    // annotation read leaves the shared-failure check incomplete, never the backlog check.
+    if (s.pr === null || s.forgeUnavailable !== null) {
+      backlogComplete = false;
+    } else if (s.pr.state === 'open' && !s.pr.merged) {
       backlogEntries.push({
         prNumber: s.pr.number,
         queued: s.checks.queued ?? [],
         requiredChecks: s.requiredChecks,
         headFirstSeenAt: s.headFirstSeenAt,
       });
+    }
+    if (s.pr === null || s.forgeUnavailable !== null || s.ciAnnotationsUnread) {
+      sharedComplete = false;
+    }
   }
   const shared = sharedFailures(snapshots.flatMap(sharedFailureItem));
   // A pass with a failed read withdraws no shared-failure briefing and keeps the holds of those
