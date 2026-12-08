@@ -207,7 +207,8 @@ implement, review and merge loop.
   merge first, or `[]` when it is independent. An issue with `after` must have a `## Placement`
   section naming at least one path, or it is refused. A promotion waits in `promoting` while:
   - it has no `after` (an issue filed before #843, or a lead that left it out) and another issue of
-    its objective is promoted and not merged: these still land one at a time;
+    its objective is promoted, not merged and not parked (retried, it counts again): these still
+    land one at a time;
   - an issue its `after` names has not merged. A rejected or failed issue counts as merged once
     its replacement (the issue filed with `replaces` naming it, followed forward through at most
     two replacements) has merged; until then the wait is on the newest issue of that chain. When the chain ends
@@ -225,8 +226,8 @@ implement, review and merge loop.
     Once the target is no longer dead (a replacement was filed, or it merged), the next flush
     withdraws that briefing; a briefing on the issue that has since replaced it (another
     `source_ref`) is left open;
-  - its objective already has `maxConcurrentImplement` (default 1) promoted, unmerged issues, or
-    one of them has no `after`.
+  - its objective already has `maxConcurrentImplement` (default 1) promoted, unmerged issues that
+    are not parked (retried, one counts again), or one of them has no `after`.
 
   So independent issues of one objective build at once, up to `maxConcurrentImplement`, and one
   that parks holds only the issues that name it. With `maxConcurrentImplement: 1` they still land

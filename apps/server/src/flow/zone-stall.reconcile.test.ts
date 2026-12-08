@@ -2,7 +2,7 @@
 // stood still for an hour with every crew slot held by a waiting promotion; kept, never raised
 // twice, while it lasts; withdrawn on the first pass it is over; raised afresh only after a new
 // hour-long stall.
-import { beforeEach, describe, expect, test } from 'vitest';
+import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { type Briefing, listBriefings, ruleBriefing } from '../briefings.js';
 import { insertCrewIssue } from '../crew/store.js';
 import { insertDrop, setWorkItemState, setZoneMode, updateDrop } from '../db/repo.js';
@@ -99,6 +99,28 @@ describe('the zone_stalled briefing', () => {
     await pass(at(126));
     expect(stalls('open')).toHaveLength(1);
     expect(stalls()).toHaveLength(2);
+  });
+
+  test('a pass with a failed read neither withdraws nor raises: absence is not proof', async () => {
+    await pass(at(60));
+    expect(stalls('open')).toHaveLength(1);
+    // The zone is no longer stalled, but this pass cannot read its drops.
+    setWorkItemState(w.db, w.item(3), 'ready', null, at(65));
+    const prepare = w.db.prepare.bind(w.db);
+    const spy = vi.spyOn(w.db, 'prepare').mockImplementation(((sql: string) => {
+      if (sql.startsWith('SELECT role FROM drops WHERE drop_zone_id = ?')) {
+        throw new Error('read failed');
+      }
+      return prepare(sql);
+    }) as typeof w.db.prepare);
+    await pass(at(66));
+    spy.mockRestore();
+    expect(stalls('open')).toHaveLength(1);
+    expect(stalls('withdrawn')).toEqual([]);
+    // The next pass reads everything and finds the stall over.
+    await pass(at(67));
+    expect(stalls('open')).toEqual([]);
+    expect(stalls('withdrawn')).toHaveLength(1);
   });
 
   test('a stall Command noted is not raised again while it lasts', async () => {
