@@ -909,9 +909,14 @@ export async function buildSnapshot(
   const mergeResendDue = decidedResendDue(db, mergeRow, now);
   // A lost drop its stick may still salvage holds the item like an active one (Ruling 10).
   const activeDrop = holdingDropFor(db, item.id, now) ?? null;
-  // Read only where rule 19 could use it: nothing else holds the item and the head is not behind.
+  // Read only where rule 19 could use it: nothing else holds the item and the head has no
+  // verdict. Under `baseSync: always` rule 18 brings every behind head up to date first, so only a
+  // head that is not behind is read. Under `on_turn` (#1007, #1046) a behind head not yet ready to
+  // merge goes on to rule 19, so it is read whether or not it is behind: the digests compare the
+  // head's own change against the base (three-dot), which holds for a behind head too.
+  const syncedOrOnTurn = zone.baseSync !== 'always' || compare?.behindBy === 0;
   const carry =
-    headSha && !activeDrop && !missing && compare?.behindBy === 0 && verdictsOnHead.length === 0
+    headSha && !activeDrop && !missing && syncedOrOnTurn && verdictsOnHead.length === 0
       ? await carryFacts(db, forges, item.id, base, headSha)
       : null;
   // After the upsert above, so this item's own holding reads the head just seen.
