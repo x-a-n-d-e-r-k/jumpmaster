@@ -1549,6 +1549,81 @@ describe('an objective’s independent issues build at once (#843)', () => {
     expect(getOutbox(w.db, `labels:${c}:promote`)).toBeUndefined();
   });
 
+  describe('a parked issue does not hold its objective (#1041)', () => {
+    const one = zoneOf(1);
+
+    test('A promoted and parked: B with no after is promoted on the next pass', async () => {
+      const [a = -1, b = -1] = await filed(
+        [
+          { key: 'a', after: null },
+          { key: 'b', after: null },
+        ],
+        one,
+      );
+      promoting(a);
+      await flushAt(one);
+      work(a, 'parked', 'gate failed');
+      promoting(b);
+      expect(waitOf(b, one)).toBeNull();
+      await flushAt(one);
+      expect(states([a, b])).toEqual(['promoted', 'promoted']);
+    });
+
+    test('a parked issue takes no maxConcurrentImplement slot, in the wait and in the claim', async () => {
+      const [a = -1, b = -1] = await filed(
+        [
+          { key: 'a', after: [] },
+          { key: 'b', after: [] },
+        ],
+        one,
+      );
+      promoting(a);
+      await flushAt(one);
+      promoting(b);
+      expect(waitOf(b, one)).toBe(OBJECTIVE_IN_FLIGHT);
+      work(a, 'parked', 'gate failed');
+      expect(waitOf(b, one)).toBeNull();
+      await flushAt(one);
+      expect(states([a, b])).toEqual(['promoted', 'promoted']);
+      expect(getOutbox(w.db, `labels:${b}:promote`)).toBeDefined();
+    });
+
+    test('B naming a parked A in after still waits for A to merge', async () => {
+      const [a = -1, b = -1] = await filed(
+        [
+          { key: 'a', after: [] },
+          { key: 'b', after: ['a'] },
+        ],
+        one,
+      );
+      promoting(a);
+      await flushAt(one);
+      work(a, 'parked', 'gate failed');
+      promoting(b);
+      await flushAt(one);
+      expect(states([a, b])).toEqual(['promoted', 'promoting']);
+      expect(waitOf(b, one)).toBe(waitsFor('a', numberOf(a)));
+    });
+
+    test('A retried out of parked holds B with no after again', async () => {
+      const [a = -1, b = -1] = await filed(
+        [
+          { key: 'a', after: null },
+          { key: 'b', after: null },
+        ],
+        one,
+      );
+      promoting(a);
+      await flushAt(one);
+      const item = work(a, 'parked', 'gate failed');
+      setWorkItemState(w.db, item, 'in_flight', null);
+      promoting(b);
+      expect(waitOf(b, one)).toBe(OBJECTIVE_IN_FLIGHT);
+      await flushAt(one);
+      expect(states([a, b])).toEqual(['promoted', 'promoting']);
+    });
+  });
+
   test('an unreadable after_json reads as absent, the stricter rule (D2)', async () => {
     const [a = -1, b = -1] = await filed([
       { key: 'a', after: [] },

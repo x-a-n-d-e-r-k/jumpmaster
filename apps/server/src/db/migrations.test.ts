@@ -2276,3 +2276,34 @@ test('v75 adds pull_requests.pr_first_seen_at, started from the head clock (#103
   ).toEqual({ p: '2026-02-01T05:00:00.000Z', h: '2026-02-01T05:00:00.000Z' });
   db.close();
 });
+
+test('v76 lets briefings.kind be zone_stalled, every row and column kept (#1041)', () => {
+  const f = dbAt(75, (raw) =>
+    raw.exec(
+      `INSERT INTO briefings (id, zone_id, kind, subject, decision, why, options_json,
+         recommendation, on_hold, source, state, created_at, updated_at, diagnose_stale_reruns,
+         lead_why)
+       VALUES (1, 'main', 'shared_failure', 'shared-failure:ci:0', 'd', 'w', '[]', '', '', 'server',
+         'open', 't', 't', 2, 'lead')`,
+    ),
+  );
+  const db = openDb(f);
+  expect(maxVersion(db)).toBe(MIGRATIONS.length);
+  expect(
+    db
+      .prepare(
+        'SELECT id, kind, diagnose_stale_reruns AS r, lead_why AS l FROM briefings ORDER BY id',
+      )
+      .all(),
+  ).toEqual([{ id: 1, kind: 'shared_failure', r: 2, l: 'lead' }]);
+  const insert = () =>
+    db.exec(
+      `INSERT INTO briefings (zone_id, kind, subject, decision, why, options_json, source, state,
+         created_at, updated_at)
+       VALUES ('main', 'zone_stalled', 'zone-stalled:main', 'd', 'w', '[]', 'server', 'open',
+         't', 't')`,
+    );
+  insert();
+  expect(insert).toThrow(/UNIQUE/);
+  db.close();
+});

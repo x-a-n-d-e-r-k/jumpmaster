@@ -211,6 +211,14 @@ implement drop is queued. Near the usage limit only finishing work and doctor dr
   It reads only what each pass already reads, so it costs no forge request. Because a head past
   `ciDeadlineMinutes` (default 45) with approved review parks on its own queued checks, set
   `ciBacklogMinutes` below `ciDeadlineMinutes` if approved PRs should count too.
+- **Zone stalled:** a parked crew issue no longer holds its objective's other promotions: one
+  without `after` goes ahead, and a parked issue takes no `maxConcurrentImplement` place (an
+  `after` naming it still waits for it to merge; retried, it counts again). When the zone is not
+  paused, no drop runs but a crew lead's or a refute's, every item is done or parked, no crew slot
+  is free and every promotion waits, for 60 minutes since the newest change to an item or pending
+  crew issue, a pass raises one `zone_stalled` briefing naming each waiting promotion and what it
+  waits on (a parked target with its open briefing's number). It is withdrawn on the first pass
+  the zone is no longer stalled; it changes nothing else.
 - **Shared CI failure:** when 3 or more open PRs fail the same GitHub Actions check at the same
   annotated file and line set, a pass raises one `shared_failure` briefing per such signature
   naming the check, the locations and the PRs: the cause is likely on the default branch or in
