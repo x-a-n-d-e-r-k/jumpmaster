@@ -561,6 +561,32 @@ describe('enqueueNext holds new implements while merges stall (#989)', () => {
     expect(implementDrops()).toBe(0);
   });
 
+  test('with no merge ever, a new head on the earliest PR does not restart the clock (#1038)', () => {
+    const first = openPr(10, plus(t0, -6 * H));
+    openPr(11, plus(t0, -3 * H));
+    openPr(12, plus(t0, -3 * H));
+    // A resolve push to the earliest PR within the last hour.
+    upsertPullRequest(
+      db,
+      { workItemId: first.id, number: 10, headRef: 'agent/issue-10', headSha: 's2', state: 'open' },
+      plus(t0, -30 * 60_000),
+    );
+    add(1, 0);
+    expect(implementHold(db, stalled, t0)).toBe('waiting: no merge in 4h with 3 open PRs');
+    expect(enqueueNext(db, stalled, 'v1', DEFAULT_USAGE_CONFIG, t0)).toBeNull();
+    expect(implementDrops()).toBe(0);
+  });
+
+  test('a last merge older than the open PRs starts the clock: the third PR holds at once', () => {
+    const merged = openPr(9, plus(t0, -48 * H));
+    setWorkItemState(db, merged.id, 'done', 'merged', plus(t0, -48 * H));
+    openPr(10, plus(t0, -2 * H));
+    openPr(11, plus(t0, -1 * H));
+    expect(implementHold(db, stalled, t0)).toBeNull();
+    openPr(12, t0);
+    expect(implementHold(db, stalled, t0)).toBe('waiting: no merge in 4h with 3 open PRs');
+  });
+
   test('with no merge ever and no PR row for the pr_open items, nothing holds', () => {
     for (let n = 10; n < 15; n++) setWorkItemState(db, add(n, 5).id, 'pr_open', undefined, t0);
     const top = add(1, 0);

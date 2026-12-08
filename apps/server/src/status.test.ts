@@ -11,6 +11,7 @@ import {
   setZoneMode,
   stampStick,
   upsertDropZone,
+  upsertPullRequest,
   upsertWorkItem,
   type WorkItem,
 } from './db/repo.js';
@@ -1478,6 +1479,58 @@ describe('a stick whose egress ceiling a zone exceeds (#780)', () => {
     const off = statusInputOf({ db, config: cfg({ mergeStallHours: 0 }), now: t0, pages });
     expect(off.zones[0]).not.toHaveProperty('mergeStallHours');
     expect(off.zones[0]).not.toHaveProperty('stallSince');
+  });
+
+  test('with no merge, a new head on the earliest open PR leaves the stall clock (#1038)', () => {
+    const db = openDb(tmpDbFile());
+    upsertDropZone(db, { id: 'main', repo: 'octo/demo', defaultBranch: 'main', configJson: '{}' });
+    const pages = { zones: true, settings: true, credentials: true };
+    const config = { dropZones: [makeZone({})], usage: usageCfg, secrets: {} } as unknown as Config;
+    const H = 3_600_000;
+    const item = (n: number, when: Date) => {
+      const id = upsertWorkItem(db, {
+        dropZoneId: 'main',
+        issueNumber: n,
+        title: 't',
+        body: 'b',
+        author: 'a',
+        priority: 0,
+        isFix: false,
+        issueCreatedAt: t0.toISOString(),
+      }).id;
+      setWorkItemState(db, id, 'pr_open', undefined, when);
+      const pr = (sha: string, at: Date) =>
+        upsertPullRequest(
+          db,
+          { workItemId: id, number: n, headRef: `agent/issue-${n}`, headSha: sha, state: 'open' },
+          at,
+        );
+      pr('s1', when);
+      return pr;
+    };
+    const push = item(1, plus(t0, -6 * H));
+    item(2, plus(t0, -3 * H));
+    item(3, plus(t0, -3 * H));
+    push('s2', plus(t0, -30 * 60_000));
+    upsertWorkItem(db, {
+      dropZoneId: 'main',
+      issueNumber: 4,
+      title: 't',
+      body: 'b',
+      author: 'a',
+      priority: 0,
+      isFix: false,
+      issueCreatedAt: t0.toISOString(),
+    });
+    insertStick(db, { id: 's1', name: 'live', tokenHash: 'h1', slots: 1 });
+    const advert = { imagePolicy: 'allowlist' as const, version: null, pinnedImages: [] };
+    stampStick(db, 's1', { ...advert, capabilities: ['egress-v1', 'image-verify-v1'] }, t0);
+    const input = statusInputOf({ db, config, now: t0, pages });
+    expect(input.zones[0]?.stallSince).toBe(plus(t0, -6 * H).toISOString());
+    expect(statusOf(input, t0).also).toContainEqual({
+      text: 'main: waiting: no merge in 4h with 3 open PRs',
+      href: '/projects/main',
+    });
   });
 
   test('a GitLab zone whose only live stick lacks clone-v1 says what clone-v1 is for (#871)', () => {
