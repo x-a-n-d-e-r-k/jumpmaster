@@ -173,17 +173,24 @@ export const NOTE_MIN_WORDS = 3;
 export const NOTE_WINDOW = 50;
 
 /**
- * Characters that render as nothing: every Unicode default-ignorable code point (zero-width
- * spaces and joiners, the soft hyphen, the BOM, bidi controls and isolates, variation
- * selectors, Hangul fillers, tag characters, ...), so no one of them can split or alter a word.
+ * Characters that render as nothing, dropped so no one of them can split or alter a word:
+ * - every Unicode default-ignorable code point (zero-width spaces and joiners, the soft
+ *   hyphen, the BOM, bidi controls and isolates, variation selectors, Hangul fillers, tag
+ *   characters, ...);
+ * - every control character (C0, DEL and C1) except the whitespace controls tab, LF, VT, FF,
+ *   CR and U+0085, which display as a break and so still separate words;
+ * - the interlinear annotation characters U+FFF9 to U+FFFB.
+ * Other characters, such as visible format characters, private-use characters and U+FFFC,
+ * are kept and separate words as any non-letter does.
  */
-const INVISIBLE = /\p{Default_Ignorable_Code_Point}/gu;
+const INVISIBLE = /(?![\t-\r\u0085])[\p{Default_Ignorable_Code_Point}\p{Cc}\uFFF9-\uFFFB]/gu;
 
 /**
- * A text's words as a note copy is judged: compatibility-normalised, default-ignorable
- * characters dropped (after NFKC, which can turn a filler into one), lower-cased, and split on
- * anything that is not a letter, mark or digit, so case, punctuation, line breaks, Markdown
- * emphasis and invisible characters between or inside words change nothing.
+ * A text's words as a note copy is judged: compatibility-normalised, `INVISIBLE` characters
+ * dropped (after NFKC, which can turn a filler into one), lower-cased, and split on anything
+ * that is not a letter, mark or digit, so case, punctuation, whitespace (including the
+ * whitespace controls), Markdown emphasis and `INVISIBLE` characters between or inside words
+ * change nothing.
  */
 export function noteWords(text: string): string[] {
   return text
