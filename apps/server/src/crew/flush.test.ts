@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { DropResult } from '@jumpmaster/protocol';
-import { beforeEach, describe, expect, test } from 'vitest';
+import { beforeEach, describe, expect, test, vi } from 'vitest';
 import {
   applyPendingRulings,
   listBriefings,
@@ -23,7 +23,7 @@ import {
 } from '../db/repo.js';
 import { reconcileZone } from '../flow/reconcile.js';
 import { zonePass } from '../flow/snapshot.js';
-import { isJmIssueBody, opMarker, resolveUnknown, sanitizeCrewText } from '../outbox.js';
+import { isJmIssueBody, opKeys, opMarker, resolveUnknown, sanitizeCrewText } from '../outbox.js';
 import { promptVersions } from '../payloads.js';
 import { applyResult } from '../results.js';
 import { enqueueNext } from '../scheduler.js';
@@ -201,6 +201,26 @@ describe('promotion', () => {
     setWorkItemState(w.db, first.id, 'done', 'merged');
     await flush(plus(t0, 3 * MIN));
     expect(getCrewIssue(w.db, b)?.state).toBe('promoted');
+  });
+
+  test('a crew issue repointed between the forge read and the recording transaction waits (#1029)', async () => {
+    const id = await staged();
+    const n = getCrewIssue(w.db, id)?.number ?? -1;
+    setCrewIssue(w.db, id, { state: 'promoting' }, t0);
+    // A kept duplicate's move (#987) lands while the promotion reads the forge.
+    const read = w.f.author.getIssue.bind(w.f.author);
+    const spy = vi.spyOn(w.f.author, 'getIssue').mockImplementationOnce(async (k) => {
+      const live = await read(k);
+      w.db.prepare('UPDATE crew_issues SET number = ? WHERE id = ?').run(n + 100, id);
+      return live;
+    });
+    await flush(plus(t0, MIN));
+    expect(spy).toHaveBeenCalledWith(n);
+    spy.mockRestore();
+    expect(getCrewIssue(w.db, id)).toMatchObject({ state: 'promoting', number: n + 100 });
+    expect(getOutbox(w.db, opKeys.promote(id))).toBeUndefined();
+    expect(writes('setLabels')).toHaveLength(0);
+    expect((await w.f.author.getIssue(n))?.labels).not.toContain('agent-ready');
   });
 
   test('promotion stays staged when the forge body no longer matches body_sha', async () => {

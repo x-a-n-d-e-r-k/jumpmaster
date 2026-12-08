@@ -617,6 +617,16 @@ export const bodyWithoutMarker = (body: string): string => {
   return lines.join('\n').trimEnd();
 };
 
+/** Line endings normalised to LF, so a forge that stores CRLF compares equal. */
+const lf = (s: string): string => s.replace(/\r\n?/g, '\n');
+
+/** The hash a promotion compares: the sanitised body as written, without its marker line. */
+export const crewBodySha = (sanitised: string): string =>
+  createHash('sha256').update(lf(sanitised).trimEnd()).digest('hex');
+
+/** The live forge body as a crew issue stores it: marker line removed, LF line endings. */
+export const liveCrewBody = (body: string): string => bodyWithoutMarker(lf(body));
+
 const withMarker = (body: string, opKey: string): string =>
   `${body.trimEnd()}\n\n${opMarker(opKey)}`;
 
@@ -1203,8 +1213,10 @@ const duplicateCloseKey = (opKey: string, n: number): string => `dup:${opKey}:${
  * kill switch or in a zone that is not active.
  *
  * The record moves only where the crew issue can follow it (#987, `keptIssue`): a promotion already
- * written on the recorded issue is written again on the kept one first, and a recorded issue with a
- * work item, or one no longer matched (revised: its body ends with an `update:` marker), stays.
+ * written on the recorded issue is written again on the kept one first, only when that one is open
+ * and its body is still the approved one (#1029; otherwise it is closed, unlabelled, as any other
+ * duplicate), and a recorded issue with a work item, or one no longer matched (revised: its body
+ * ends with an `update:` marker), stays.
  */
 async function closeDuplicateIssues(
   db: Db,
@@ -1265,14 +1277,17 @@ async function closeDuplicateIssues(
 }
 
 /** The crew issue a filing's `opKey` names, matched by its key as `repointFiledNumber` is. */
-function filedCrewIssue(db: Db, opKey: string): { id: number; number: number | null } | undefined {
+function filedCrewIssue(
+  db: Db,
+  opKey: string,
+): { id: number; number: number | null; bodySha: string | null } | undefined {
   if (!opKey.startsWith('issue:')) return undefined;
   return db
     .prepare(
-      `SELECT id, number FROM crew_issues
+      `SELECT id, number, body_sha AS bodySha FROM crew_issues
          WHERE 'issue:' || zone_id || ':' || objective || ':' || key = ?`,
     )
-    .get(opKey) as { id: number; number: number | null } | undefined;
+    .get(opKey) as { id: number; number: number | null; bodySha: string | null } | undefined;
 }
 
 /** The outbox key of a promotion's label swap written again on `n`, the kept issue (#987). */
@@ -1284,8 +1299,12 @@ const keptPromoteKey = (crewIssueId: number, n: number): string =>
  * or null to decide again on the next pass. The lowest, when its crew issue can follow it there:
  * a recorded issue that already has a work item is kept instead (one filing, one work item, and
  * the crew issue names its issue). A promotion already done on the recorded issue is first written
- * on the lowest through the outbox under its own key (`keptPromoteKey`), sent once; until that is
- * done, or while the promotion itself is unresolved, nothing moves and nothing is closed. Sync
+ * on the lowest through the outbox under its own key (`keptPromoteKey`), sent once, and only after
+ * the checks `promote` makes (#1029): the lowest, read from the forge, is open and its body still
+ * hashes to the crew issue's non-null `bodySha`. A closed or edited lowest is never promoted: the
+ * recorded issue is kept and the lowest closed as a duplicate. Until the read succeeds (a throw or
+ * null decides nothing) and the write is done, or while the promotion itself is unresolved,
+ * nothing moves and nothing is closed. Sync
  * leaves the lowest alone meanwhile: it carries the marker and no crew issue names it yet.
  */
 async function keptIssue(
@@ -1309,6 +1328,23 @@ async function keptIssue(
   const promoted = getOutbox(db, opKeys.promote(crew.id));
   if (promoted === undefined || promoted.state === 'failed') return lowest;
   if (promoted.state !== 'done') return null;
+  // The same checks `promote` makes before its swap (#1029): the lowest is read from the forge,
+  // and only an open issue whose body is still the approved one is promoted. A closed or edited
+  // copy is not: the recorded issue is kept, and the copy is closed as a duplicate, unlabelled.
+  let live: Awaited<ReturnType<Forge['getIssue']>>;
+  try {
+    live = await forges.author.getIssue(lowest);
+  } catch {
+    return null; // read again on the next pass
+  }
+  if (!live) return null;
+  if (
+    live.state === 'closed' ||
+    crew.bodySha === null ||
+    crewBodySha(liveCrewBody(live.body)) !== crew.bodySha
+  ) {
+    return recorded;
+  }
   const swap = JSON.parse(promoted.payloadJson) as SetLabelsPayload;
   try {
     const r = await runOp(

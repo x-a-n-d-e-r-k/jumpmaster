@@ -1,12 +1,12 @@
-import { createHash } from 'node:crypto';
 import { hasOpenBriefing, raiseBriefing, withdrawBriefing } from '../briefings.js';
 import type { DropZoneConfig } from '../config.js';
 import type { Db } from '../db/open.js';
 import { ACTIVE_STATES_SQL, getOutbox, getZoneMode, isKilled } from '../db/repo.js';
 import {
-  bodyWithoutMarker,
   type CreateIssuePayload,
+  crewBodySha,
   type ForgePair,
+  liveCrewBody,
   type OpResult,
   opKeys,
   recordFiledNumber,
@@ -29,16 +29,8 @@ import {
   setCrewIssue,
 } from './store.js';
 
-const sha256 = (s: string): string => createHash('sha256').update(s).digest('hex');
-
-/** Line endings normalised to LF, so a forge that stores CRLF compares equal. */
-const lf = (s: string): string => s.replace(/\r\n?/g, '\n');
-
-/** The hash a promotion compares: the sanitised body as written, without its marker line. */
-export const crewBodySha = (sanitised: string): string => sha256(lf(sanitised).trimEnd());
-
-/** The live forge body as a crew issue stores it: marker line removed, LF line endings. */
-export const liveCrewBody = (body: string): string => bodyWithoutMarker(lf(body));
+/** Re-exported where crew code has always found them; defined beside the outbox's own reads. */
+export { crewBodySha, liveCrewBody } from '../outbox.js';
 
 /** The briefing subject for a crew issue. */
 export const subjectOf = (row: Pick<CrewIssue, 'id'>): string => `issue:${row.id}`;
