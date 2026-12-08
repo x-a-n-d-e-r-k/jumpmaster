@@ -24,7 +24,13 @@ import {
   setZoneMode,
   stampStick,
 } from '../db/repo.js';
-import { credentialKey, noteHeaders, noteLimited, resetBudgets } from '../forge/github-budget.js';
+import {
+  credentialKey,
+  noteHeaders,
+  noteLimited,
+  resetBudgets,
+  STALE_BUDGET_MS,
+} from '../forge/github-budget.js';
 import { GitLabForge, GitLabForgeError } from '../forge/gitlab.js';
 import { InstallationCheckError } from '../forge/installation-verifier.js';
 import { ScrubSet } from '../forge/scrub-set.js';
@@ -158,6 +164,20 @@ describe('install.github-rate-limit (#995)', () => {
     const c = await check();
     expect(c.status).toBe('skip');
     expect(c.summary).toContain('for every credential');
+  });
+
+  test('a stale low row beside a fresh row with room is pass; only stale rows is skip', async () => {
+    resetBudgets();
+    const old = new Date(NOW.getTime() - STALE_BUDGET_MS - 1000);
+    const retired = credentialKey('ghp_' + 'retiredretiredretiredretiredretired0');
+    noteHeaders(retired, { 'x-ratelimit-limit': '5000', 'x-ratelimit-remaining': '1' }, old);
+    const stale = await check();
+    expect(stale.status).toBe('skip');
+    expect(stale.summary).toContain('no GitHub reads yet');
+    noteHeaders(key, { 'x-ratelimit-limit': '5000', 'x-ratelimit-remaining': '4000' }, NOW);
+    const c = await check();
+    expect(c.status).toBe('pass');
+    expect(c.summary).not.toContain(retired.slice(0, 8));
   });
 
   test('no raw token in the check', async () => {

@@ -15,7 +15,13 @@ import {
   type WorkItem,
 } from './db/repo.js';
 import type { DoctorCheck } from './doctor/checks.js';
-import { credentialKey, noteHeaders, noteLimited, resetBudgets } from './forge/github-budget.js';
+import {
+  credentialKey,
+  noteHeaders,
+  noteLimited,
+  resetBudgets,
+  STALE_BUDGET_MS,
+} from './forge/github-budget.js';
 import {
   cannotRunText,
   lastPassAt,
@@ -1538,6 +1544,25 @@ describe('GitHub API budget (#995)', () => {
     const all = JSON.stringify(statusOf(statusInputOf({ db, config, now, pages }), now));
     expect(all).not.toContain(TOKEN);
     expect(all).not.toContain(key);
+    resetBudgets();
+  });
+
+  test('a stale row is omitted and prints no GitHub API line', () => {
+    resetBudgets();
+    const db = openDb(tmpDbFile());
+    const seenAt = new Date('2026-12-06T20:00:00Z');
+    noteHeaders(
+      credentialKey(TOKEN),
+      { 'x-ratelimit-limit': '5000', 'x-ratelimit-remaining': '10', 'x-ratelimit-reset': '1' },
+      seenAt,
+    );
+    const fresh = new Date(seenAt.getTime() + STALE_BUDGET_MS);
+    expect(statusInputOf({ db, config, now: fresh, pages }).githubBudget).toHaveLength(1);
+    const later = new Date(seenAt.getTime() + STALE_BUDGET_MS + 1000);
+    const input = statusInputOf({ db, config, now: later, pages });
+    expect(input.githubBudget).toBeUndefined();
+    const texts = (statusOf(input, later).also ?? []).map((a) => a.text);
+    expect(texts.some((t) => t.startsWith('GitHub API:'))).toBe(false);
     resetBudgets();
   });
 });

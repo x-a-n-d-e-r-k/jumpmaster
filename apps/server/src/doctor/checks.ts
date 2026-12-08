@@ -4314,7 +4314,7 @@ export async function runChecks(
     g('usage.gate', null, () => usageCheck(d)),
     g('transcripts.retention', null, () => transcriptsCheck(d)),
     g('install.github-rate-limit', null, () =>
-      githubRateLimitCheck((d.githubBudget ?? budgetSnapshot)(), d.now()),
+      githubRateLimitCheck(d.githubBudget ? d.githubBudget() : budgetSnapshot(d.now()), d.now()),
     ),
     g('stick.seen', null, () => stickSeenCheck(d, sticks)),
     g('stick.image-policy', null, () => imagePolicyCheck(d, sticks)),
