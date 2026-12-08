@@ -3,7 +3,7 @@
 // not read every PR's checks, and the implement hold it brings. No forge request of its own.
 import nock from 'nock';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
-import { type Briefing, listBriefings } from '../briefings.js';
+import { type Briefing, dismissZoneBriefings, listBriefings, ruleBriefing } from '../briefings.js';
 import type { DropZoneConfig } from '../config.js';
 import { activeDropFor, getWorkItem, insertVerdict, listObservations } from '../db/repo.js';
 import { type ChecksFacts, GitHubForge } from '../forge/github.js';
@@ -277,4 +277,94 @@ describe('sibling parity: GitHub and GitLab snapshots raise the same briefing', 
       ],
     ]);
   });
+});
+
+describe('a ruled or dismissed ci_backlog briefing (#1031)', () => {
+  const answers = {
+    ruled: (id: number, now: Date) =>
+      expect(ruleBriefing(w.db, id, 'noted', '', now).ok).toBe(true),
+    dismissed: (id: number, now: Date) =>
+      expect(dismissZoneBriefings(w.db, 'main', [id], now)).toEqual([id]),
+  };
+  const firstOpen = () => {
+    const first = backlogBriefings('open')[0];
+    if (!first) throw new Error('no briefing');
+    return first;
+  };
+  const clearQueue = () => {
+    for (const n of [1, 2, 3])
+      w.f.state.checks.set(`sha${n}`, { state: 'pending', names: ['preflight'] });
+  };
+
+  for (const [how, answer] of Object.entries(answers)) {
+    describe(how, () => {
+      test('raises no second briefing and keeps the hold while the backlog lasts', async () => {
+        openPrs(3);
+        const ready = w.item(4);
+        await pass(at(90));
+        answer(firstOpen().id, at(91));
+        await pass(at(95));
+        await pass(at(100));
+        expect(backlogBriefings()).toHaveLength(1);
+        expect(activeDropFor(w.db, ready)).toBeUndefined();
+        expect(getWorkItem(w.db, ready)?.state).toBe('ready');
+      });
+
+      test('then a pass with a failed checks read starts no implement', async () => {
+        openPrs(3);
+        const ready = w.item(4);
+        await pass(at(90));
+        answer(firstOpen().id, at(91));
+        clearQueue();
+        w.f.author.failNext('checksFor', 'throw');
+        await pass(at(95));
+        expect(activeDropFor(w.db, ready)).toBeUndefined();
+        expect(getWorkItem(w.db, ready)?.state).toBe('ready');
+        expect(backlogBriefings()).toHaveLength(1);
+      });
+
+      test('a complete pass with the queue cleared starts the ready item; a new backlog raises a new briefing', async () => {
+        openPrs(3);
+        const ready = w.item(4);
+        await pass(at(90));
+        const first = firstOpen();
+        answer(first.id, at(91));
+        clearQueue();
+        await pass(at(95));
+        expect(activeDropFor(w.db, ready)).toMatchObject({ role: 'implement' });
+        expect(backlogBriefings('open')).toEqual([]);
+        for (const n of [1, 2, 3]) w.f.state.checks.set(`sha${n}`, QUEUED);
+        await pass(at(200));
+        const open = backlogBriefings('open');
+        expect(open).toHaveLength(1);
+        expect(open[0]?.id).not.toBe(first.id);
+        expect(backlogBriefings()).toHaveLength(2);
+      });
+
+      test('ciBacklogMinutes 0 lifts the hold', async () => {
+        openPrs(3);
+        const ready = w.item(4);
+        await pass(at(90));
+        answer(firstOpen().id, at(91));
+        w.zone = { ...w.zone, ciBacklogMinutes: 0 };
+        await pass(at(95));
+        expect(activeDropFor(w.db, ready)).toMatchObject({ role: 'implement' });
+      });
+
+      test('observe mode still records would_wait:ci_backlog with the current count', async () => {
+        w = world({ mode: 'observe' });
+        openPrs(3);
+        w.item(4);
+        await pass(at(90));
+        answer(firstOpen().id, at(91));
+        w.prItem(5);
+        w.f.state.checks.set('sha5', QUEUED);
+        await pass(at(95));
+        const details = listObservations(w.db, 'main')
+          .filter((o) => o.action === 'would_wait:ci_backlog')
+          .map((o) => o.detail);
+        expect(details[0]).toBe('waiting: CI backlog (4 pull requests waiting for a runner)');
+      });
+    });
+  }
 });
