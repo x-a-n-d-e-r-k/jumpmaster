@@ -40,7 +40,13 @@ export const PROMOTE_OPTIONS = [
   { id: 'reject', label: 'Reject', effect: 'reject_issue' as const },
 ];
 
-const PENDING: CrewIssueState[] = ['filing', 'promote_held', 'promoting', 'revising', 'rejecting'];
+export const PENDING: CrewIssueState[] = [
+  'filing',
+  'promote_held',
+  'promoting',
+  'revising',
+  'rejecting',
+];
 
 type Step = { result: OpResult; done: CrewIssuePatch };
 
@@ -56,10 +62,16 @@ const MERGED_SQL = `EXISTS (SELECT 1 FROM work_items w
   WHERE w.drop_zone_id = c.zone_id AND w.issue_number = c.number
     AND w.state = 'done' AND w.reason = 'merged')`;
 
+/** Whether a crew issue's work item is parked (#1041): it changes nothing on the base branch. */
+const PARKED_SQL = `EXISTS (SELECT 1 FROM work_items w
+  WHERE w.drop_zone_id = c.zone_id AND w.issue_number = c.number AND w.state = 'parked')`;
+
 /**
  * The other crew issues of `row`'s objective in flight, each holding one of its slots: promoted
  * and not merged, or promoting with its label swap already recorded in the outbox (the claim
  * `promote` takes in the transaction that checks the limit, so two passes never both take one).
+ * One whose work item is parked is not in flight (#1041): it races no other change, so it holds
+ * neither an `after`-less promotion nor a `maxConcurrentImplement` slot. Retried, it counts again.
  */
 function inFlight(db: Db, row: CrewIssue): { after: string[] | null }[] {
   const rows = db
@@ -69,7 +81,7 @@ function inFlight(db: Db, row: CrewIssue): { after: string[] | null }[] {
            AND (c.state = 'promoted' OR (c.state = 'promoting' AND EXISTS (
              SELECT 1 FROM outbox o WHERE o.op_key = 'labels:' || c.id || ':promote'
                AND o.state <> 'failed')))
-           AND NOT ${MERGED_SQL}`,
+           AND NOT ${MERGED_SQL} AND NOT ${PARKED_SQL}`,
     )
     .all(row.zoneId, row.objective, row.id) as { afterJson: string | null }[];
   return rows.map((r) => ({ after: parseAfter(r.afterJson) }));
@@ -223,12 +235,17 @@ export const waitsOnReplacement = (key: string, number: number | null): string =
  * Why `row`'s `after` holds it, or null when every target has merged (or Command waived a dead
  * one's chain): the first target still to merge, with `dead` set when it never will.
  */
-function afterWait(db: Db, row: CrewIssue): { reason: string; dead?: DeadAfter } | null {
+function afterWait(
+  db: Db,
+  row: CrewIssue,
+): { reason: string; dead?: DeadAfter; on?: { key: string; number: number | null } } | null {
   for (const key of row.after ?? []) {
     const t = afterTarget(db, row.zoneId, key);
     if (t.kind === 'merged') continue;
     if (deadAfterWaived(db, row, t.chain)) continue;
-    if (t.kind === 'waits') return { reason: waitsFor(t.key, t.number) };
+    if (t.kind === 'waits') {
+      return { reason: waitsFor(t.key, t.number), on: { key: t.key, number: t.number } };
+    }
     if (t.kind === 'replaceable') return { reason: waitsOnReplacement(t.key, t.number) };
     const dead: DeadAfter = { key: t.key, number: t.number, reason: t.reason };
     return { reason: waitsOnDead(dead), dead };
@@ -273,12 +290,27 @@ export function promotionWait(
   zone: Pick<DropZoneConfig, 'maxConcurrentImplement'>,
   row: CrewIssue,
 ): string | null {
+  return promotionHold(db, zone, row)?.reason ?? null;
+}
+
+/**
+ * `promotionWait` with what holds it: `on` is the `after` target it waits to merge (its newest
+ * replacement), absent when the wait is not on one such target (#1041).
+ */
+export type PromotionHold = { reason: string; on?: { key: string; number: number | null } };
+
+/** `promotionWait`'s reason, and the `after` target it waits on, if any (#1041). */
+export function promotionHold(
+  db: Db,
+  zone: Pick<DropZoneConfig, 'maxConcurrentImplement'>,
+  row: CrewIssue,
+): PromotionHold | null {
   const flying = inFlight(db, row);
-  if (row.after === null) return flying.length > 0 ? OBJECTIVE_IN_FLIGHT : null;
+  if (row.after === null) return flying.length > 0 ? { reason: OBJECTIVE_IN_FLIGHT } : null;
   const held = afterWait(db, row);
-  if (held) return held.reason;
-  if (flying.length >= (zone.maxConcurrentImplement ?? 1)) return OBJECTIVE_IN_FLIGHT;
-  if (flying.some((f) => f.after === null)) return OBJECTIVE_IN_FLIGHT;
+  if (held) return held.on ? { reason: held.reason, on: held.on } : { reason: held.reason };
+  if (flying.length >= (zone.maxConcurrentImplement ?? 1)) return { reason: OBJECTIVE_IN_FLIGHT };
+  if (flying.some((f) => f.after === null)) return { reason: OBJECTIVE_IN_FLIGHT };
   return null;
 }
 

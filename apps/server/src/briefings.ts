@@ -70,7 +70,9 @@ export type BriefingKind =
   | 'goal_change'
   | 'ci_backlog'
   /** One CI failure shared by many open PRs (#991). */
-  | 'shared_failure';
+  | 'shared_failure'
+  /** A zone stalled for an hour, every crew slot held by a waiting promotion (#1041). */
+  | 'zone_stalled';
 /** Every option effect the server defines. */
 export const EFFECTS = [
   'none',
@@ -102,6 +104,8 @@ export const EFFECT_TEXT: Record<
       credits_required: 'recorded; nothing runs on credits and nothing changes on GitHub',
       ci_backlog:
         'Noted: the briefing is not raised again while this backlog lasts; the hold lifts by itself once checks start',
+      zone_stalled:
+        'Noted: the briefing is not raised again while this stall lasts; nothing else changes',
       shared_failure:
         'Noted: the hold lifts by itself once fewer than 3 open PRs fail this way; fix the cause on the default branch',
     },

@@ -108,6 +108,12 @@ import {
   recordGateParkOf,
   type ZonePass,
 } from './snapshot.js';
+import {
+  readZoneStallFacts,
+  zoneStall,
+  zoneStallBriefing,
+  zoneStallSubject,
+} from './zone-stall.js';
 
 export type ReconcileReport = { actions: number; merges: number };
 
@@ -541,6 +547,35 @@ function syncCiBacklogBriefing(
   else raiseBriefing(db, b, now);
 }
 
+/**
+ * The zone's one `zone_stalled` briefing (#1041): raised once the zone has stood still for an
+ * hour with every crew slot held by a waiting promotion, kept (not raised again) while it lasts,
+ * and withdrawn on the first pass that finds it over. A pass with a failed read does neither:
+ * absence is not proof. Once Command notes it, it is not raised again while the same stall lasts.
+ */
+function syncZoneStallBriefing(db: Db, zone: DropZoneConfig, paused: boolean, now: Date): void {
+  const facts = readZoneStallFacts(db, zone, paused);
+  const complete =
+    paused ||
+    (facts.activeDropRoles !== null &&
+      facts.items !== null &&
+      facts.freeSlots !== null &&
+      facts.promotions !== null &&
+      facts.pendingUpdatedAt !== null);
+  if (!complete) return;
+  const subject = zoneStallSubject(zone.id);
+  const stall = zoneStall(facts, now);
+  if (!stall) {
+    withdrawBriefing(db, zone.id, subject, now);
+    endAnsweredBriefing(db, zone.id, subject);
+    return;
+  }
+  const b = zoneStallBriefing(zone.id, stall);
+  const answered = answeredBriefingInForce(db, zone.id, subject);
+  if (answered) refreshAnsweredBriefing(db, answered.id, b.sourceRef);
+  else raiseBriefing(db, b, now);
+}
+
 /** Observe mode's record of a decision, in place of performing it. */
 function observeDecision(db: Db, zoneId: string, s: Snapshot, a: Action, now: Date): void {
   const head = `head ${s.pr?.headSha ?? 'unknown'}`;
@@ -678,7 +713,10 @@ export async function reconcileZone(
   syncObjectiveDoneBriefings(db, zone.id, now);
   const pulls = await forges.author.listOpenAgentPulls('agent/issue-');
   actions += await adopt(db, forges, zone, pass, pulls, now);
-  if (mode === 'paused') return { actions, merges };
+  if (mode === 'paused') {
+    syncZoneStallBriefing(db, zone, true, now);
+    return { actions, merges };
+  }
   const branchUnknown = new Set<number>();
   actions += await resume(
     db,
@@ -802,6 +840,7 @@ export async function reconcileZone(
   }
 
   syncCiBacklogBriefing(db, zone, backlogEntries, backlogComplete, now);
+  syncZoneStallBriefing(db, zone, false, now);
 
   if (mode === 'observe') {
     const ready = listWorkItems(db, zone.id, 'ready');
