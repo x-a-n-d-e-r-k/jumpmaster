@@ -255,8 +255,11 @@ function afterWait(
 
 /**
  * Withdraws `row`'s open dead-target briefing once its target is no longer dead (#1016): a
- * replacement was filed, or it merged. Only a briefing whose `source_ref` is `after:<key>`; one
- * that overwrote it carries another ref and stays open.
+ * replacement was filed, or it merged. A target that reads `replaceable` (the lead's chance to
+ * replace it is still to come, or its rejection time moved) keeps the briefing open (#1048): if
+ * the lead files a replacement it is withdrawn then, and if not the target is dead again and the
+ * briefing still stands. Only a briefing whose `source_ref` is `after:<key>`; one that overwrote
+ * it carries another ref and stays open.
  */
 function withdrawStaleDeadAfter(db: Db, zoneId: string, row: CrewIssue, now: Date): boolean {
   const open = db
@@ -267,7 +270,8 @@ function withdrawStaleDeadAfter(db: Db, zoneId: string, row: CrewIssue, now: Dat
     .get(zoneId, subjectOf(row)) as { id: number; ref: string } | undefined;
   if (!open) return false;
   const key = open.ref.slice('after:'.length);
-  if (afterTarget(db, zoneId, key).kind === 'dead') return false;
+  const kind = afterTarget(db, zoneId, key).kind;
+  if (kind === 'dead' || kind === 'replaceable') return false;
   db.prepare(
     `UPDATE briefings SET state = 'withdrawn', updated_at = ?
        WHERE id = ? AND state = 'open' AND source_ref = ?`,
@@ -317,7 +321,8 @@ export function promotionHold(
 /**
  * Puts a promotion held by a dead `after` target to Command (#956): Promote anyway, or Reject
  * (which closes it and frees its slot). Once per target: never while a briefing on the issue is
- * open, and never again once one was raised for that target.
+ * open, and never again once one raised for that target was ruled. One that was withdrawn, not
+ * ruled, does not count (#1048): the target is dead again, so it is put to Command again.
  */
 function briefDeadAfter(
   db: Db,
@@ -330,7 +335,7 @@ function briefDeadAfter(
   const briefed = db
     .prepare(
       `SELECT 1 FROM briefings WHERE zone_id = ? AND subject = ?
-         AND (state = 'open' OR source_ref = ?) LIMIT 1`,
+         AND (state = 'open' OR (source_ref = ? AND state <> 'withdrawn')) LIMIT 1`,
     )
     .get(zone.id, subjectOf(row), ref);
   if (briefed) return false;
