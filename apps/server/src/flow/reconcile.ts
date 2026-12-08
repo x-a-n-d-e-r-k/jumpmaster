@@ -45,6 +45,7 @@ import {
   setWorkItemReason,
   setWorkItemState,
   upsertPullRequest,
+  type VerdictRow,
   verdictsForItem,
   type WorkItem,
 } from '../db/repo.js';
@@ -62,7 +63,7 @@ import {
   type UpdateBranchPayload,
   type UpdateBranchResult,
 } from '../outbox.js';
-import { renderReviewBody } from '../results.js';
+import { renderKeptApprovalBody, renderReviewBody } from '../results.js';
 import {
   ciBacklogHold,
   enqueueImplement,
@@ -340,9 +341,29 @@ function enqueue(
   }
 }
 
+const CARRY_PREFIX = 'carry:';
+
 /** The id a carried verdict gets: the same carry applied twice inserts one row. */
-const carriedVerdictId = (fromVerdictId: string, headSha: string): string =>
-  `carry:${fromVerdictId}:${headSha}`;
+export const carriedVerdictId = (fromVerdictId: string, headSha: string): string =>
+  `${CARRY_PREFIX}${fromVerdictId}:${headSha}`;
+
+/** Whether a verdict id was made by `carriedVerdictId` (a carry of a carry included). */
+export const isCarriedVerdictId = (id: string): boolean => id.startsWith(CARRY_PREFIX);
+
+/**
+ * The id of the original, non-carried verdict a carried id's chain started from, found by
+ * undoing `carriedVerdictId` (a head SHA holds no colon); a non-carried id is its own original.
+ */
+export function originalVerdictId(id: string): string {
+  let out = id;
+  while (isCarriedVerdictId(out)) {
+    const inner = out.slice(CARRY_PREFIX.length);
+    const cut = inner.lastIndexOf(':');
+    if (cut < 0) break;
+    out = inner.slice(0, cut);
+  }
+  return out;
+}
 
 /**
  * Copies the source verdict to the new head (decide proved the change identical after merging the
@@ -436,7 +457,29 @@ async function updateBranch(
   return false; // pending or unknown: read back on a later pass
 }
 
-async function postReview(
+/**
+ * The body posted for a verdict: a kept approval (#1040) is a short note naming the original
+ * reviewed head and its findings count, read from the original row; anything else, or a kept
+ * approval whose original row is gone, is the full rendered review.
+ */
+function reviewBody(db: Db, itemId: number, v: VerdictRow, secrets: string[]): string {
+  if (v.decision === 'approve' && isCarriedVerdictId(v.id)) {
+    const originalId = originalVerdictId(v.id);
+    const original = verdictsForItem(db, itemId).find((x) => x.id === originalId);
+    if (original) {
+      const findings = (JSON.parse(original.findingsJson) as Verdict['findings']).length;
+      return renderKeptApprovalBody(original.headSha, findings, secrets);
+    }
+  }
+  const verdict: Verdict = {
+    decision: v.decision,
+    summary: v.summary,
+    findings: JSON.parse(v.findingsJson) as Verdict['findings'],
+  };
+  return renderReviewBody(verdict, JSON.parse(v.gatesJson) as GateResult[], secrets);
+}
+
+export async function postReview(
   db: Db,
   forges: ForgePair,
   s: Snapshot,
@@ -446,17 +489,11 @@ async function postReview(
 ): Promise<void> {
   const v = s.verdictsOnHead.find((x) => x.id === verdictId);
   if (!v || !s.pr?.headSha) return;
-  const verdict: Verdict = {
-    decision: v.decision,
-    summary: v.summary,
-    findings: JSON.parse(v.findingsJson) as Verdict['findings'],
-  };
-  const gates = JSON.parse(v.gatesJson) as GateResult[];
   const payload: PostReviewPayload = {
     pr: s.pr.number,
     event: v.decision === 'approve' ? 'APPROVE' : 'REQUEST_CHANGES',
     commitId: v.headSha,
-    body: renderReviewBody(verdict, gates, secrets),
+    body: reviewBody(db, s.item.id, v, secrets),
   };
   await runOp(
     db,
