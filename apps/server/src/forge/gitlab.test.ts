@@ -3231,6 +3231,50 @@ describe('required pipeline: getBranchRules and checksFor agree (#885)', () => {
     expect(r.satisfied).toBe(true);
   });
 
+  test.each(['failed', 'running'] as const)(
+    '(#1027) a newer skipped pipeline does not hide an older %s job of the same name',
+    async (status) => {
+      const { gl, forge, sha } = pipelineSetup();
+      gl.seedPipeline({ sha, jobs: [{ name: 'build', status }] });
+      gl.seedPipeline({ sha, jobs: [{ name: 'build', status: 'skipped' }] });
+      const r = await reads(forge, sha);
+      expect(r.checks.state).toBe(status === 'failed' ? 'failure' : 'pending');
+      expect(r.checks.failed).toEqual(
+        status === 'failed' ? [{ name: 'build', conclusion: 'failure' }] : [],
+      );
+      expect(r.satisfied).toBe(false);
+    },
+  );
+
+  test('(#1027) a newer jobless skipped pipeline does not hide an older failed job', async () => {
+    const { gl, forge, sha } = pipelineSetup();
+    gl.seedPipeline({ sha, jobs: [{ name: 'build', status: 'failed' }] });
+    gl.seedPipeline({ sha, jobs: [], status: 'skipped' });
+    const r = await reads(forge, sha);
+    expect(r.checks.state).toBe('failure');
+    expect(r.checks.failed).toEqual([{ name: 'build', conclusion: 'failure' }]);
+    expect(r.satisfied).toBe(false);
+  });
+
+  test('(#1027) a newer pipeline that ran still supersedes an older failed job of the same name', async () => {
+    const { gl, forge, sha } = pipelineSetup();
+    gl.seedPipeline({ sha, jobs: [{ name: 'build', status: 'failed' }] });
+    gl.seedPipeline({ sha, jobs: [{ name: 'build', status: 'success' }] });
+    const r = await reads(forge, sha);
+    expect(r.checks).toEqual({ state: 'success', names: ['pipeline', 'build'], failed: [] });
+    expect(r.satisfied).toBe(true);
+  });
+
+  test('(#1027) rerunFailedChecks retries the older failed pipeline behind a newer skipped one', async () => {
+    const { gl, forge, sha } = pipelineSetup();
+    const { pipeline } = gl.seedPipeline({ sha, jobs: [{ name: 'build', status: 'failed' }] });
+    gl.seedPipeline({ sha, jobs: [{ name: 'build', status: 'skipped' }] });
+    expect(await forge.rerunFailedChecks(1, sha, ['build'])).toEqual({
+      runIds: [pipeline.id],
+      running: false,
+    });
+  });
+
   test('a green external status alone never stands in for the pipeline, even one named pipeline', async () => {
     const { gl, forge, sha } = pipelineSetup();
     gl.seedCommitStatus({ sha, name: 'external/cla', status: 'success' });
