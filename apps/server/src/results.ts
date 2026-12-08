@@ -92,6 +92,24 @@ function codeSpan(s: string): string {
   return longest > 0 ? `${fence} ${s} ${fence}` : `${fence}${s}${fence}`;
 }
 
+/**
+ * The body of a kept (carried) approval (#1040): a short note naming the reviewed head it keeps,
+ * instead of a second copy of that review. `fromHead` is the original reviewed head; `findings`
+ * that review's findings count. Sanitised like every review body.
+ */
+export function renderKeptApprovalBody(
+  fromHead: string,
+  findings: number,
+  secrets: string[],
+): string {
+  const from7 = fromHead.slice(0, 7);
+  const lines = [
+    `Approval kept: this head only merged the base branch into ${from7}, and the pull request's own changes are unchanged, so the review of ${from7} stands.`,
+  ];
+  if (findings > 0) lines.push(`That review's findings (${findings}) still apply; see it above.`);
+  return sanitizeForgeText(lines.join('\n'), secrets);
+}
+
 /** Review body: summary, findings as a list (files in code spans), red gates; all sanitised. */
 export function renderReviewBody(v: Verdict, gates: GateResult[], secrets: string[]): string {
   const lines = [v.summary.trim()];
