@@ -2252,3 +2252,27 @@ test('v74 lets briefings.kind be shared_failure, every row and column kept (#991
   ).toThrow(/UNIQUE/);
   db.close();
 });
+
+test('v75 adds pull_requests.pr_first_seen_at, started from the head clock (#1038)', () => {
+  const f = dbAt(74, (raw) =>
+    raw.exec(`
+      INSERT INTO drop_zones VALUES ('main','o/r','main','{}');
+      INSERT INTO work_items (id, drop_zone_id, issue_number, title, body, author, issue_created_at,
+          updated_at)
+        VALUES (1, 'main', 1, 't', 'b', 'a', 'x', 'x');
+      INSERT INTO pull_requests (work_item_id, number, head_ref, head_sha, head_first_seen_at, state,
+          observed_at)
+        VALUES (1, 7, 'agent/issue-1', 's', '2026-02-01T05:00:00.000Z', 'open', 'x');
+    `),
+  );
+  const db = openDb(f);
+  expect(maxVersion(db)).toBe(MIGRATIONS.length);
+  expect(
+    db
+      .prepare(
+        'SELECT pr_first_seen_at AS p, head_first_seen_at AS h FROM pull_requests WHERE work_item_id = 1',
+      )
+      .get(),
+  ).toEqual({ p: '2026-02-01T05:00:00.000Z', h: '2026-02-01T05:00:00.000Z' });
+  db.close();
+});

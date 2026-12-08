@@ -1987,6 +1987,16 @@ ALTER TABLE new_briefings RENAME TO briefings;
 CREATE UNIQUE INDEX briefings_open_subject ON briefings(zone_id, subject) WHERE state = 'open';
 `;
 
+/**
+ * v75 (#1038): the merge-stall clock needs when the PR itself was first seen, which
+ * `head_first_seen_at` (reset on every new head, the CI clock) is not. Existing rows start at their
+ * `head_first_seen_at`, the earliest time recorded for them.
+ */
+const V75_SQL = `
+ALTER TABLE pull_requests ADD COLUMN pr_first_seen_at TEXT;
+UPDATE pull_requests SET pr_first_seen_at = head_first_seen_at;
+`;
+
 export const MIGRATIONS: Migration[] = [
   { version: 1, sql: M0_SCHEMA_SQL },
   { version: 2, sql: V2_SQL },
@@ -2062,6 +2072,7 @@ export const MIGRATIONS: Migration[] = [
   { version: 72, sql: V72_SQL },
   { version: 73, sql: V73_SQL, foreignKeysOff: true },
   { version: 74, sql: V74_SQL, foreignKeysOff: true },
+  { version: 75, sql: V75_SQL },
 ];
 
 /**
