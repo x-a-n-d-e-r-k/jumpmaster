@@ -175,4 +175,53 @@ describe('the zone_stalled briefing', () => {
     for (const m of [60, 120]) await pass(at(m));
     expect(stalls()).toEqual([]);
   });
+
+  test('slots full of staged crew issues, one parked item, no promotion: never stalled', async () => {
+    w.db.prepare(`DELETE FROM crew_issues WHERE zone_id = 'main'`).run();
+    insertCrewIssue(w.db, {
+      zoneId: 'main',
+      source: 'crew-lead',
+      sourceRef: 'drop-1',
+      objective: 'o',
+      body: 'b',
+      priority: 'high',
+      createdAt: T0.toISOString(),
+      key: 's',
+      title: 'S',
+      number: null,
+      state: 'staged',
+      after: [],
+    });
+    for (const m of [60, 120]) await pass(at(m));
+    expect(stalls()).toEqual([]);
+  });
+
+  test('maxStaged 0, one parked item, no crew issues: never stalled', async () => {
+    w.db.prepare(`DELETE FROM crew_issues WHERE zone_id = 'main'`).run();
+    w.zone = { ...w.zone, crew: { ...w.zone.crew, maxStaged: 0 } };
+    for (const m of [60, 120]) await pass(at(m));
+    expect(stalls()).toEqual([]);
+  });
+
+  test('a noted stall interrupted for one pass is raised again only after a new 60 minutes', async () => {
+    await pass(at(60));
+    const b = stalls('open')[0];
+    ruleBriefing(w.db, b?.id ?? -1, 'noted', '', at(61));
+    insertDrop(w.db, {
+      id: 'doc-1',
+      dropZoneId: 'main',
+      workItemId: null,
+      role: 'doctor',
+      state: 'running',
+    });
+    await pass(at(70));
+    updateDrop(w.db, 'doc-1', { state: 'succeeded' });
+    await pass(at(71));
+    expect(stalls('open')).toEqual([]);
+    await pass(at(129));
+    expect(stalls('open')).toEqual([]);
+    await pass(at(130));
+    expect(stalls('open')).toHaveLength(1);
+    expect(stalls()).toHaveLength(2);
+  });
 });

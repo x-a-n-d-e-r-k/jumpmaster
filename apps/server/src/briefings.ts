@@ -366,14 +366,15 @@ export function refreshAnsweredBriefing(db: Db, id: number, sourceRef: string): 
 
 /**
  * The condition behind the subject's answered briefings is over (#1031): their `source_ref` is
- * cleared, so they no longer count as in force and a later occurrence is briefed afresh.
+ * cleared, so they no longer count as in force and a later occurrence is briefed afresh. Their
+ * `updated_at` becomes `now`, when it was found over (#1052).
  */
-export function endAnsweredBriefing(db: Db, zoneId: string, subject: string): void {
+export function endAnsweredBriefing(db: Db, zoneId: string, subject: string, now: Date): void {
   db.prepare(
-    `UPDATE briefings SET source_ref = NULL
+    `UPDATE briefings SET source_ref = NULL, updated_at = ?
        WHERE zone_id = ? AND subject = ? AND state IN ('ruled','dismissed')
          AND source_ref IS NOT NULL`,
-  ).run(zoneId, subject);
+  ).run(now.toISOString(), zoneId, subject);
 }
 
 export function withdrawBriefing(db: Db, zoneId: string, subject: string, now: Date): void {

@@ -580,7 +580,7 @@ function syncCiBacklogBriefing(
   const backlog = ciBacklog(entries, now, cfg);
   if (!backlog) {
     withdrawBriefing(db, zone.id, subject, now);
-    endAnsweredBriefing(db, zone.id, subject);
+    endAnsweredBriefing(db, zone.id, subject, now);
     return;
   }
   const b = ciBacklogBriefing(zone.id, backlog, cfg);
@@ -593,7 +593,8 @@ function syncCiBacklogBriefing(
  * The zone's one `zone_stalled` briefing (#1041): raised once the zone has stood still for an
  * hour with every crew slot held by a waiting promotion, kept (not raised again) while it lasts,
  * and withdrawn on the first pass that finds it over. A pass with a failed read does neither:
- * absence is not proof. Once Command notes it, it is not raised again while the same stall lasts.
+ * absence is not proof. Once Command notes it, it is not raised again while the same stall lasts;
+ * a pass that finds a noted stall over ends it, and a later stall is measured from that pass.
  */
 function syncZoneStallBriefing(db: Db, zone: DropZoneConfig, paused: boolean, now: Date): void {
   const facts = readZoneStallFacts(db, zone, paused);
@@ -609,7 +610,7 @@ function syncZoneStallBriefing(db: Db, zone: DropZoneConfig, paused: boolean, no
   const stall = zoneStall(facts, now);
   if (!stall) {
     withdrawBriefing(db, zone.id, subject, now);
-    endAnsweredBriefing(db, zone.id, subject);
+    endAnsweredBriefing(db, zone.id, subject, now);
     return;
   }
   const b = zoneStallBriefing(zone.id, stall);
