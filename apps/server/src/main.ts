@@ -22,6 +22,7 @@ import { createAppBrokers } from './forge/app-brokers.js';
 import { createAppTokenSource } from './forge/app-tokens.js';
 import { GitHubForge } from './forge/github.js';
 import { blockedUntil, hhmmUtc, noteSkipped } from './forge/github-budget.js';
+import { cacheStats, cacheStatsLine, sharedConditionalCache } from './forge/github-cache.js';
 import { createHeldDropTokens } from './forge/held-tokens.js';
 import { appRefusal } from './forge/installation-verifier.js';
 import { type ForgeKind, forgeKind } from './forge/kind.js';
@@ -431,6 +432,13 @@ export async function start(configPath?: string, env: NodeJS.ProcessEnv = proces
     });
   };
   let passRunning = false;
+  // The conditional-GET cache's hits and misses since the previous pass (issue #994).
+  let cachePrev = cacheStats(sharedConditionalCache);
+  const logCache = () => {
+    const { line, stats } = cacheStatsLine(sharedConditionalCache, cachePrev);
+    cachePrev = stats;
+    log(line);
+  };
   const guardedPass = async () => {
     if (passRunning) return;
     passRunning = true;
@@ -441,6 +449,7 @@ export async function start(configPath?: string, env: NodeJS.ProcessEnv = proces
     } catch (e) {
       log(`poll pass failed: ${errorMessage(e)}`);
     } finally {
+      logCache();
       passRunning = false;
     }
   };
