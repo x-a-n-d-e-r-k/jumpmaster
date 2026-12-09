@@ -2,7 +2,13 @@
 import type { GateResult, Verdict } from '@jumpmaster/protocol';
 import nock from 'nock';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'vitest';
-import { getWorkItem, insertVerdict, verdictsForItem } from '../db/repo.js';
+import {
+  getWorkItem,
+  insertOutbox,
+  insertVerdict,
+  type OutboxState,
+  verdictsForItem,
+} from '../db/repo.js';
 import { GitLabForge } from '../forge/gitlab.js';
 import { opKeys, opMarker } from '../outbox.js';
 import { promptVersions } from '../payloads.js';
@@ -111,6 +117,20 @@ function carried(itemId: number, fromId: string, fromHead: string, headSha: stri
   return id;
 }
 
+/** Record the `post_review` op of a verdict in `state` (`done`: its review is on the forge). */
+function reviewOp(itemId: number, id: string, headSha: string, state: OutboxState = 'done'): void {
+  insertOutbox(w.db, {
+    id: `op-${id}`,
+    opKey: opKeys.review(itemId, headSha, id),
+    kind: 'post_review',
+    workItemId: itemId,
+    zoneId: w.zone.id,
+    payloadJson: JSON.stringify({ pr: 1, event: 'APPROVE', commitId: headSha, body: '' }),
+    state,
+    createdAt: t.toISOString(),
+  });
+}
+
 const postedBody = (commitId: string): string | undefined =>
   w.f.state.reviews.find((r) => r.commitId === commitId)?.body;
 const withMarker = (body: string, opKey: string) => `${body.trimEnd()}\n\n${opMarker(opKey)}`;
@@ -119,6 +139,7 @@ describe('postReview of a kept approval (GitHub)', () => {
   test('a carried approval with 2 findings posts exactly the two lines', async () => {
     const id = w.prItem(1, B);
     verdict(id, 'rev-1', A, { summary: 'looks fine', findings: twoFindings }, [redGate]);
+    reviewOp(id, 'rev-1', A);
     const cid = carried(id, 'rev-1', A, B);
     await pass();
     expect(postedBody(B)).toBe(
@@ -130,6 +151,7 @@ describe('postReview of a kept approval (GitHub)', () => {
   test('a carried approval of a no-findings review posts line 1 only', async () => {
     const id = w.prItem(1, B);
     verdict(id, 'rev-1', A);
+    reviewOp(id, 'rev-1', A);
     const cid = carried(id, 'rev-1', A, B);
     await pass();
     expect(postedBody(B)).toBe(withMarker(LINE1('aaaaaaa'), opKeys.review(id, B, cid)));
@@ -138,6 +160,7 @@ describe('postReview of a kept approval (GitHub)', () => {
   test('a two-step carry names the original head and its findings, not the middle one', async () => {
     const id = w.prItem(1, C);
     verdict(id, 'rev-1', A, { findings: twoFindings });
+    reviewOp(id, 'rev-1', A);
     const mid = carried(id, 'rev-1', A, B);
     // The middle row differs from the original, so reading it instead would show.
     w.db.prepare('UPDATE verdicts SET findings_json = ? WHERE id = ?').run('[]', mid);
@@ -147,6 +170,79 @@ describe('postReview of a kept approval (GitHub)', () => {
     expect(body).toBe(withMarker(`${LINE1('aaaaaaa')}\n${LINE2(2)}`, opKeys.review(id, C, cid)));
     // The op key in the marker names every head of the chain; the note itself names only aaaaaaa.
     expect(body?.split('<!--')[0]).not.toContain('bbbbbbb');
+  });
+
+  test('a carried approval whose original review was never posted posts the full review', async () => {
+    const id = w.prItem(1, B);
+    verdict(id, 'rev-1', A, { summary: 'looks fine', findings: twoFindings }, [redGate]);
+    const cid = carried(id, 'rev-1', A, B);
+    // No review of A exists on the forge and no post_review op is recorded for it.
+    expect(w.f.state.reviews.filter((r) => r.commitId === A)).toHaveLength(0);
+    await pass();
+    const body = postedBody(B);
+    expect(body).not.toContain('see it above');
+    const v = verdictsForItem(w.db, id).find((x) => x.id === cid);
+    expect(body).toBe(
+      withMarker(
+        renderReviewBody(
+          { decision: 'approve', summary: v?.summary ?? '', findings: twoFindings },
+          [redGate],
+          [],
+        ),
+        opKeys.review(id, B, cid),
+      ),
+    );
+  });
+
+  test.each(['failed', 'pending'] as const)(
+    'a carried approval whose original op is %s posts the full review',
+    async (state) => {
+      const id = w.prItem(1, B);
+      verdict(id, 'rev-1', A, { summary: 'looks fine', findings: twoFindings }, [redGate]);
+      reviewOp(id, 'rev-1', A, state);
+      const cid = carried(id, 'rev-1', A, B);
+      const v = verdictsForItem(w.db, id).find((x) => x.id === cid);
+      if (!v) throw new Error('no carried row');
+      const item = getWorkItem(w.db, id);
+      if (!item) throw new Error('no item');
+      const s = { item, pr: { number: 1, headSha: B }, verdictsOnHead: [v] } as unknown as Snapshot;
+      await postReview(w.db, w.forges, s, cid, [], t);
+      const body = postedBody(B);
+      expect(body).not.toContain('Approval kept');
+      expect(body).toBe(
+        withMarker(
+          renderReviewBody(
+            { decision: 'approve', summary: v.summary, findings: twoFindings },
+            [redGate],
+            [],
+          ),
+          opKeys.review(id, B, cid),
+        ),
+      );
+    },
+  );
+
+  test('a two-step carry checks the original op, not the middle one', async () => {
+    const id = w.prItem(1, C);
+    verdict(id, 'rev-1', A, { findings: twoFindings });
+    const mid = carried(id, 'rev-1', A, B);
+    // Only the middle review is posted: the original never reached the forge.
+    reviewOp(id, mid, B);
+    const cid = carried(id, mid, B, C);
+    await pass();
+    const body = postedBody(C);
+    expect(body).not.toContain('Approval kept');
+    const v = verdictsForItem(w.db, id).find((x) => x.id === cid);
+    expect(body).toBe(
+      withMarker(
+        renderReviewBody(
+          { decision: 'approve', summary: v?.summary ?? '', findings: twoFindings },
+          [],
+          [],
+        ),
+        opKeys.review(id, C, cid),
+      ),
+    );
   });
 
   test('a fresh verdict posts the body renderReviewBody gives for it', async () => {
@@ -193,6 +289,7 @@ describe('postReview of a kept approval (GitHub)', () => {
   test('the carried row still holds the full summary, findings and gates after the post', async () => {
     const id = w.prItem(1, B);
     verdict(id, 'rev-1', A, { summary: 'looks fine', findings: twoFindings }, [redGate]);
+    reviewOp(id, 'rev-1', A);
     const cid = carried(id, 'rev-1', A, B);
     const before = verdictsForItem(w.db, id).find((v) => v.id === cid);
     await pass();
@@ -207,6 +304,7 @@ describe('postReview of a kept approval (GitHub)', () => {
   test('a kept approval posts once under its op key, read back on the next pass', async () => {
     const id = w.prItem(1, B);
     verdict(id, 'rev-1', A);
+    reviewOp(id, 'rev-1', A);
     const cid = carried(id, 'rev-1', A, B);
     await pass();
     await pass();
@@ -237,6 +335,7 @@ describe('postReview of a kept approval (GitLab)', () => {
 
     const id = w.prItem(1, head);
     verdict(id, 'rev-1', A, { findings: twoFindings });
+    reviewOp(id, 'rev-1', A);
     const cid = carried(id, 'rev-1', A, head);
     const v = verdictsForItem(w.db, id).find((x) => x.id === cid);
     const item = getWorkItem(w.db, id);
