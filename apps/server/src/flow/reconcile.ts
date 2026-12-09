@@ -459,14 +459,19 @@ async function updateBranch(
 
 /**
  * The body posted for a verdict: a kept approval (#1040) is a short note naming the original
- * reviewed head and its findings count, read from the original row; anything else, or a kept
- * approval whose original row is gone, is the full rendered review.
+ * reviewed head and its findings count, read from the original row, but only while the original
+ * review is known to be on the forge (its `post_review` op is `done`, #1050); anything else, or a
+ * kept approval whose original row is gone or whose original review was never posted, is the full
+ * rendered review.
  */
 function reviewBody(db: Db, itemId: number, v: VerdictRow, secrets: string[]): string {
   if (v.decision === 'approve' && isCarriedVerdictId(v.id)) {
     const originalId = originalVerdictId(v.id);
     const original = verdictsForItem(db, itemId).find((x) => x.id === originalId);
-    if (original) {
+    const posted =
+      original &&
+      getOutbox(db, opKeys.review(itemId, original.headSha, original.id))?.state === 'done';
+    if (original && posted) {
       const findings = (JSON.parse(original.findingsJson) as Verdict['findings']).length;
       return renderKeptApprovalBody(original.headSha, findings, secrets);
     }
