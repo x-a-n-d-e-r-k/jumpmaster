@@ -126,6 +126,32 @@ const statusOf = (err: unknown): number | undefined =>
 
 const RATE_LIMIT_HEADER = /^x-ratelimit-/i;
 
+/** Headers a 304 carries that are current, so they replace the stored answer's. */
+const FRESH_HEADER = (name: string): boolean =>
+  RATE_LIMIT_HEADER.test(name) || name.toLowerCase() === 'link';
+
+/**
+ * Whether `data` is a page of a list, judged the way Octokit's paginator judges it: a bare array,
+ * or an object that wraps one (`{ total_count, check_runs }`, `{ total_count, jobs }`) and is not
+ * a resource of its own (no `url`). A single resource (a pull, a repository) is neither.
+ */
+function isListPage(data: unknown): boolean {
+  if (Array.isArray(data)) return true;
+  if (data === null || typeof data !== 'object') return false;
+  return ('total_count' in data || 'total_commits' in data) && !('url' in data);
+}
+
+const hasNextPage = (headers: Record<string, unknown>): boolean =>
+  /rel="next"/.test(header(headers, 'link') ?? '');
+
+/**
+ * A list page with no `rel="next"` may be the end of a list, and GitHub's validator follows the
+ * page's body, not its `Link` header: once a full last page gains a successor, a 304 for it would
+ * replay the stored "no next page" and end pagination early. Such a page is never stored, so it is
+ * always asked for without a validator.
+ */
+const mayEndList = (res: Response): boolean => isListPage(res.data) && !hasNextPage(res.headers);
+
 /**
  * The wrapper for Octokit's `hook.wrap('request', …)`. `credentialKey` names the request's
  * credential as a SHA-256 (never the credential); it is handed the request's headers, so a
@@ -159,7 +185,7 @@ export function conditionalRequestHook(
       cache.misses += 1;
       const etag = header(res.headers, 'etag');
       const lastModified = header(res.headers, 'last-modified');
-      if (res.status === 200 && (etag || lastModified))
+      if (res.status === 200 && (etag || lastModified) && !mayEndList(res))
         store(cache, key, {
           etag,
           lastModified,
@@ -200,11 +226,16 @@ export function conditionalRequestHook(
       }
       cache.hits += 1;
       touch(cache, key, held);
-      // The 304's own rate-limit headers are current; the rest are the cached answer's.
+      // The 304's own rate-limit and pagination headers are current; the rest are the cached
+      // answer's. A stored header is dropped in favour of the 304's whatever their case.
       const fresh = (err as { response?: { headers?: Record<string, unknown> } }).response?.headers;
       const headers = { ...held.response.headers };
       for (const [k, v] of Object.entries(fresh ?? {}))
-        if (RATE_LIMIT_HEADER.test(k)) headers[k] = v;
+        if (FRESH_HEADER(k)) {
+          for (const old of Object.keys(headers))
+            if (old.toLowerCase() === k.toLowerCase()) delete headers[old];
+          headers[k] = v;
+        }
       return {
         status: 200,
         url: held.response.url,
