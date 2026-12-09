@@ -1,10 +1,11 @@
 /**
  * Conditional GETs for the GitHub forge (issue #994). GitHub doesn't count a request answered
- * `304 Not Modified` against the REST rate limit, so every REST GET carries the validator of its
- * last 200 (`if-none-match`, or `if-modified-since`), and a 304 is answered from the cache as the
- * 200 it stands for. One cache per process, its entries partitioned by credential key: a
- * SHA-256 of the credential, never the credential, so one identity's reads are never served to
- * another.
+ * `304 Not Modified` against the REST rate limit, so a REST GET carries the validator of its last
+ * 200 (`if-none-match`, or `if-modified-since`), and a 304 is answered from the cache as the 200 it
+ * stands for. The exception is a list page without `rel="next"` (see `mayEndList`): it is never
+ * stored, so it is always requested without a validator. One cache per process, its entries
+ * partitioned by credential key: a SHA-256 of the credential, never the credential, so one
+ * identity's reads are never served to another.
  */
 
 import { Octokit } from '@octokit/rest';
@@ -149,6 +150,11 @@ const hasNextPage = (headers: Record<string, unknown>): boolean =>
  * page's body, not its `Link` header: once a full last page gains a successor, a 304 for it would
  * replay the stored "no next page" and end pagination early. Such a page is never stored, so it is
  * always asked for without a validator.
+ *
+ * This excludes every list page without `rel="next"`, short last pages included, so every
+ * single-page list read is unconditional. Only a full last page is at risk, but the cache cannot
+ * tell a full one from a short one reliably across endpoints: some cap or ignore `per_page`, and
+ * their default page sizes differ, so a page shorter than the requested `per_page` may be full.
  */
 const mayEndList = (res: Response): boolean => isListPage(res.data) && !hasNextPage(res.headers);
 

@@ -116,12 +116,22 @@ describe('conditional GETs through a real Octokit', () => {
 
   test('the query string is part of the key', async () => {
     const cache = createConditionalCache();
-    const { fetch, sent } = fakeFetch(etagServer('"abc"', []));
+    // A page with `rel="next"` is stored (a page without one never is), so keying is observable.
+    const next = '<https://api.github.com/repos/o/r/issues?page=2>; rel="next"';
+    const { fetch, sent } = fakeFetch((s) =>
+      s.headers['if-none-match'] === '"abc"'
+        ? { status: 304, headers: { link: next } }
+        : { status: 200, headers: { etag: '"abc"', link: next }, body: [{ number: 1 }] },
+    );
     const o = client(cache, fetch);
     await o.rest.issues.listForRepo({ owner: 'o', repo: 'r', labels: 'a' });
+    expect(cacheStats(cache).entries).toBe(1);
     await o.rest.issues.listForRepo({ owner: 'o', repo: 'r', labels: 'b' });
     expect(sent[1]?.url).toContain('labels=b');
     expect(sent[1]?.headers['if-none-match']).toBeUndefined();
+    await o.rest.issues.listForRepo({ owner: 'o', repo: 'r', labels: 'a' });
+    expect(sent[2]?.url).toContain('labels=a');
+    expect(sent[2]?.headers['if-none-match']).toBe('"abc"');
   });
 });
 
