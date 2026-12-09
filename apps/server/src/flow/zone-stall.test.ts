@@ -98,6 +98,10 @@ describe('zoneStall', () => {
     expect(zoneStall(stalled({ activeDropRoles: ['refute', 'crew-lead'] }), at(60))).not.toBeNull();
   });
 
+  test('full slots with no waiting promotion: never a stall', () => {
+    expect(zoneStall(stalled({ promotions: [] }), at(600))).toBeNull();
+  });
+
   test('nothing to measure from is not a stall', () => {
     expect(zoneStall(stalled({ items: [], pendingUpdatedAt: [] }), at(600))).toBeNull();
   });

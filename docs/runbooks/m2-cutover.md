@@ -215,10 +215,14 @@ implement drop is queued. Near the usage limit only finishing work and doctor dr
   without `after` goes ahead, and a parked issue takes no `maxConcurrentImplement` place (an
   `after` naming it still waits for it to merge; retried, it counts again). When the zone is not
   paused, no drop runs but a crew lead's or a refute's, every item is done or parked, no crew slot
-  is free and every promotion waits, for 60 minutes since the newest change to an item or pending
-  crew issue, a pass raises one `zone_stalled` briefing naming each waiting promotion and what it
-  waits on (a parked target with its open briefing's number). It is withdrawn on the first pass
-  the zone is no longer stalled; it changes nothing else.
+  is free and there is at least one promotion and every promotion waits, for 60 minutes since the
+  newest change to an item or pending crew issue, a pass raises one `zone_stalled` briefing naming
+  each waiting promotion and what it waits on (a parked target with its open briefing's number).
+  Slots held only by crew issues that are not promotions (say `staged` ones awaiting a ruling), or
+  `maxStaged: 0`, are never a stall. It is withdrawn on the first pass the zone is no longer
+  stalled; it changes nothing else. Once noted, it is not raised again while the same stall lasts;
+  the first pass that finds a noted stall over ends it, and a later stall is measured afresh from
+  that pass, as after a withdrawal.
 - **Shared CI failure:** when 3 or more open PRs fail the same GitHub Actions check at the same
   annotated file and line set, a pass raises one `shared_failure` briefing per such signature
   naming the check, the locations and the PRs: the cause is likely on the default branch or in

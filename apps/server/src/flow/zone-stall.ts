@@ -41,7 +41,10 @@ export type ZoneStallFacts = {
   promotions: StallPromotion[] | null;
   /** `updated_at` of the zone's pending crew issues (`PENDING` states). */
   pendingUpdatedAt: string[] | null;
-  /** When the last stall briefing was withdrawn: a new stall is measured from no earlier. */
+  /**
+   * When the last stall briefing was withdrawn, or found over once noted: a new stall is measured
+   * from no earlier.
+   */
   notBefore: string | null;
 };
 
@@ -66,7 +69,7 @@ export function stallLine(p: StallPromotion): string {
 /**
  * Whether the zone has stood still for `STALL_MINUTES` (#1041): not paused; no drop queued or
  * running but a crew lead's or a refute's; every work item done or parked; no free crew slot; and
- * every promotion waiting. Measured from the newest `updated_at` among the non-done items and the
+ * at least one promotion, every one waiting. Measured from the newest `updated_at` among the non-done items and the
  * pending crew issues (and no earlier than `notBefore`). Null when any of it does not hold, or a
  * read failed. Reads nothing itself.
  */
@@ -78,7 +81,7 @@ export function zoneStall(facts: ZoneStallFacts, now: Date): ZoneStall | null {
   if (activeDropRoles.some((r) => !IDLE_ROLES.includes(r))) return null;
   if (items.some((i) => i.state !== 'done' && i.state !== 'parked')) return null;
   if (freeSlots !== 0) return null;
-  if (promotions.some((p) => p.wait === null)) return null;
+  if (promotions.length === 0 || promotions.some((p) => p.wait === null)) return null;
   const stamps = [
     ...items.filter((i) => i.state !== 'done').map((i) => i.updatedAt),
     ...pendingUpdatedAt,
@@ -190,7 +193,9 @@ export function readZoneStallFacts(db: Db, zone: DropZoneConfig, paused: boolean
           db
             .prepare(
               `SELECT updated_at AS at FROM briefings WHERE zone_id = ? AND subject = ?
-                 AND state = 'withdrawn' ORDER BY id DESC LIMIT 1`,
+                 AND (state = 'withdrawn'
+                   OR (state IN ('ruled','dismissed') AND source_ref IS NULL))
+                 ORDER BY id DESC LIMIT 1`,
             )
             .get(zone.id, zoneStallSubject(zone.id)) as { at: string } | undefined
         )?.at ?? null,
