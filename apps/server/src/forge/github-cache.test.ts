@@ -26,10 +26,13 @@ function fakeFetch(reply: (sent: Sent, n: number) => Reply) {
     sent.push(s);
     const r = reply(s, sent.length);
     const body = r.status === 304 || r.body === undefined ? null : JSON.stringify(r.body);
-    return new Response(body, {
+    const res = new Response(body, {
       status: r.status,
       headers: { ...(body ? { 'content-type': 'application/json' } : {}), ...r.headers },
     });
+    // A real fetch's response knows its URL; Octokit's paginator reads it for wrapped lists.
+    Object.defineProperty(res, 'url', { value: s.url });
+    return res;
   };
   return { fetch, sent };
 }
@@ -289,7 +292,7 @@ describe('least-recently-used eviction', () => {
 });
 
 describe('pagination', () => {
-  test('each page is cached under its own URL and both come back from 304s', async () => {
+  test('a non-final page is cached under its own URL and comes back from a 304', async () => {
     const cache = createConditionalCache();
     const { fetch, sent } = fakeFetch((s) => {
       const page2 = s.url.includes('page=2');
@@ -309,11 +312,170 @@ describe('pagination', () => {
     const o = client(cache, fetch);
     const read = () => o.paginate(o.rest.pulls.list, { owner: 'o', repo: 'r', per_page: 1 });
     expect((await read()).map((p) => p.number)).toEqual([1, 2]);
-    expect(cacheStats(cache)).toEqual({ hits: 0, misses: 2, entries: 2 });
+    expect(cacheStats(cache)).toEqual({ hits: 0, misses: 2, entries: 1 });
     expect((await read()).map((p) => p.number)).toEqual([1, 2]);
-    expect(sent.slice(2).map((s) => s.headers['if-none-match'])).toEqual(['"p1"', '"p2"']);
-    expect(cacheStats(cache)).toEqual({ hits: 2, misses: 2, entries: 2 });
+    // The final page (no rel="next") is never stored, so it is asked for unconditionally.
+    expect(sent.slice(2).map((s) => s.headers['if-none-match'])).toEqual(['"p1"', undefined]);
+    expect(cacheStats(cache)).toEqual({ hits: 1, misses: 3, entries: 1 });
   });
+
+  /** Page 1 holds one item and never changes; once `grown`, it links to page 2. */
+  function growingServer(
+    page1Body: unknown,
+    page2Body: unknown,
+    state: { grown: boolean; linkOn304?: boolean },
+    path: string,
+  ) {
+    const next = `<https://api.github.com${path}?per_page=1&page=2>; rel="next"`;
+    return fakeFetch((s) => {
+      if (s.url.includes('page=2'))
+        return { status: 200, headers: { etag: '"p2"' }, body: page2Body };
+      if (s.headers['if-none-match'] === '"p1"')
+        return { status: 304, headers: state.linkOn304 && state.grown ? { link: next } : {} };
+      return {
+        status: 200,
+        headers: { etag: '"p1"', ...(state.grown ? { link: next } : {}) },
+        body: page1Body,
+      };
+    });
+  }
+
+  test('a list that grows past a full last page is read to its new end', async () => {
+    const cache = createConditionalCache();
+    const state = { grown: false };
+    const { fetch } = growingServer(
+      [{ number: 1 }],
+      [{ number: 2 }],
+      state,
+      '/repos/o/r/issues/1/comments',
+    );
+    const o = client(cache, fetch);
+    const read = () =>
+      o.paginate(o.rest.issues.listComments, {
+        owner: 'o',
+        repo: 'r',
+        issue_number: 1,
+        per_page: 1,
+      });
+    expect((await read()).length).toBe(1);
+    state.grown = true;
+    expect((await read()).length).toBe(2);
+  });
+
+  test('a link header on a 304 is used over the stored one', async () => {
+    const cache = createConditionalCache();
+    // Page 1 is stored with rel="next" to a page 2 that is the end; the 304's link wins.
+    const { fetch, sent } = fakeFetch((s) => {
+      if (s.url.includes('page=3'))
+        return { status: 200, headers: { etag: '"p3"' }, body: [{ number: 3 }] };
+      if (s.url.includes('page=2'))
+        return { status: 200, headers: { etag: '"p2"' }, body: [{ number: 2 }] };
+      if (s.headers['if-none-match'] === '"p1"')
+        return {
+          status: 304,
+          headers: {
+            link: '<https://api.github.com/repos/o/r/pulls?per_page=1&page=3>; rel="next"',
+          },
+        };
+      return {
+        status: 200,
+        headers: {
+          etag: '"p1"',
+          link: '<https://api.github.com/repos/o/r/pulls?per_page=1&page=2>; rel="next"',
+        },
+        body: [{ number: 1 }],
+      };
+    });
+    const o = client(cache, fetch);
+    const read = () => o.paginate(o.rest.pulls.list, { owner: 'o', repo: 'r', per_page: 1 });
+    expect((await read()).map((p) => p.number)).toEqual([1, 2]);
+    expect((await read()).map((p) => p.number)).toEqual([1, 3]);
+    expect(sent[2]?.headers['if-none-match']).toBe('"p1"');
+  });
+
+  test('a grown list is read to its end when the 304 carries rel="next"', async () => {
+    const cache = createConditionalCache();
+    const state = { grown: false, linkOn304: true };
+    const { fetch } = growingServer([{ number: 1 }], [{ number: 2 }], state, '/repos/o/r/pulls');
+    const o = client(cache, fetch);
+    const read = () => o.paginate(o.rest.pulls.list, { owner: 'o', repo: 'r', per_page: 1 });
+    expect((await read()).map((p) => p.number)).toEqual([1]);
+    state.grown = true;
+    expect((await read()).map((p) => p.number)).toEqual([1, 2]);
+    // And once page 1 carries rel="next", a 304 for it (with its link) still reaches page 2.
+    expect((await read()).map((p) => p.number)).toEqual([1, 2]);
+    expect(cacheStats(cache).hits).toBe(1);
+  });
+
+  test('a wrapped list (check runs) that grows past a full last page comes back complete', async () => {
+    const cache = createConditionalCache();
+    const state = { grown: false };
+    const { fetch, sent } = growingServer(
+      { total_count: 1, check_runs: [{ id: 1 }] },
+      { total_count: 2, check_runs: [{ id: 2 }] },
+      state,
+      '/repos/o/r/commits/abc/check-runs',
+    );
+    const o = client(cache, fetch);
+    const read = () =>
+      o.paginate(o.rest.checks.listForRef, { owner: 'o', repo: 'r', ref: 'abc', per_page: 1 });
+    expect((await read()).map((c) => c.id)).toEqual([1]);
+    state.grown = true;
+    expect((await read()).map((c) => c.id)).toEqual([1, 2]);
+    expect(sent[1]?.headers['if-none-match']).toBeUndefined();
+  });
+
+  test('a single-resource GET with no link header is still answered from a 304', async () => {
+    const cache = createConditionalCache();
+    const { fetch, sent } = fakeFetch(etagServer('"pr"', { number: 5 }));
+    const o = client(cache, fetch);
+    await o.rest.pulls.get(pull);
+    await o.rest.pulls.get(pull);
+    expect(sent[1]?.headers['if-none-match']).toBe('"pr"');
+    expect(cacheStats(cache)).toEqual({ hits: 1, misses: 1, entries: 1 });
+  });
+
+  test.each([
+    ['a string token', () => 'tok-s'],
+    ['a TokenProvider', () => staticTokenProvider('tok-p')],
+  ])(
+    'through a forge built with %s, a grown comment and review list comes back complete',
+    async (_n, token) => {
+      const cache = createConditionalCache();
+      const full = Array.from({ length: 100 }, (_, i) => ({
+        id: i + 1,
+        user: { login: 'u', type: 'User' },
+        body: `c${i + 1}`,
+        state: 'COMMENTED',
+        created_at: '',
+        updated_at: '',
+      }));
+      let grown = false;
+      const { fetch } = fakeFetch((s) => {
+        if (s.url.includes('page=2'))
+          return { status: 200, headers: { etag: '"p2"' }, body: [{ ...full[0], id: 101 }] };
+        if (s.headers['if-none-match'] === '"p1"') return { status: 304 };
+        const path = new URL(s.url).pathname;
+        return {
+          status: 200,
+          headers: {
+            etag: '"p1"',
+            ...(grown
+              ? { link: `<https://api.github.com${path}?per_page=100&page=2>; rel="next"` }
+              : {}),
+          },
+          body: full,
+        };
+      });
+      vi.stubGlobal('fetch', fetch);
+      const forge = new GitHubForge('o', 'r', token(), { conditionalCache: cache });
+      expect(await forge.listIssueComments(1)).toHaveLength(100);
+      expect(await forge.listReviews(1)).toHaveLength(100);
+      grown = true;
+      expect(await forge.listIssueComments(1)).toHaveLength(101);
+      expect(await forge.listReviews(1)).toHaveLength(101);
+    },
+  );
 });
 
 describe('GitHubForge installs the hook in both auth modes (D5)', () => {
