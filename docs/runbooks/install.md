@@ -123,7 +123,7 @@ cosign_docker() {
   docker run --rm -w /w \
     -v "$PWD/SHA256SUMS:/w/SHA256SUMS:ro" \
     -v "$PWD/SHA256SUMS.sigstore.json:/w/SHA256SUMS.sigstore.json:ro" \
-    ghcr.io/sigstore/cosign/cosign:v3.1.4@sha256:0f06154836d2de34f887a5c273506d52ca43edaa1d9e53e6510fa78a48f69c2d "$@"
+    ghcr.io/sigstore/cosign/cosign:v3.1.6@sha256:7d08ec40d6f6fd9ced81a498c367ee6d4dd90d73218f58a791f78661bdbef769 "$@"
 }
 ```
 

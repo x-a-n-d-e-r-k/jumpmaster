@@ -1,6 +1,6 @@
-// CLAIM = PROOF (issue #167): the stick's layout verification, run with the REAL cosign v3.1.4 on
+// CLAIM = PROOF (issue #167): the stick's layout verification, run with the REAL cosign v3.1.6 on
 // the real v0.4.0-rc.2 signature (fixtures/rc2-stick) and the trusted root the images ship
-// (images/sigstore/trusted_root.json). Set COSIGN_BIN to a cosign v3.1.4 binary to run it (the CI
+// (images/sigstore/trusted_root.json). Set COSIGN_BIN to a cosign v3.1.6 binary to run it (the CI
 // images job runs it inside the stick image, with COSIGN_BIN=/usr/local/bin/cosign); without one
 // it is skipped by name. cosign's HTTPS goes to a dead proxy and its HOME and TUF_ROOT are empty, so a
 // pass proves the check needs nothing but the pinned root.

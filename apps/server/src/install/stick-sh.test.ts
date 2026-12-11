@@ -1,7 +1,7 @@
 // The stick installer (issue #138), run with `sh` against stubbed uname, id, docker, curl and
 // cosign on a PATH of its own, and the cloud-init snippet. The image download is a layout built
 // like the server's around the real rc.2 signature (apps/stick/src/fixtures/rc2-stick); cosign is
-// a fake that checks its exact arguments, or the real cosign v3.1.4 when COSIGN_BIN is set (issue
+// a fake that checks its exact arguments, or the real cosign v3.1.6 when COSIGN_BIN is set (issue
 // #167). The rc.2 fixtures lack the platform blobs, so tests that load use a synthetic signed
 // image laid out the same way (issue #168); the signature parity tests use the rc.2 index.
 import { spawnSync } from 'node:child_process';
@@ -54,7 +54,7 @@ const DIGEST = IMAGE.digest;
 const REPO = RC2_REPOSITORY;
 const STICK_NAME = 'ghcr.io/x-a-n-d-e-r-k/jumpmaster-stick';
 const STICK_REF = `${STICK_NAME}@${DIGEST}`;
-/** The real cosign v3.1.4, when the environment has one (CLAIM = PROOF). */
+/** The real cosign v3.1.6, when the environment has one (CLAIM = PROOF). */
 const COSIGN_BIN = process.env.COSIGN_BIN ?? '';
 const fileSha = (path: string) => createHash('sha256').update(readFileSync(path)).digest('hex');
 const ROOT_SHA = fileSha(PINNED_ROOT);

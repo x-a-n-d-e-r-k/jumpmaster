@@ -4,7 +4,7 @@
 # JM_STATE_DIR=/state (the enrollment, the Sigstore TUF root and the verify cache).
 # It runs the signed image policy: images only by digest, each pinned or verified with cosign.
 
-# cosign v3.1.4 (released 2026-10-20), from Sigstore's own image pinned by digest. A named stage,
+# cosign v3.1.6 (released 2026-11-25), from Sigstore's own image pinned by digest. A named stage,
 # so Dependabot bumps the digest; the binary is also checked against its SHA-256 below.
 FROM ghcr.io/sigstore/cosign/cosign:v3.1.6@sha256:7d08ec40d6f6fd9ced81a498c367ee6d4dd90d73218f58a791f78661bdbef769 AS cosign
 
@@ -53,15 +53,15 @@ ARG TARGETARCH
 # signed policy unless `cosign version` reports the same version (apps/stick/src/verify.ts).
 RUN set -eu; \
     case "$TARGETARCH" in \
-      amd64) sum=be06b2d8da722330fa78fd7cd858a74b589b20ab314a7d901e8cefcf387c965d ;; \
-      arm64) sum=4ec67587bcf621c50f5309c7301b16033cd0b1b8ce3a3bf0ce945ff61cf0dacb ;; \
+      amd64) sum=392924f2eac5f3686fadb6f687bfef2d4322abaa3b5a0fa2c3b2fdbbb2dfb7f7 ;; \
+      arm64) sum=47703aa81e3bbdb85a10c90345b183edce7a8cb087f2d362c336a77919d17a96 ;; \
       *) echo "unsupported TARGETARCH $TARGETARCH" >&2; exit 1 ;; \
     esac; \
     echo "${sum}  /usr/local/bin/cosign" | sha256sum -c -; \
     chown root:root /usr/local/bin/cosign; \
     chmod 0755 /usr/local/bin/cosign; \
     cosign version --json > /tmp/cosign-version.json; \
-    node -e "const v = JSON.parse(require('fs').readFileSync('/tmp/cosign-version.json', 'utf8')); if (v.gitVersion !== 'v3.1.4') throw new Error('cosign ' + v.gitVersion)"; \
+    node -e "const v = JSON.parse(require('fs').readFileSync('/tmp/cosign-version.json', 'utf8')); if (v.gitVersion !== 'v3.1.6') throw new Error('cosign ' + v.gitVersion)"; \
     rm /tmp/cosign-version.json
 # Sigstore's public-good trusted root, pinned (issue #167): an image the server sends is verified
 # against it alone, offline, so a stick fetching from its server needs no Sigstore access.
