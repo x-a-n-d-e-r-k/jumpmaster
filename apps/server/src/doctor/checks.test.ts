@@ -4989,12 +4989,17 @@ describe('forge.branch-rules on a two-bot GitLab zone (issue #803, ruling 120)',
     protect?: boolean;
     protectedBranchesStatus?: 403 | 500;
     requireBranchProtection?: boolean;
+    /** Answers the author's (or reviewer's) `GET /protected_branches` in place of the fake. */
+    authorRules?: () => Response;
+    reviewerRules?: () => Response;
+    /** The zone's gitlab.caCert. */
+    caCert?: string;
   }) {
     const w = world({
       zone: {
         repo: PATH,
         forge: 'gitlab',
-        gitlab: { baseUrl: GL },
+        gitlab: { baseUrl: GL, ...(o.caCert ? { caCert: o.caCert } : {}) },
         ...(o.starter ? { identity: 'starter' as const } : {}),
         ...(o.requireBranchProtection === false ? { requireBranchProtection: false } : {}),
       },
@@ -5028,9 +5033,18 @@ describe('forge.branch-rules on a two-bot GitLab zone (issue #803, ruling 120)',
       });
     gl.setTier(o.tier ?? 'premium');
     if (o.protectedBranchesStatus) gl.setProtectedBranchesStatus(o.protectedBranchesStatus);
+    const rulesStub = (answer: (() => Response) | undefined) =>
+      answer
+        ? {
+            fetch: (async (url: string | URL | Request, init?: RequestInit) =>
+              new URL(String(url)).pathname.endsWith('/protected_branches')
+                ? answer()
+                : fetch(url, init)) as typeof fetch,
+          }
+        : {};
     w.deps.forges = () => ({
-      author: new GitLabForge(GL, PATH, A_TOKEN),
-      reviewer: o.starter ? null : new GitLabForge(GL, PATH, R_TOKEN),
+      author: new GitLabForge(GL, PATH, A_TOKEN, rulesStub(o.authorRules)),
+      reviewer: o.starter ? null : new GitLabForge(GL, PATH, R_TOKEN, rulesStub(o.reviewerRules)),
     });
     const c = one(await zoneChecks(w.deps, w.zone, []), 'forge.branch-rules');
     const text = `${c.summary}\n${c.fix ?? ''}\n${JSON.stringify(c)}`;
@@ -5042,6 +5056,101 @@ describe('forge.branch-rules on a two-bot GitLab zone (issue #803, ruling 120)',
       expect(said).not.toContain(word);
     return { ...c, zone: w.zone.id };
   }
+
+  describe('a branch-rules read that fails TLS (issue #1024)', () => {
+    // A fetch failure as undici gives it when the GitLab host's certificate is not trusted.
+    const untrusted = (): Response => {
+      throw new TypeError('fetch failed', {
+        cause: Object.assign(new Error('self-signed certificate in certificate chain'), {
+          code: 'SELF_SIGNED_CERT_IN_CHAIN',
+        }),
+      });
+    };
+    const refused = (): Response => {
+      throw new TypeError('fetch failed', {
+        cause: Object.assign(new Error('connect ECONNREFUSED 10.0.0.1:443'), {
+          code: 'ECONNREFUSED',
+        }),
+      });
+    };
+    const CA_PEM = '-----BEGIN CERTIFICATE-----\nQ0FDQUNBQ0FDQUNB\n-----END CERTIFICATE-----\n';
+    const CERT = "the server does not trust the certificate of the zone's GitLab host";
+    const clean = (c: object) => {
+      const text = JSON.stringify(c);
+      for (const t of [
+        'self-signed',
+        'SELF_SIGNED',
+        'BEGIN CERTIFICATE',
+        'Q0FDQUNB',
+        'fetch failed',
+      ])
+        expect(text).not.toContain(t);
+    };
+
+    test("the author's read: the certificate wording and the ctl gitlab.caCert hint", async () => {
+      const c = await branchRules({ authorRules: untrusted });
+      expect(c.status).toBe('warn');
+      expect(c.summary).toContain(CERT);
+      expect(c.summary).toContain(GL);
+      expect(c.summary).toContain('the author token');
+      expect(c.summary).toContain('main');
+      expect(c.fix).toContain(`jumpmaster ctl zones set ${c.zone} gitlab.caCert=<json>`);
+      expect(c.fix).not.toContain('Check the server can reach');
+      expect(c.summary).not.toContain('rate-limited');
+      clean(c);
+    });
+
+    test("the author's read with gitlab.caCert set: the stored certificate does not verify the host", async () => {
+      const c = await branchRules({ authorRules: untrusted, caCert: CA_PEM });
+      expect(c.status).toBe('warn');
+      expect(c.summary).toContain(CERT);
+      expect(c.fix).toContain('stored');
+      expect(c.fix).toContain('does not verify');
+      expect(c.fix).toContain('gitlab.caCert');
+      expect(c.fix).not.toContain('ctl zones set');
+      expect(c.fix).not.toContain('Check the server can reach');
+      clean(c);
+    });
+
+    test("the reviewer's read in two-bot mode, without and with gitlab.caCert", async () => {
+      const c = await branchRules({ reviewerRules: untrusted });
+      expect(c.status).toBe('warn');
+      expect(c.summary).toContain(CERT);
+      expect(c.summary).toContain('the reviewer token');
+      expect(c.fix).toContain(`jumpmaster ctl zones set ${c.zone} gitlab.caCert=<json>`);
+      clean(c);
+      gl?.stop();
+      nock.cleanAll();
+      const d = await branchRules({ reviewerRules: untrusted, caCert: CA_PEM });
+      expect(d.status).toBe('warn');
+      expect(d.summary).toContain(CERT);
+      expect(d.fix).toContain('does not verify');
+      expect(d.fix).not.toContain('ctl zones set');
+      clean(d);
+    });
+
+    const OLD_SUMMARY =
+      'could not read the branch rules for main (GitLab was rate-limited or unavailable); the check did not run';
+    const OLD_FIX = `Check the server can reach ${GL}, then run the doctor again in a few minutes.`;
+
+    test('a plain network failure (ECONNREFUSED) keeps the existing wording', async () => {
+      const c = await branchRules({ authorRules: refused });
+      expect(c).toMatchObject({ status: 'warn', summary: OLD_SUMMARY, fix: OLD_FIX });
+      clean(c);
+    });
+
+    test('a rate limit keeps the existing wording', async () => {
+      const c = await branchRules({
+        authorRules: () => new Response('{"message":"429 Too Many Requests"}', { status: 429 }),
+      });
+      expect(c).toMatchObject({ status: 'warn', summary: OLD_SUMMARY, fix: OLD_FIX });
+    });
+
+    test('a 5xx keeps the existing wording', async () => {
+      const c = await branchRules({ protectedBranchesStatus: 500 });
+      expect(c).toMatchObject({ status: 'warn', summary: OLD_SUMMARY, fix: OLD_FIX });
+    });
+  });
 
   test('approval rules refused (Free): warns that the merge rests on the reviewer bot', async () => {
     const c = await branchRules({ tier: 'free' });
@@ -6012,8 +6121,17 @@ describe('forge.private-clone on a GitLab zone: the clone container token (issue
     /** The author bot is a member of the project (default true). */
     member?: boolean;
     visibility?: 'private' | 'internal' | 'public';
+    /** The read probe's fetch, in place of nock. */
+    readFetch?: typeof fetch;
+    caCert?: string;
   }) {
-    const w = world({ zone: { repo: PATH, forge: 'gitlab', gitlab: { baseUrl: GL } } });
+    const w = world({
+      zone: {
+        repo: PATH,
+        forge: 'gitlab',
+        gitlab: { baseUrl: GL, ...(o.caCert ? { caCert: o.caCert } : {}) },
+      },
+    });
     gl = fakeGitLab({
       baseUrl: GL,
       project: { id: 7, path: PATH, visibility: o.visibility ?? 'private' },
@@ -6040,7 +6158,7 @@ describe('forge.private-clone on a GitLab zone: the clone container token (issue
     };
     w.deps.resolvedGitlabPats = () => new Map([[w.zone.id, pats]]);
     const scrub = new ScrubSet();
-    w.deps.gitlabRead = { scrub };
+    w.deps.gitlabRead = { scrub, ...(o.readFetch ? { fetch: o.readFetch } : {}) };
     const c = one(await zoneChecks(w.deps, w.zone, []), 'forge.private-clone');
     const text = JSON.stringify(c);
     for (const secret of [A_TOKEN, R_TOKEN, D_TOKEN, D_VALUE, D_BASIC])
@@ -6103,6 +6221,70 @@ describe('forge.private-clone on a GitLab zone: the clone container token (issue
     expect(c.status).toBe('warn');
     expect(c.summary).toContain('did not run');
     expect(c.fix).toBe(`check the server can reach ${GL}, then run the doctor again`);
+  });
+
+  describe('a read probe that fails TLS (issue #1024)', () => {
+    const failing = (code: string, message: string) =>
+      (async () => {
+        throw new TypeError('fetch failed', {
+          cause: Object.assign(new Error(message), { code }),
+        });
+      }) as typeof fetch;
+    const untrusted = failing(
+      'SELF_SIGNED_CERT_IN_CHAIN',
+      'self-signed certificate in certificate chain',
+    );
+    const CA_PEM = '-----BEGIN CERTIFICATE-----\nWldaWldaWldaWlda\n-----END CERTIFICATE-----\n';
+    const clean = (c: object) => {
+      const text = JSON.stringify(c);
+      for (const t of [
+        'self-signed',
+        'SELF_SIGNED',
+        'BEGIN CERTIFICATE',
+        'WldaWlda',
+        'fetch failed',
+      ])
+        expect(text).not.toContain(t);
+    };
+
+    test('without gitlab.caCert: the certificate wording and the ctl hint', async () => {
+      const { c, zone } = await clone({ read: true, readFetch: untrusted });
+      expect(c.status).toBe('warn');
+      expect(c.summary).toContain('read deploy token');
+      expect(c.summary).toContain(`gitlab-pat/${zone}/read`);
+      expect(c.summary).toContain(
+        "the server does not trust the certificate of the zone's GitLab host",
+      );
+      expect(c.summary).toContain(GL);
+      expect(c.summary).toContain('did not run');
+      expect(c.fix).toContain(`jumpmaster ctl zones set ${zone} gitlab.caCert=<json>`);
+      expect(c.fix).not.toContain('check the server can reach');
+      clean(c);
+    });
+
+    test('with gitlab.caCert: the stored certificate does not verify the host', async () => {
+      const { c } = await clone({ read: true, readFetch: untrusted, caCert: CA_PEM });
+      expect(c.status).toBe('warn');
+      expect(c.summary).toContain(
+        "the server does not trust the certificate of the zone's GitLab host",
+      );
+      expect(c.fix).toContain('stored');
+      expect(c.fix).toContain('does not verify');
+      expect(c.fix).toContain('gitlab.caCert');
+      expect(c.fix).not.toContain('ctl zones set');
+      clean(c);
+    });
+
+    test('ECONNREFUSED keeps the unreachable wording', async () => {
+      const { c } = await clone({
+        read: true,
+        readFetch: failing('ECONNREFUSED', 'connect ECONNREFUSED 10.0.0.1:443'),
+      });
+      expect(c.status).toBe('warn');
+      expect(c.summary).toContain('GitLab could not be reached or gave no usable answer');
+      expect(c.fix).toBe(`check the server can reach ${GL}, then run the doctor again`);
+      clean(c);
+    });
   });
 
   test('a probe with no upload-pack advertisement warns the same way', async () => {

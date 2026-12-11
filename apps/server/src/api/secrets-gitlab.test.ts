@@ -12,7 +12,7 @@ import { Writable } from 'node:stream';
 import { gitlabBasicAuthAs } from '@jumpmaster/protocol';
 import Fastify, { type FastifyInstance } from 'fastify';
 import nock from 'nock';
-import { afterAll, afterEach, beforeAll, describe, expect, test } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from 'vitest';
 import { listAudit } from '../auth/audit.js';
 import { registerGuard } from '../auth/guard.js';
 import { loadBoot } from '../config/boot.js';
@@ -28,6 +28,7 @@ import {
   GITLAB_PAT_UNREACHABLE,
   GITLAB_READ_BAD_VALUE,
   GITLAB_READ_REJECTED,
+  GITLAB_TLS_UNTRUSTED,
 } from '../vault/gitlab-pat-entries.js';
 import { fingerprintOf, openVault, type Vault } from '../vault/vault.js';
 import { type ControlDeps, registerControlRoutes } from './control.js';
@@ -683,6 +684,43 @@ describe('the read deploy token gitlab-pat/:zone/read (issue #866)', () => {
       { name: 'gitlab-pat/gl/read', fingerprint: fingerprintOf(D_VALUE), result: 'ok' },
     ]);
     expectNoTokens(w, [r.body, failed.body]);
+  });
+
+  test('a test whose probe fails TLS answers the untrusted-certificate problem (issue #1024)', async () => {
+    const w = world();
+    infoRefs('acme/widgets');
+    await put('gl', 'read', D_VALUE);
+    w.clock.now = plus(t0, 60_000);
+    // The probe's fetch fails as undici's does, with the cause's code; nothing reaches a network.
+    const failing = (code: string, message: string) =>
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+        throw new TypeError('fetch failed', {
+          cause: Object.assign(new Error(`${message} ${D_VALUE}`), { code }),
+        });
+      });
+    const tls = failing(
+      'SELF_SIGNED_CERT_IN_CHAIN',
+      'self-signed certificate in certificate chain',
+    );
+    const r = await testRoute('gl', 'read').finally(() => tls.mockRestore());
+    expect(r.json()).toEqual({
+      tested: false,
+      status: null,
+      problem: GITLAB_TLS_UNTRUSTED,
+      error: GITLAB_TLS_UNTRUSTED,
+    });
+    expect(r.body).not.toMatch(/self-signed|SELF_SIGNED|fetch failed/);
+    expect(w.vault.meta('gitlab-pat/gl/read')?.testResult).toBe('failed (no answer)');
+    // A refused connection keeps the unreachable problem.
+    const refused = failing('ECONNREFUSED', 'connect ECONNREFUSED 10.0.0.1:443');
+    const down = await testRoute('gl', 'read').finally(() => refused.mockRestore());
+    expect(down.json()).toEqual({
+      tested: false,
+      status: null,
+      problem: GITLAB_PAT_UNREACHABLE,
+      error: GITLAB_PAT_UNREACHABLE,
+    });
+    expectNoTokens(w, [r.body, down.body]);
   });
 
   test('test when not set, or set but not resolving: the author/reviewer answers', async () => {
