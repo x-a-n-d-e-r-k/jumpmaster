@@ -1,14 +1,16 @@
 import dns from 'node:dns';
 import nock from 'nock';
 import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from 'vitest';
-import { BASE_MOVE, githubCompare } from '../test/base-move.js';
+import { BASE_MOVE, githubCompare, MOVED_LINE } from '../test/base-move.js';
 import {
   bufferedResponse,
   type CompareFile,
   digestCompareFiles,
   GitHubForge,
   gitBlobSha,
+  isForgeMerge,
   runnerOs,
+  sameChange,
   staticTokenProvider,
   type TokenProvider,
 } from './github.js';
@@ -655,31 +657,102 @@ describe('GitHubForge', () => {
       test('is incomplete when a field holds NUL, so no record boundary can move', async () => {
         expect(await digestOf([file('a', 'x\0b'), file('c', 'y')])).toEqual({
           digest: '',
+          strict: '',
           complete: false,
         });
       });
 
       test('is incomplete for a 300-file response', async () => {
         const many = Array.from({ length: 300 }, (_, i) => file(`f${i}.ts`));
-        expect(await digestOf(many)).toEqual({ digest: '', complete: false });
+        expect(await digestOf(many)).toEqual({ digest: '', strict: '', complete: false });
       });
 
       test('is incomplete when a file has no patch', async () => {
         const binary = { filename: 'logo.png', status: 'modified' };
-        expect(await digestOf([file('a.ts'), binary])).toEqual({ digest: '', complete: false });
+        expect(await digestOf([file('a.ts'), binary])).toEqual({
+          digest: '',
+          strict: '',
+          complete: false,
+        });
       });
 
       test('is incomplete when the response has no file list', async () => {
-        expect(await digestOf(undefined)).toEqual({ digest: '', complete: false });
+        expect(await digestOf(undefined)).toEqual({ digest: '', strict: '', complete: false });
       });
 
       test('the same changed lines with shifted line numbers and context give one digest', async () => {
         answer(githubCompare(BASE_MOVE.before).files);
         const before = await forge.changeDigest('main', 'h1');
         answer(githubCompare(BASE_MOVE.shifted).files);
-        expect(await forge.changeDigest('main', 'h1')).toEqual(before);
+        const shifted = await forge.changeDigest('main', 'h1');
+        expect(shifted.digest).toBe(before.digest);
+        // The edited context line tells them apart on the strict comparison (#1037).
+        expect(shifted.strict).not.toBe(before.strict);
         answer(githubCompare(BASE_MOVE.changedLine).files);
         expect((await forge.changeDigest('main', 'h1')).digest).not.toBe(before.digest);
+      });
+    });
+
+    describe('forgeMadeHead (#1037)', () => {
+      const FROM = 'a'.repeat(40);
+      const BASE = 'b'.repeat(40);
+      const HEAD = 'c'.repeat(40);
+      const webFlow = { name: 'GitHub', email: 'noreply@github.com', date: '2026-12-01T00:00:00Z' };
+      const commit = (o: Record<string, unknown> = {}) => ({
+        sha: HEAD,
+        parents: [{ sha: FROM }, { sha: BASE }],
+        committer: webFlow,
+        author: { name: 'someone', email: 'someone@example.com', date: '2026-12-01T00:00:00Z' },
+        verification: { verified: true, reason: 'valid', signature: 'sig', payload: 'p' },
+        ...o,
+      });
+      const answer = (body: unknown, status = 200) =>
+        nock(api)
+          .get(`/repos/o/r/git/commits/${HEAD}`)
+          .reply(status, body as nock.Body);
+
+      test("GitHub's verified web-flow merge of the head and a recorded base is forge-made", async () => {
+        const scope = answer(commit());
+        expect(await forge.forgeMadeHead(HEAD, FROM, ['e'.repeat(40), BASE])).toBe(true);
+        expect(scope.isDone()).toBe(true);
+      });
+
+      test('wrong parents are not forge-made', async () => {
+        const cases = [
+          [{ sha: FROM }],
+          [{ sha: BASE }, { sha: FROM }],
+          [{ sha: FROM }, { sha: 'd'.repeat(40) }],
+          [{ sha: 'd'.repeat(40) }, { sha: BASE }],
+          [{ sha: FROM }, { sha: BASE }, { sha: 'd'.repeat(40) }],
+        ];
+        for (const parents of cases) {
+          answer(commit({ parents }));
+          expect(await forge.forgeMadeHead(HEAD, FROM, [BASE])).toBe(false);
+        }
+      });
+
+      test('an unverified signature (an amended merge) is not forge-made', async () => {
+        answer(commit({ verification: { verified: false, reason: 'unsigned', signature: null } }));
+        expect(await forge.forgeMadeHead(HEAD, FROM, [BASE])).toBe(false);
+        answer(commit({ verification: undefined }));
+        expect(await forge.forgeMadeHead(HEAD, FROM, [BASE])).toBe(false);
+      });
+
+      test('a committer other than GitHub is not forge-made, verified or not', async () => {
+        const others = [
+          { ...webFlow, name: 'agent' },
+          { ...webFlow, email: 'agent@example.com' },
+        ];
+        for (const committer of others) {
+          answer(commit({ committer }));
+          expect(await forge.forgeMadeHead(HEAD, FROM, [BASE])).toBe(false);
+        }
+      });
+
+      test('a failed read rejects, and no recorded base asks nothing', async () => {
+        answer({ message: 'Server Error' }, 500);
+        await expect(forge.forgeMadeHead(HEAD, FROM, [BASE])).rejects.toBeDefined();
+        expect(await forge.forgeMadeHead(HEAD, FROM, [])).toBe(false);
       });
     });
 
@@ -2938,8 +3011,8 @@ describe('digestCompareFiles (#1008): only the changed lines', () => {
     expect(digest('@@ -1 +1 @@\n+x\n+y')).not.toBe(digest('@@ -1 +1 @@\n+x\n+y\n+'));
   });
 
-  test('the incompleteness rules are unchanged', () => {
-    const incomplete = { digest: '', complete: false };
+  test('the incompleteness rules are unchanged, for both comparisons', () => {
+    const incomplete = { digest: '', strict: '', complete: false };
     const f = (i: number): CompareFile => ({ filename: `f${i}`, status: 'modified', patch: '+x' });
     expect(digestCompareFiles(undefined)).toEqual(incomplete);
     expect(digestCompareFiles(Array.from({ length: 300 }, (_, i) => f(i)))).toEqual(incomplete);
@@ -2954,5 +3027,61 @@ describe('digestCompareFiles (#1008): only the changed lines', () => {
     expect(digestCompareFiles(one('+x', { status: 'renamed', previous_filename: '\0' }))).toEqual(
       incomplete,
     );
+  });
+});
+
+describe('the strict comparison (#1037): the whole diff but hunk line numbers', () => {
+  const both = (a: CompareFile[], b: CompareFile[]) => {
+    const [x, y] = [digestCompareFiles(a), digestCompareFiles(b)];
+    expect(x.complete && y.complete).toBe(true);
+    expect(x.strict).toMatch(/^[0-9a-f]{64}$/);
+    return { lenient: x.digest === y.digest, strict: x.strict === y.strict };
+  };
+
+  test('two hunks and one merged hunk with the same lines are not equal', () => {
+    expect(both(MOVED_LINE.twoHunks, MOVED_LINE.oneHunk)).toEqual({ lenient: true, strict: false });
+  });
+
+  test('the same line under different context (another function) is not equal', () => {
+    expect(both(MOVED_LINE.inA, MOVED_LINE.inB)).toEqual({ lenient: true, strict: false });
+    expect(both(BASE_MOVE.before, BASE_MOVE.shifted)).toEqual({ lenient: true, strict: false });
+  });
+
+  test('a diff that differs only in hunk-header line numbers is equal', () => {
+    expect(both(MOVED_LINE.inA, MOVED_LINE.renumbered)).toEqual({ lenient: true, strict: true });
+  });
+
+  test("a hunk header's section text still counts", () => {
+    const patch = (section: string) => [
+      { filename: 'a', status: 'modified', patch: `@@ -1,2 +1,3 @@${section}\n a\n+x` },
+    ];
+    expect(both(patch(' function foo'), patch(' function bar')).strict).toBe(false);
+  });
+
+  test('sameChange compares lenient or strict, in full and non-empty only', () => {
+    const d = (digest: string, strict: string, complete = true) => ({ digest, strict, complete });
+    expect(sameChange(d('l', 's1'), d('l', 's2'), true)).toBe(true);
+    expect(sameChange(d('l', 's1'), d('l', 's2'), false)).toBe(false);
+    expect(sameChange(d('l1', 's'), d('l2', 's'), false)).toBe(true);
+    expect(sameChange(d('l', 's'), d('l', 's', false), true)).toBe(false);
+    expect(sameChange(d('l', 's', false), d('l', 's'), false)).toBe(false);
+    expect(sameChange(d('', ''), d('', ''), true)).toBe(false);
+    expect(sameChange(d('', ''), d('', ''), false)).toBe(false);
+  });
+});
+
+describe('isForgeMerge (#1037)', () => {
+  const c = {
+    parents: ['from', 'base1'],
+    committer: { name: 'GitHub', email: 'noreply@github.com' },
+    verified: true,
+  };
+  test('parents [from, a recorded base], GitHub as committer and a verified signature', () => {
+    expect(isForgeMerge(c, 'from', ['base0', 'base1'])).toBe(true);
+    expect(isForgeMerge(c, 'from', ['base2'])).toBe(false);
+    expect(isForgeMerge(c, 'other', ['base1'])).toBe(false);
+    expect(isForgeMerge({ ...c, verified: false }, 'from', ['base1'])).toBe(false);
+    expect(isForgeMerge({ ...c, committer: null }, 'from', ['base1'])).toBe(false);
+    expect(isForgeMerge({ ...c, parents: ['from'] }, 'from', ['base1'])).toBe(false);
   });
 });

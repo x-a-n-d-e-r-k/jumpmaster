@@ -16,6 +16,7 @@ import { renderReviewBody } from '../results.js';
 import { ACCESS, type FakeGitLab, fakeGitLab } from '../test/fake-gitlab.js';
 import { usageCfg, zoneWorld } from '../test/fixtures.js';
 import {
+  carriedBecause,
   carriedVerdictId,
   isCarriedVerdictId,
   originalVerdictId,
@@ -111,7 +112,7 @@ function carried(itemId: number, fromId: string, fromHead: string, headSha: stri
     ...from,
     id,
     headSha,
-    summary: `Carried from ${fromHead.slice(0, 7)}: the change is identical after merging the base branch.\n\n${from.summary}`,
+    summary: `Carried from ${fromHead.slice(0, 7)}: ${carriedBecause(false)}\n\n${from.summary}`,
     createdAt: t.toISOString(),
   });
   return id;

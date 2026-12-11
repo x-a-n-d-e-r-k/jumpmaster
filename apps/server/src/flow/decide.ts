@@ -11,6 +11,7 @@ import {
   type PullFacts,
   RUNNER_CONCLUSIONS,
   type RunnerOs,
+  sameChange,
 } from '../forge/github.js';
 import type { OpResult } from '../outbox.js';
 import { fingerprint } from './budgets.js';
@@ -164,6 +165,11 @@ export type CarryFacts = {
   requestChangesAfter: boolean;
   digestFrom: ChangeDigest;
   digestHead: ChangeDigest;
+  /**
+   * The new head is the merge the forge made from `fromHead` (`Forge.forgeMadeHead`, #1037): only
+   * then may it carry on the lenient comparison. Any other head carries only on the strict one.
+   */
+  forgeMade: boolean;
 };
 
 /**
@@ -388,8 +394,10 @@ function ciSatisfied(s: Snapshot): boolean {
 
 /**
  * Whether the newest verdict may stand for `head`, which no reviewer saw: a non-forced approve on
- * an earlier head, nothing asking for changes since, and both heads changing exactly the same
- * against their merge base, read in full. Anything less is reviewed.
+ * an earlier head, nothing asking for changes since, and both heads changing the same against
+ * their merge base, read in full (`sameChange`): the same changed lines for a head the forge made
+ * by merging the base in, the same diff apart from hunk line numbers for any other head (#1037).
+ * Anything less is reviewed.
  */
 function carriable(c: CarryFacts | null, head: string): c is CarryFacts {
   return (
@@ -398,10 +406,7 @@ function carriable(c: CarryFacts | null, head: string): c is CarryFacts {
     c.fromDecision === 'approve' &&
     !c.fromForced &&
     !c.requestChangesAfter &&
-    c.digestFrom.complete &&
-    c.digestHead.complete &&
-    c.digestFrom.digest !== '' &&
-    c.digestFrom.digest === c.digestHead.digest
+    sameChange(c.digestFrom, c.digestHead, c.forgeMade)
   );
 }
 

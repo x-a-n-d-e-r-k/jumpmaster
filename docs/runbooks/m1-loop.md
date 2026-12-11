@@ -147,12 +147,19 @@ Start from the M0 config. The zone gains these fields (defaults shown):
   conflicts), `maxResolveTotal` (every resolve, parks `budget exhausted: resolve-total`),
   `maxResume`, `maxReviewRepeat` and `maxNoChange`. `maxBaseSync` (default 12, at least 1)
   bounds clean base syncs: when main moves past an approved PR and the resolve merges it in with
-  the PR's own change byte-for-byte the same (an equal, complete digest of `base...head` for both
-  heads), the approval is carried to the new head without a fresh review, and that resolve is
+  the PR's own change the same (equal, complete digests of `base...head` for both heads), the
+  approval is carried to the new head without a fresh review, and that resolve is
   given back to `resolve_total` and counted in `base_sync` instead. Past the limit the item parks
   `budget exhausted: base-sync`. A changed patch, a file list GitHub cut short, a file without a
   patch (binary or too large), a forced approval or a later request-changes all mean a fresh
-  review. Retry clears every budget.
+  review. Which digest is compared depends on who made the new head (#1037). Only GitHub's own
+  update-branch merge (parents exactly the approved head and a base recorded for its update,
+  GitHub as committer, signature verified by GitHub) is compared on the `+`/`-` lines alone, so a
+  base move that shifts line numbers or edits context keeps the approval. Any other head (a
+  resolve or heal drop, any other push, an amended merge, a merge of a newer base, every GitLab
+  head) is compared on the whole diff, hunk boundaries and context lines included, with only the
+  `@@` line numbers ignored: a changed line moved to another place is reviewed. Command's gate
+  allowance is carried on the same comparison. Retry clears every budget.
 - A PR behind its base is first brought up to date by GitHub itself (`update-branch`, pinned to
   the PR head), with no drop and no model: it spends `base_sync`, never `resolve_total`, and the
   new head then goes through every check (protected paths, gate changes, the carried approval or

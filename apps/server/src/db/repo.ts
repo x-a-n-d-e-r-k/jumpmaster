@@ -1170,6 +1170,20 @@ export function forgeUpdatedFrom(db: Db, itemId: number, headSha: string): boole
   );
 }
 
+/**
+ * The bases the forge brought head `headSha` up to date with (outcome `updated`), oldest first: the
+ * second parent a forge-made merge of that head may have (#1037).
+ */
+export function updatedBasesFrom(db: Db, itemId: number, headSha: string): string[] {
+  const rows = db
+    .prepare(
+      `SELECT base_sha AS baseSha FROM branch_updates
+       WHERE work_item_id = ? AND head_sha = ? AND outcome = 'updated' ORDER BY rowid`,
+    )
+    .all(itemId, headSha) as { baseSha: string }[];
+  return rows.map((r) => r.baseSha);
+}
+
 /** Deletes an op's row (a failed branch update, so a later pass sends it again). */
 export function deleteOutbox(db: Db, opKey: string): void {
   db.prepare('DELETE FROM outbox WHERE op_key = ?').run(opKey);

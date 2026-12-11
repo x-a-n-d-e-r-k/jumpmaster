@@ -75,11 +75,17 @@
 //   3000 (GitHub's cap). Anything else, a missing or unparseable `changes_count` included, is
 //   incomplete: callers treat that as unknown, so it fails closed.
 // - `changeDigest(base, head)` digests `GET repository/compare?from=base&to=head` (not straight:
-//   from the merge base, like GitHub's three dots) with `digestCompareFiles`. Each diff maps to
+//   from the merge base, like GitHub's three dots) with `digestCompareFiles`, both ways: the
+//   lenient digest (changed lines only) and the strict one (the whole diff, hunk boundaries and
+//   context lines included, only the `@@` line numbers dropped; the diff's final newline is
+//   dropped too, so the same diff digests as on GitHub). Each diff maps to
 //   `filename` (`new_path`), `status` (`added` for `new_file`, `removed` for `deleted_file`,
 //   `renamed` for `renamed_file`, else `modified`), `previous_filename` (`old_path`, renames only)
 //   and `patch` (`diff`). An empty, `too_large` or `collapsed` diff is no patch, so the digest is
 //   incomplete (conservative: a pure rename is incomplete too); `compare_timeout` is incomplete.
+// - `forgeMadeHead` is always false and sends nothing (#1037): GitLab rebases rather than merging,
+//   and a rebase head is not proved forge-made, so every GitLab head carries an approval only on
+//   the strict comparison.
 // - Approvals as reviews (fourth slice, #696). GitLab Free has no review object and no "request
 //   changes"; the spec (§5.5, §9) is silent on how reviews map, so this mapping is chosen, and it
 //   fails closed. A review is an MR note whose first line is exactly the header
@@ -1065,8 +1071,13 @@ export class GitLabForge implements Forge {
       `/repository/compare?${new URLSearchParams({ from: base, to: head })}`,
     );
     if (c?.compare_timeout === true || !Array.isArray(c?.diffs))
-      return { digest: '', complete: false };
+      return { digest: '', strict: '', complete: false };
     return digestCompareFiles((c.diffs as RawDiff[]).map(toCompareFile));
+  }
+
+  /** Never forge-made, and asks nothing (see the header): GitLab heads compare strictly. */
+  async forgeMadeHead(_head: string, _from: string, _bases: readonly string[]): Promise<boolean> {
+    return false;
   }
 
   // --- Approvals as reviews -----------------------------------------------------------------
