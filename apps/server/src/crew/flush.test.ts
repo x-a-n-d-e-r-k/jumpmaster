@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { DropResult } from '@jumpmaster/protocol';
-import { beforeEach, describe, expect, test } from 'vitest';
+import { beforeEach, describe, expect, test, vi } from 'vitest';
 import {
   applyPendingRulings,
   listBriefings,
@@ -23,7 +23,7 @@ import {
 } from '../db/repo.js';
 import { reconcileZone } from '../flow/reconcile.js';
 import { zonePass } from '../flow/snapshot.js';
-import { isJmIssueBody, opMarker, resolveUnknown, sanitizeCrewText } from '../outbox.js';
+import { isJmIssueBody, opKeys, opMarker, resolveUnknown, sanitizeCrewText } from '../outbox.js';
 import { promptVersions } from '../payloads.js';
 import { applyResult } from '../results.js';
 import { enqueueNext } from '../scheduler.js';
@@ -201,6 +201,26 @@ describe('promotion', () => {
     setWorkItemState(w.db, first.id, 'done', 'merged');
     await flush(plus(t0, 3 * MIN));
     expect(getCrewIssue(w.db, b)?.state).toBe('promoted');
+  });
+
+  test('a crew issue repointed between the forge read and the recording transaction waits (#1029)', async () => {
+    const id = await staged();
+    const n = getCrewIssue(w.db, id)?.number ?? -1;
+    setCrewIssue(w.db, id, { state: 'promoting' }, t0);
+    // A kept duplicate's move (#987) lands while the promotion reads the forge.
+    const read = w.f.author.getIssue.bind(w.f.author);
+    const spy = vi.spyOn(w.f.author, 'getIssue').mockImplementationOnce(async (k) => {
+      const live = await read(k);
+      w.db.prepare('UPDATE crew_issues SET number = ? WHERE id = ?').run(n + 100, id);
+      return live;
+    });
+    await flush(plus(t0, MIN));
+    expect(spy).toHaveBeenCalledWith(n);
+    spy.mockRestore();
+    expect(getCrewIssue(w.db, id)).toMatchObject({ state: 'promoting', number: n + 100 });
+    expect(getOutbox(w.db, opKeys.promote(id))).toBeUndefined();
+    expect(writes('setLabels')).toHaveLength(0);
+    expect((await w.f.author.getIssue(n))?.labels).not.toContain('agent-ready');
   });
 
   test('promotion stays staged when the forge body no longer matches body_sha', async () => {
@@ -1440,6 +1460,92 @@ describe('an objective’s independent issues build at once (#843)', () => {
     expect(openOf(c)).toHaveLength(0);
   });
 
+  /** C waiting on A, refute-rejected, with an `after:a` briefing raised before any lead drop, as before #1016. */
+  async function briefedEarly(): Promise<{ a: number; c: number }> {
+    const [a = -1, c = -1] = await filed([
+      { key: 'a', after: [] },
+      { key: 'c', after: ['a'] },
+    ]);
+    promoting(a, c);
+    await flushAt();
+    refuteRejected(a);
+    raiseBriefing(
+      w.db,
+      {
+        zoneId: 'main',
+        kind: 'promote',
+        subject: `issue:${c}`,
+        decision: 'Crew issue waits for after a, which was rejected with no replacement.',
+        why: 'test',
+        options: PROMOTE_OPTIONS,
+        source: 'server',
+        sourceRef: 'after:a',
+      },
+      plus(t0, ++tick * MIN),
+    );
+    await flushAt();
+    return { a, c };
+  }
+
+  test('a dead-target briefing open while the lead may still replace the target is not lost (#1048)', async () => {
+    const { a, c } = await briefedEarly();
+    leadChance();
+    await flushAt();
+    await flushAt();
+    expect(waitOf(c)).toBe(`waiting: after a (#${numberOf(a)}), rejected with no replacement`);
+    const open = openOf(c);
+    expect(open).toHaveLength(1);
+    expect(open[0]?.sourceRef).toBe('after:a');
+  });
+
+  test('Promote anyway on a briefing raised before the lead drop, ruled after its chance: promoted (#1048)', async () => {
+    const { c } = await briefedEarly();
+    leadChance();
+    await flushAt();
+    await rule(c, 'promote');
+    await flushAt();
+    expect(states([c])).toEqual(['promoted']);
+    expect(openOf(c)).toHaveLength(0);
+    await flushAt();
+    expect(briefingsOf(c).filter((b) => b.state !== 'withdrawn')).toHaveLength(1);
+  });
+
+  test('a briefing raised before the lead drop is still withdrawn once the replacement is filed (#1048)', async () => {
+    const { c } = await briefedEarly();
+    const b = await replacement('b', 'a');
+    await flushAt();
+    expect(openOf(c)).toHaveLength(0);
+    expect(waitOf(c)).toBe(waitsFor('b', numberOf(b)));
+  });
+
+  test('the rejected target rewritten later, then another lead drop: one open briefing remains (#1048)', async () => {
+    const { a, c } = await deadBriefed();
+    setCrewIssue(w.db, a, {}, plus(t0, ++tick * MIN));
+    await flushAt();
+    expect(openOf(c)).toHaveLength(1);
+    leadChance();
+    await flushAt();
+    await flushAt();
+    const open = openOf(c);
+    expect(open).toHaveLength(1);
+    expect(open[0]?.sourceRef).toBe('after:a');
+    expect(briefingsOf(c)).toHaveLength(1);
+  });
+
+  test('a withdrawn dead-target briefing does not stop a new one once the target is dead again (#1048)', async () => {
+    const { c } = await deadBriefed();
+    w.db
+      .prepare(`UPDATE briefings SET state = 'withdrawn' WHERE subject = ? AND state = 'open'`)
+      .run(`issue:${c}`);
+    await flushAt();
+    const open = openOf(c);
+    expect(open).toHaveLength(1);
+    expect(open[0]?.sourceRef).toBe('after:a');
+    await flushAt();
+    expect(openOf(c)).toHaveLength(1);
+    expect(briefingsOf(c)).toHaveLength(2);
+  });
+
   test('a dependent closed on the forge while it waits is handled as closed (#956)', async () => {
     const [a = -1, c = -1] = await filed([
       { key: 'a', after: [] },
@@ -1527,6 +1633,81 @@ describe('an objective’s independent issues build at once (#843)', () => {
     await Promise.all([flushAt(), flushAt()]);
     expect(states([a, b, c])).toEqual(['promoted', 'promoted', 'promoting']);
     expect(getOutbox(w.db, `labels:${c}:promote`)).toBeUndefined();
+  });
+
+  describe('a parked issue does not hold its objective (#1041)', () => {
+    const one = zoneOf(1);
+
+    test('A promoted and parked: B with no after is promoted on the next pass', async () => {
+      const [a = -1, b = -1] = await filed(
+        [
+          { key: 'a', after: null },
+          { key: 'b', after: null },
+        ],
+        one,
+      );
+      promoting(a);
+      await flushAt(one);
+      work(a, 'parked', 'gate failed');
+      promoting(b);
+      expect(waitOf(b, one)).toBeNull();
+      await flushAt(one);
+      expect(states([a, b])).toEqual(['promoted', 'promoted']);
+    });
+
+    test('a parked issue takes no maxConcurrentImplement slot, in the wait and in the claim', async () => {
+      const [a = -1, b = -1] = await filed(
+        [
+          { key: 'a', after: [] },
+          { key: 'b', after: [] },
+        ],
+        one,
+      );
+      promoting(a);
+      await flushAt(one);
+      promoting(b);
+      expect(waitOf(b, one)).toBe(OBJECTIVE_IN_FLIGHT);
+      work(a, 'parked', 'gate failed');
+      expect(waitOf(b, one)).toBeNull();
+      await flushAt(one);
+      expect(states([a, b])).toEqual(['promoted', 'promoted']);
+      expect(getOutbox(w.db, `labels:${b}:promote`)).toBeDefined();
+    });
+
+    test('B naming a parked A in after still waits for A to merge', async () => {
+      const [a = -1, b = -1] = await filed(
+        [
+          { key: 'a', after: [] },
+          { key: 'b', after: ['a'] },
+        ],
+        one,
+      );
+      promoting(a);
+      await flushAt(one);
+      work(a, 'parked', 'gate failed');
+      promoting(b);
+      await flushAt(one);
+      expect(states([a, b])).toEqual(['promoted', 'promoting']);
+      expect(waitOf(b, one)).toBe(waitsFor('a', numberOf(a)));
+    });
+
+    test('A retried out of parked holds B with no after again', async () => {
+      const [a = -1, b = -1] = await filed(
+        [
+          { key: 'a', after: null },
+          { key: 'b', after: null },
+        ],
+        one,
+      );
+      promoting(a);
+      await flushAt(one);
+      const item = work(a, 'parked', 'gate failed');
+      setWorkItemState(w.db, item, 'in_flight', null);
+      promoting(b);
+      expect(waitOf(b, one)).toBe(OBJECTIVE_IN_FLIGHT);
+      await flushAt(one);
+      expect(states([a, b])).toEqual(['promoted', 'promoting']);
+    });
   });
 
   test('an unreadable after_json reads as absent, the stricter rule (D2)', async () => {

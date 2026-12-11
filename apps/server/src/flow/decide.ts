@@ -11,6 +11,7 @@ import {
   type PullFacts,
   RUNNER_CONCLUSIONS,
   type RunnerOs,
+  sameChange,
 } from '../forge/github.js';
 import type { OpResult } from '../outbox.js';
 import { fingerprint } from './budgets.js';
@@ -164,6 +165,11 @@ export type CarryFacts = {
   requestChangesAfter: boolean;
   digestFrom: ChangeDigest;
   digestHead: ChangeDigest;
+  /**
+   * The new head is the merge the forge made from `fromHead` (`Forge.forgeMadeHead`, #1037): only
+   * then may it carry on the lenient comparison. Any other head carries only on the strict one.
+   */
+  forgeMade: boolean;
 };
 
 /**
@@ -181,7 +187,7 @@ export type CiRunner = { check: string; os: RunnerOs; labels: string[]; url?: st
 /** One entry per failed check that has a runner or a page (#990), in `checks.failed` order. */
 export function ciRunnersOf(failed: readonly FailedCheck[]): CiRunner[] {
   return failed.flatMap((f) =>
-    f.runner || f.url
+    !lacksRunnerFacts(f)
       ? [
           {
             check: f.name,
@@ -192,6 +198,24 @@ export function ciRunnersOf(failed: readonly FailedCheck[]): CiRunner[] {
         ]
       : [],
   );
+}
+
+/** A failed check with neither a runner nor a job page (#1035): its OS is not known. */
+const lacksRunnerFacts = (f: FailedCheck): boolean => !f.runner && !f.url;
+
+/**
+ * What a `ci` heal's input stores of its failed checks' runners: `ciRunners` (see `ciRunnersOf`)
+ * when any had runner facts, and beside them `ciRunnersPartial: true` when any failed check had none (a commit
+ * status, a code-scanning run, another app's check, an Actions check whose job read failed), so
+ * the heal is never called CI-only on the runners it happens to know (#1035).
+ */
+export function ciHealInput(failed: readonly FailedCheck[]): {
+  ciRunners?: CiRunner[];
+  ciRunnersPartial?: true;
+} {
+  const ciRunners = ciRunnersOf(failed);
+  if (ciRunners.length === 0) return {};
+  return failed.some(lacksRunnerFacts) ? { ciRunners, ciRunnersPartial: true } : { ciRunners };
 }
 
 /** `title|path` of an alert: what a code-scanning key is made of. */
@@ -248,6 +272,8 @@ export type Action =
       ciAnnotations?: CodeScanning[];
       /** A `ci` heal's failed checks' runners and job pages, when any had them (#990). */
       ciRunners?: CiRunner[];
+      /** Some failed check of a `ci` heal had no runner facts (#1035): never CI-only. */
+      ciRunnersPartial?: true;
     }
   | { kind: 'post_review'; verdictId: string }
   /** Copy verdict `fromVerdictId` to `headSha` (see `carriable`). */
@@ -368,8 +394,10 @@ function ciSatisfied(s: Snapshot): boolean {
 
 /**
  * Whether the newest verdict may stand for `head`, which no reviewer saw: a non-forced approve on
- * an earlier head, nothing asking for changes since, and both heads changing exactly the same
- * against their merge base, read in full. Anything less is reviewed.
+ * an earlier head, nothing asking for changes since, and both heads changing the same against
+ * their merge base, read in full (`sameChange`): the same changed lines for a head the forge made
+ * by merging the base in, the same diff apart from hunk line numbers for any other head (#1037).
+ * Anything less is reviewed.
  */
 function carriable(c: CarryFacts | null, head: string): c is CarryFacts {
   return (
@@ -378,10 +406,7 @@ function carriable(c: CarryFacts | null, head: string): c is CarryFacts {
     c.fromDecision === 'approve' &&
     !c.fromForced &&
     !c.requestChangesAfter &&
-    c.digestFrom.complete &&
-    c.digestHead.complete &&
-    c.digestFrom.digest !== '' &&
-    c.digestFrom.digest === c.digestHead.digest
+    sameChange(c.digestFrom, c.digestHead, c.forgeMade)
   );
 }
 
@@ -552,7 +577,6 @@ export function decide(s: Snapshot): Action {
     // One line per name and conclusion: a matrix's two failed jobs of one name are one line.
     const lines = [...new Set(failed.map((f) => `\n- ${f.name}: ${f.conclusion}`))].join('');
     const ciAnnotations = s.ciAnnotations.filter((c) => c.annotations.length > 0);
-    const ciRunners = ciRunnersOf(failed);
     return {
       kind: 'enqueue',
       role: 'heal',
@@ -563,7 +587,7 @@ export function decide(s: Snapshot): Action {
       },
       ...(s.codeScanning.length > 0 ? { codeScanning: s.codeScanning } : {}),
       ...(ciAnnotations.length > 0 ? { ciAnnotations } : {}),
-      ...(ciRunners.length > 0 ? { ciRunners } : {}),
+      ...ciHealInput(failed),
     };
   }
   // 25: an older approved item waiting on CI reserves the next merge, so main stops moving under

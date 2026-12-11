@@ -75,11 +75,17 @@
 //   3000 (GitHub's cap). Anything else, a missing or unparseable `changes_count` included, is
 //   incomplete: callers treat that as unknown, so it fails closed.
 // - `changeDigest(base, head)` digests `GET repository/compare?from=base&to=head` (not straight:
-//   from the merge base, like GitHub's three dots) with `digestCompareFiles`. Each diff maps to
+//   from the merge base, like GitHub's three dots) with `digestCompareFiles`, both ways: the
+//   lenient digest (changed lines only) and the strict one (the whole diff, hunk boundaries and
+//   context lines included, only the `@@` line numbers dropped; the diff's final newline is
+//   dropped too, so the same diff digests as on GitHub). Each diff maps to
 //   `filename` (`new_path`), `status` (`added` for `new_file`, `removed` for `deleted_file`,
 //   `renamed` for `renamed_file`, else `modified`), `previous_filename` (`old_path`, renames only)
 //   and `patch` (`diff`). An empty, `too_large` or `collapsed` diff is no patch, so the digest is
 //   incomplete (conservative: a pure rename is incomplete too); `compare_timeout` is incomplete.
+// - `forgeMadeHead` is always false and sends nothing (#1037): GitLab rebases rather than merging,
+//   and a rebase head is not proved forge-made, so every GitLab head carries an approval only on
+//   the strict comparison.
 // - Approvals as reviews (fourth slice, #696). GitLab Free has no review object and no "request
 //   changes"; the spec (§5.5, §9) is silent on how reviews map, so this mapping is chosen, and it
 //   fails closed. A review is an MR note whose first line is exactly the header
@@ -109,7 +115,11 @@
 //   - `checksFor(sha)` pages `GET pipelines?sha=&order_by=id&sort=desc` and, for each pipeline,
 //     its current jobs (`GET pipelines/:id/jobs`, retried attempts excluded, so a retried job
 //     counts only as its newest attempt). Shadowing: a job name seen in a newer pipeline hides the
-//     same name in older pipelines; the jobs left are the effective jobs.
+//     same name in older pipelines; the jobs left are the effective jobs. A skipped pipeline
+//     (below) shadows only skipped ones (#1027): a newer skipped pipeline never hides an older
+//     job of the same name in a pipeline that ran, so that job's `failed` or `running` still
+//     counts in `state`, `failed`, `queued` and `rerunFailedChecks`; its own jobs keep only the
+//     names left.
 //   - A pipeline with no current jobs (say one that failed on a .gitlab-ci.yml error) counts by its
 //     own `status`: `success`/`skipped` add nothing, `failed`/`canceled` make the result `failure`
 //     with no named entry in `failed` (there is no job to name), anything else makes it at least
@@ -129,9 +139,11 @@
 //     result: missing pipeline", whatever the project's `allow_merge_on_skipped_pipeline`
 //     ("Skipped pipelines are considered successful") says: the adapter does not read it. A
 //     pipeline with one job that ran and the rest `skipped` (a `deploy` skipped by rules) is not
-//     skipped, and a skipped pipeline beside one that ran leaves `pipeline` named by that one. An external status named `pipeline` still counts in `state` and `failed` but
-//     never puts the name in `names`: only a GitLab pipeline does. `failed`, `queued` and
-//     `rerunFailedChecks` keep naming real jobs and statuses.
+//     skipped, and a skipped pipeline beside one that ran leaves `pipeline` named by that one,
+//     whose jobs, not the skipped pipeline's, then decide `state` (#1027). An external status
+//     named `pipeline` still counts in `state` and `failed` but never puts the name in `names`:
+//     only a GitLab pipeline does. `failed`, `queued` and `rerunFailedChecks` keep naming real
+//     jobs and statuses.
 //   - Then the commit's external statuses (`GET repository/commits/:sha/statuses`, newest per
 //     name). Dedupe: real GitLab lists CI jobs there too, so a status named like an effective job
 //     is not counted twice.
@@ -1059,8 +1071,13 @@ export class GitLabForge implements Forge {
       `/repository/compare?${new URLSearchParams({ from: base, to: head })}`,
     );
     if (c?.compare_timeout === true || !Array.isArray(c?.diffs))
-      return { digest: '', complete: false };
+      return { digest: '', strict: '', complete: false };
     return digestCompareFiles((c.diffs as RawDiff[]).map(toCompareFile));
+  }
+
+  /** Never forge-made, and asks nothing (see the header): GitLab heads compare strictly. */
+  async forgeMadeHead(_head: string, _from: string, _bases: readonly string[]): Promise<boolean> {
+    return false;
   }
 
   // --- Approvals as reviews -----------------------------------------------------------------
@@ -1187,7 +1204,9 @@ export class GitLabForge implements Forge {
 
   /**
    * The pipelines on `sha`, newest first, with their effective jobs: each pipeline's current
-   * (not retried) jobs whose name no newer pipeline's job already took.
+   * (not retried) jobs whose name no newer pipeline's job already took. A skipped pipeline (#980)
+   * takes a name only after every pipeline that ran (#1027): it never hides an older pipeline's
+   * job of the same name that ran.
    */
   private async pipelineJobs(
     sha: string,
@@ -1197,22 +1216,35 @@ export class GitLabForge implements Forge {
       order_by: 'id',
       sort: 'desc',
     });
-    const seen = new Set<string>();
-    const out: { pipeline: RawPipeline; jobs: RawJob[]; jobless: boolean; skipped: boolean }[] = [];
+    const read: { pipeline: RawPipeline; current: RawJob[]; skipped: boolean }[] = [];
     for (const pipeline of pipelines) {
       const current = await this.list<RawJob>(
         `listing the jobs of pipeline ${pipeline.id}`,
         `/pipelines/${positiveId(pipeline.id)}/jobs`,
       );
-      const jobs = current.filter((j) => !seen.has(j.name));
-      for (const j of jobs) seen.add(j.name);
       // Skipped (#980): the pipeline ran nothing, by its own status or every current job's.
       const skipped =
         pipeline.status === 'skipped' ||
         (current.length > 0 && current.every((j) => j.status === 'skipped'));
-      out.push({ pipeline, jobs, jobless: current.length === 0, skipped });
+      read.push({ pipeline, current, skipped });
     }
-    return out;
+    // Pipelines that ran take their names first, newest first (a retry supersedes); then the
+    // skipped ones, newest first, take only the names left.
+    const seen = new Set<string>();
+    const effective = new Map<RawPipeline, RawJob[]>();
+    for (const pass of [false, true])
+      for (const { pipeline, current, skipped } of read) {
+        if (skipped !== pass) continue;
+        const jobs = current.filter((j) => !seen.has(j.name));
+        for (const j of jobs) seen.add(j.name);
+        effective.set(pipeline, jobs);
+      }
+    return read.map(({ pipeline, current, skipped }) => ({
+      pipeline,
+      jobs: effective.get(pipeline) ?? [],
+      jobless: current.length === 0,
+      skipped,
+    }));
   }
 
   async checksFor(sha: string): Promise<ChecksFacts> {

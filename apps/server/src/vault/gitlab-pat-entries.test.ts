@@ -11,6 +11,7 @@ import {
   GITLAB_PAT_UNREACHABLE,
   GITLAB_READ_BAD_VALUE,
   GITLAB_READ_REJECTED,
+  GITLAB_TLS_UNTRUSTED,
   gitlabPatEntryFingerprints,
   gitlabPatEntryName,
   gitlabReadEntryName,
@@ -386,6 +387,37 @@ describe('testGitlabReadEntry (issue #831)', () => {
     expect(r).toEqual({ ok: false, status: null, problem: GITLAB_PAT_UNREACHABLE });
     clean(r);
     holds(scrub);
+  });
+
+  const failing = (code: string, message: string) =>
+    (async () => {
+      throw new TypeError('fetch failed', {
+        cause: Object.assign(new Error(`${message} ${VALUE}`), { code }),
+      });
+    }) as typeof fetch;
+
+  test('a fetch that fails with a TLS code is the untrusted-certificate problem (issue #1024)', async () => {
+    for (const code of ['SELF_SIGNED_CERT_IN_CHAIN', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE']) {
+      const scrub = new ScrubSet();
+      const r = await testGitlabReadEntry(VALUE, zone(), {
+        scrub,
+        fetch: failing(code, 'self-signed certificate in certificate chain'),
+      });
+      expect(r).toEqual({ ok: false, status: null, problem: GITLAB_TLS_UNTRUSTED });
+      expect(JSON.stringify(r)).not.toMatch(/self-signed|SELF_SIGNED|UNABLE_TO|fetch failed/);
+      clean(r);
+      holds(scrub);
+    }
+    expect(GITLAB_TLS_UNTRUSTED).not.toBe(GITLAB_PAT_UNREACHABLE);
+  });
+
+  test('a fetch that fails with ECONNREFUSED is still unreachable (issue #1024)', async () => {
+    const r = await testGitlabReadEntry(VALUE, zone(), {
+      scrub: new ScrubSet(),
+      fetch: failing('ECONNREFUSED', 'connect ECONNREFUSED 10.0.0.1:443'),
+    });
+    expect(r).toEqual({ ok: false, status: null, problem: GITLAB_PAT_UNREACHABLE });
+    clean(r);
   });
 
   test('uses an injected fetch with manual redirects', async () => {

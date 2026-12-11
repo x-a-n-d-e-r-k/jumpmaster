@@ -4,6 +4,7 @@ import { GitLabForge, GitLabForgeError } from '../forge/gitlab.js';
 import { gitlabFetchFor } from '../forge/gitlab-ca.js';
 import { type ForgeKind, forgeKind, isHttpsOrigin } from '../forge/kind.js';
 import { type ScrubSet, serverScrubSet } from '../forge/scrub-set.js';
+import { tlsCodeOf } from '../reach.js';
 import type { TestResult } from './credentials.js';
 import { APP_ROLES, type AppRole } from './github-app-entries.js';
 import { fingerprintOf } from './vault.js';
@@ -54,6 +55,12 @@ export const GITLAB_PAT_BAD_ZONE =
 export const GITLAB_PAT_FORBIDDEN =
   'GitLab refused this token (403): it needs the read_user or read_api scope';
 export const GITLAB_PAT_UNREACHABLE = 'GitLab could not be reached or gave no usable answer';
+/**
+ * The request got no answer because the server does not trust the certificate of the zone's
+ * GitLab host (a TLS code on the fetch's error). Fixed words: never the cause's message.
+ */
+export const GITLAB_TLS_UNTRUSTED =
+  "the server does not trust the certificate of the project's GitLab host";
 
 export type GitLabPatZone = {
   id: string;
@@ -201,8 +208,10 @@ export async function testGitlabReadEntry(
       redirect: 'manual',
       headers: { authorization: `Basic ${gitlabBasicAuthAs(read.username, read.token)}` },
     });
-  } catch {
-    return { ok: false, status: null, problem: GITLAB_PAT_UNREACHABLE };
+  } catch (e) {
+    // Only the error's TLS code is read, to tell an untrusted certificate apart; never its text.
+    const problem = tlsCodeOf(e) !== null ? GITLAB_TLS_UNTRUSTED : GITLAB_PAT_UNREACHABLE;
+    return { ok: false, status: null, problem };
   }
   // The body is never read into the result; drop it so the connection is freed.
   await res.body?.cancel().catch(() => {});

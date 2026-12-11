@@ -446,9 +446,12 @@ export const DropZoneObject = z
      */
     maxOpenPrs: z.number().int().min(1).max(50).optional(),
     /**
-     * Hours with open PRs and no merge after which the zone starts no new implement drop (#989),
-     * until something merges. 0 turns the hold off. Resolve, heal, review, resume and crew drops
-     * are never held by it.
+     * Hours since the zone's last merge after which, with 3 or more PRs open, the zone starts no
+     * new implement drop (#989), until something merges. The clock starts at the last merge, so a
+     * zone whose last merge is older than this holds as soon as its third PR opens; with no merge
+     * ever, it starts when the earliest of the open PRs was first seen (a new push to it does not
+     * move it, #1038). 0 turns the hold off. Resolve, heal, review, resume and crew drops are
+     * never held by it.
      */
     mergeStallHours: z.number().int().min(0).max(72).default(4),
     /**

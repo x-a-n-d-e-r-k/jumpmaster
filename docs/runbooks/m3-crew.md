@@ -207,7 +207,8 @@ implement, review and merge loop.
   merge first, or `[]` when it is independent. An issue with `after` must have a `## Placement`
   section naming at least one path, or it is refused. A promotion waits in `promoting` while:
   - it has no `after` (an issue filed before #843, or a lead that left it out) and another issue of
-    its objective is promoted and not merged: these still land one at a time;
+    its objective is promoted, not merged and not parked (retried, it counts again): these still
+    land one at a time;
   - an issue its `after` names has not merged. A rejected or failed issue counts as merged once
     its replacement (the issue filed with `replaces` naming it, followed forward through at most
     two replacements) has merged; until then the wait is on the newest issue of that chain. When the chain ends
@@ -217,16 +218,20 @@ implement, review and merge loop.
     replace (rejected by a refute, not by Command's ruling, with fewer than two replacements
     behind it) raises nothing until the lead has had its chance: a crew-lead drop of the zone
     created after the rejection has finished (succeeded, failed, lost or cancelled). The rejection
-    time is the rejected issue's `updated_at`, written when it moved to `rejected` and not
-    changed after. A target rejected by Command, a failed or closed one, or the end of a full
+    time is the rejected issue's `updated_at`, written when it moved to `rejected` (a later
+    write to the row, such as repointing its filed number, moves it). A target rejected by Command, a failed or closed one, or the end of a full
     chain briefs on the first flush. If the replacement is rejected too, the next briefing names
     the new end of the chain. **Promote anyway** waives the whole replacement chain of the
     `after` key it was raised for, so a ruling made after a replacement was filed still promotes.
     Once the target is no longer dead (a replacement was filed, or it merged), the next flush
     withdraws that briefing; a briefing on the issue that has since replaced it (another
-    `source_ref`) is left open;
-  - its objective already has `maxConcurrentImplement` (default 1) promoted, unmerged issues, or
-    one of them has no `after`.
+    `source_ref`) is left open. While the target could still be replaced by the lead (a briefing
+    raised before that rule existed, or a rejected issue whose `updated_at` moved later, for
+    example when its filed number was repointed) the briefing is left open, not withdrawn. A
+    withdrawn briefing does not stop a new one: if the target is dead again, the issue briefs
+    again; only an open or ruled briefing for that `after` key does;
+  - its objective already has `maxConcurrentImplement` (default 1) promoted, unmerged issues that
+    are not parked (retried, one counts again), or one of them has no `after`.
 
   So independent issues of one objective build at once, up to `maxConcurrentImplement`, and one
   that parks holds only the issues that name it. With `maxConcurrentImplement: 1` they still land

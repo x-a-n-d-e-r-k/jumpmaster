@@ -563,7 +563,7 @@ describe('rules in order', () => {
     }));
 
   describe('19: carrying an approval across a clean merge of the base', () => {
-    const same = { digest: 'd1', complete: true };
+    const same = { digest: 'd1', strict: 's1', complete: true };
     const carry = (over: Partial<NonNullable<Snapshot['carry']>> = {}): Snapshot['carry'] => ({
       fromVerdictId: 'v-aaa',
       fromHead: 'aaa',
@@ -572,8 +572,10 @@ describe('rules in order', () => {
       requestChangesAfter: false,
       digestFrom: same,
       digestHead: same,
+      forgeMade: false,
       ...over,
     });
+    const moved = { ...same, strict: 's2' };
     const review = { kind: 'enqueue', role: 'review', fingerprint: fingerprint(['s']) };
 
     test('carries when every condition holds', () =>
@@ -583,8 +585,29 @@ describe('rules in order', () => {
         headSha: 's',
       }));
 
+    test('a forge-made head carries on the lenient comparison alone (#1037)', () =>
+      expect(decide(snap({ carry: carry({ digestHead: moved, forgeMade: true }) }))).toMatchObject({
+        kind: 'carry_verdict',
+      }));
+
+    test('any other head carries on an equal strict comparison, whatever the lenient one (#1037)', () =>
+      expect(
+        decide(snap({ carry: carry({ digestHead: { ...same, digest: 'd9' } }) })),
+      ).toMatchObject({ kind: 'carry_verdict' }));
+
     test.each<[string, Partial<Snapshot>]>([
-      ['the digests differ', { carry: carry({ digestHead: { digest: 'd2', complete: true } }) }],
+      [
+        'the digests differ',
+        { carry: carry({ digestHead: { digest: 'd2', strict: 's2', complete: true } }) },
+      ],
+      [
+        'the lenient digests agree but the strict ones differ on a head not forge-made (#1037)',
+        { carry: carry({ digestHead: moved }) },
+      ],
+      [
+        'a forge-made head whose lenient digests differ',
+        { carry: carry({ digestHead: { ...same, digest: 'd2' }, forgeMade: true }) },
+      ],
       [
         'the source digest is incomplete',
         { carry: carry({ digestFrom: { ...same, complete: false } }) },
@@ -597,8 +620,8 @@ describe('rules in order', () => {
         'both digests are incomplete (and empty)',
         {
           carry: carry({
-            digestFrom: { digest: '', complete: false },
-            digestHead: { digest: '', complete: false },
+            digestFrom: { digest: '', strict: '', complete: false },
+            digestHead: { digest: '', strict: '', complete: false },
           }),
         },
       ],
@@ -1457,11 +1480,14 @@ describe('GitLab: the required pipeline (#885)', () => {
   test('a running pipeline waits for CI', async () =>
     expect(decide(await gitlabSnap('running'))).toEqual({ kind: 'wait', on: 'ci' }));
 
-  test.each(['failed', 'jobless-failed'] as const)('a %s pipeline never merges', async (c) => {
-    const a = decide(await gitlabSnap(c));
-    expect(a.kind).not.toBe('merge');
-    expect(a).toMatchObject({ kind: 'enqueue', role: 'heal' });
-  });
+  test.each(['failed', 'jobless-failed', 'failed-then-skipped'] as const)(
+    'a %s pipeline never merges',
+    async (c) => {
+      const a = decide(await gitlabSnap(c));
+      expect(a.kind).not.toBe('merge');
+      expect(a).toMatchObject({ kind: 'enqueue', role: 'heal' });
+    },
+  );
 
   test.each(['skipped', 'all-jobs-skipped'] as const)(
     'a %s pipeline never merges (#980)',
@@ -1533,7 +1559,7 @@ describe('baseSync on_turn (#1007): a PR is brought up to date only on its turn 
   });
 
   test('D: a carriable approval is carried to the behind head, not updated', () => {
-    const d = { digest: 'd1', complete: true };
+    const d = { digest: 'd1', strict: 's1', complete: true };
     const carry = {
       fromVerdictId: 'v-old',
       fromHead: 'old',
@@ -1542,6 +1568,7 @@ describe('baseSync on_turn (#1007): a PR is brought up to date only on its turn 
       requestChangesAfter: false,
       digestFrom: d,
       digestHead: d,
+      forgeMade: false,
     };
     expect(decideOf(snap({ zone: onTurn, compare: behind, carry }))).toEqual({
       kind: 'carry_verdict',

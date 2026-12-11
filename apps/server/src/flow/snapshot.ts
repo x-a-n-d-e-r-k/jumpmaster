@@ -19,6 +19,7 @@ import {
   recordGatePark,
   setWaitingSince,
   setWorkItemPrFiles,
+  updatedBasesFrom,
   upsertPullRequest,
   type VerdictRow,
   verdictsForHead,
@@ -37,6 +38,7 @@ import {
   type PullFacts,
   type PullFiles,
   runnerFactsOf,
+  sameChange,
 } from '../forge/github.js';
 import { log } from '../log.js';
 import { decidedResendDue, type ForgePair, type OpResult, opKeys } from '../outbox.js';
@@ -497,6 +499,31 @@ async function findLockfile(
 }
 
 /**
+ * Whether `head` must be judged as made by the forge from `from` (#1037), read only when that
+ * decides a carry: the two digests agree on the lenient comparison but not on the strict one. It
+ * is forge-made only when the forge reads it as its own merge of `from` with a base recorded
+ * `updated` for `from` (`Forge.forgeMadeHead`). No recorded base, or a read that throws, is not.
+ */
+async function forgeMadeFor(
+  db: Db,
+  forges: ForgePair,
+  itemId: number,
+  from: string,
+  head: string,
+  digests: [ChangeDigest, ChangeDigest],
+): Promise<boolean> {
+  const [a, b] = digests;
+  if (!sameChange(a, b, true) || sameChange(a, b, false)) return false;
+  const bases = updatedBasesFrom(db, itemId, from);
+  if (bases.length === 0) return false;
+  try {
+    return await forges.author.forgeMadeHead(head, from, bases);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * The facts for carrying the item's newest verdict to `headSha`, read only when it could be
  * carried: no verdict on this head, the newest verdict a non-forced approve on another head, and
  * no request-changes after it or on its head. null otherwise, and when either digest read throws
@@ -523,6 +550,10 @@ async function carryFacts(
       forges.author.changeDigest(base, source.headSha),
       forges.author.changeDigest(base, headSha),
     ]);
+    const forgeMade = await forgeMadeFor(db, forges, itemId, source.headSha, headSha, [
+      digestFrom,
+      digestHead,
+    ]);
     return {
       fromVerdictId: source.id,
       fromHead: source.headSha,
@@ -531,6 +562,7 @@ async function carryFacts(
       requestChangesAfter,
       digestFrom,
       digestHead,
+      forgeMade,
     };
   } catch {
     return null;
@@ -540,9 +572,9 @@ async function carryFacts(
 /**
  * Carries the item's newest gate allowance on another head of the same PR to `to.headSha` when
  * only main was merged in: the same gate changes against the new merge base (gateDigest), and the
- * branch's own change unchanged (equal, complete, non-empty change digests against the base, as
- * `carriable`). Records the carried row and returns the head's allowance; undefined, recording
- * nothing, when any condition fails or a digest read throws.
+ * branch's own change unchanged (`sameChange` against the base, as `carriable`: lenient for a
+ * head the forge made, strict for any other, #1037). Records the carried row and returns the
+ * head's allowance; undefined, recording nothing, when any condition fails or a digest read throws.
  */
 async function carryAllowance(
   db: Db,
@@ -566,8 +598,11 @@ async function carryAllowance(
   } catch {
     return undefined;
   }
-  const same = from.complete && head.complete && from.digest !== '' && from.digest === head.digest;
-  if (!same) return undefined;
+  const forgeMade = await forgeMadeFor(db, forges, itemId, source.headSha, to.headSha, [
+    from,
+    head,
+  ]);
+  if (!sameChange(from, head, forgeMade)) return undefined;
   carryGateAllowance(db, source, to, now);
   return getGateAllowance(db, itemId, to.prNumber, to.headSha);
 }
@@ -909,9 +944,14 @@ export async function buildSnapshot(
   const mergeResendDue = decidedResendDue(db, mergeRow, now);
   // A lost drop its stick may still salvage holds the item like an active one (Ruling 10).
   const activeDrop = holdingDropFor(db, item.id, now) ?? null;
-  // Read only where rule 19 could use it: nothing else holds the item and the head is not behind.
+  // Read only where rule 19 could use it: nothing else holds the item and the head has no
+  // verdict. Under `baseSync: always` rule 18 brings every behind head up to date first, so only a
+  // head that is not behind is read. Under `on_turn` (#1007, #1046) a behind head not yet ready to
+  // merge goes on to rule 19, so it is read whether or not it is behind: the digests compare the
+  // head's own change against the base (three-dot), which holds for a behind head too.
+  const syncedOrOnTurn = zone.baseSync !== 'always' || compare?.behindBy === 0;
   const carry =
-    headSha && !activeDrop && !missing && compare?.behindBy === 0 && verdictsOnHead.length === 0
+    headSha && !activeDrop && !missing && syncedOrOnTurn && verdictsOnHead.length === 0
       ? await carryFacts(db, forges, item.id, base, headSha)
       : null;
   // After the upsert above, so this item's own holding reads the head just seen.

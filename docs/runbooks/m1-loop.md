@@ -147,12 +147,19 @@ Start from the M0 config. The zone gains these fields (defaults shown):
   conflicts), `maxResolveTotal` (every resolve, parks `budget exhausted: resolve-total`),
   `maxResume`, `maxReviewRepeat` and `maxNoChange`. `maxBaseSync` (default 12, at least 1)
   bounds clean base syncs: when main moves past an approved PR and the resolve merges it in with
-  the PR's own change byte-for-byte the same (an equal, complete digest of `base...head` for both
-  heads), the approval is carried to the new head without a fresh review, and that resolve is
+  the PR's own change the same (equal, complete digests of `base...head` for both heads), the
+  approval is carried to the new head without a fresh review, and that resolve is
   given back to `resolve_total` and counted in `base_sync` instead. Past the limit the item parks
   `budget exhausted: base-sync`. A changed patch, a file list GitHub cut short, a file without a
   patch (binary or too large), a forced approval or a later request-changes all mean a fresh
-  review. Retry clears every budget.
+  review. Which digest is compared depends on who made the new head (#1037). Only GitHub's own
+  update-branch merge (parents exactly the approved head and a base recorded for its update,
+  GitHub as committer, signature verified by GitHub) is compared on the `+`/`-` lines alone, so a
+  base move that shifts line numbers or edits context keeps the approval. Any other head (a
+  resolve or heal drop, any other push, an amended merge, a merge of a newer base, every GitLab
+  head) is compared on the whole diff, hunk boundaries and context lines included, with only the
+  `@@` line numbers ignored: a changed line moved to another place is reviewed. Command's gate
+  allowance is carried on the same comparison. Retry clears every budget.
 - A PR behind its base is first brought up to date by GitHub itself (`update-branch`, pinned to
   the PR head), with no drop and no model: it spends `base_sync`, never `resolve_total`, and the
   new head then goes through every check (protected paths, gate changes, the carried approval or
@@ -507,7 +514,7 @@ JM_GITHUB_REVIEWER_TOKEN JM_GITHUB_READ_TOKEN JM_JOIN_TOKEN JM_OPERATOR_TOKEN`.
 | Items park `unsupported rule: merge_queue` (or `required_deployments`) | The server merges through the API, which a merge queue or required deployment never allows. Remove that rule from the ruleset for the agent's base branch. |
 | Items park `merge rejected: …` | GitHub refused the merge on an unchanged head, often because of an unresolved conversation or a dismissed approval. Clear the cause; the server retries the merge about an hour after the refusal, or at once if you add the retry label. |
 | Items park `heal made no changes for the same findings` | Two heals in a row found nothing to change for the same review findings. Either a finding cannot be met here (waive it: mark the criterion `(manual)` in the issue, then add the retry label) or the review is wrong (say so in a comment on the issue, or fix the issue text, then add the retry label: the agents read owner comments, see "Owner comments on the issue"). |
-| Items park `heal can't reproduce a CI-only failure: <check> on <os>` | Two heals in a row changed nothing for a CI failure that ran only on macOS or Windows runners, and drops run on Linux. Open the check's job (its link is in the heal's CI failures section and the diagnose input), fix the cause by hand or on a matching machine, then add the retry label. |
+| Items park `heal can't reproduce a CI-only failure: <check> on <os>` | Two heals in a row changed nothing for a CI failure in which every failed check had a known runner and none ran on Linux (only macOS or Windows), and drops run on Linux. A failed check whose runner is not known (a commit status, a code-scanning run, another app's check, a job that could not be read) parks `heal made no changes for the same findings` instead. Open the check's job (its link is in the heal's CI failures section and the diagnose input), fix the cause by hand or on a matching machine, then add the retry label. |
 | Items park `budget exhausted: heal` after gate timeouts | A gate that times out or flakes forces "request changes", and each heal that finds nothing to fix spends the heal budget. Raise the gate's `timeoutMinutes` or fix the flaky test, then add the retry label. |
 | Items park `gate tool changed: …` or `gate script changed: …` | The PR changes what the gates run. Read the listed changes; if they are fine, approve the PR's current head as a maintainer (section 3, `overrideApprovers`), or rule `Allow these gate changes for <sha7>` on the item's parked briefing, and the next pass un-parks it. Otherwise close the PR or ask for a different change. |
 | Items park `gate tool changed: dependency added: …` on every dependency change in a pnpm project | Pin pnpm 10 or later in the root `package.json` (`"packageManager": "pnpm@10.x.y"`), make the image run that version, and set `trustPnpmBuildBlocking: true`; new registry packages then pass unless allowed to build. |

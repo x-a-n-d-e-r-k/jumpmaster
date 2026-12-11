@@ -70,7 +70,9 @@ export type BriefingKind =
   | 'goal_change'
   | 'ci_backlog'
   /** One CI failure shared by many open PRs (#991). */
-  | 'shared_failure';
+  | 'shared_failure'
+  /** A zone stalled for an hour, every crew slot held by a waiting promotion (#1041). */
+  | 'zone_stalled';
 /** Every option effect the server defines. */
 export const EFFECTS = [
   'none',
@@ -100,7 +102,10 @@ export const EFFECT_TEXT: Record<
     byKind: {
       parked: 'the item stays parked; nothing runs and nothing changes on GitHub',
       credits_required: 'recorded; nothing runs on credits and nothing changes on GitHub',
-      ci_backlog: 'Noted: the hold lifts by itself once checks start',
+      ci_backlog:
+        'Noted: the briefing is not raised again while this backlog lasts; the hold lifts by itself once checks start',
+      zone_stalled:
+        'Noted: the briefing is not raised again while this stall lasts; nothing else changes',
       shared_failure:
         'Noted: the hold lifts by itself once fewer than 3 open PRs fail this way; fix the cause on the default branch',
     },
@@ -328,6 +333,48 @@ export function raiseBriefing(db: Db, b: NewBriefing, now: Date): number {
       .run(params);
     return Number(r.lastInsertRowid);
   })();
+}
+
+/**
+ * The subject's latest briefing if Command answered it (ruled or dismissed) and it is still in
+ * force: its `source_ref` not yet cleared by `endAnsweredBriefing`. Else null. For a briefing
+ * that stands for a condition lasting over many passes (#1031): once answered it is not raised
+ * again while the condition lasts.
+ */
+export function answeredBriefingInForce(
+  db: Db,
+  zoneId: string,
+  subject: string,
+): { id: number; sourceRef: string } | null {
+  const row = db
+    .prepare(
+      `SELECT id, state, source_ref AS sourceRef FROM briefings
+         WHERE zone_id = ? AND subject = ? ORDER BY id DESC LIMIT 1`,
+    )
+    .get(zoneId, subject) as { id: number; state: string; sourceRef: string | null } | undefined;
+  if (!row || (row.state !== 'ruled' && row.state !== 'dismissed')) return null;
+  if (row.sourceRef === null || row.sourceRef === '') return null;
+  return { id: row.id, sourceRef: row.sourceRef };
+}
+
+/** Keep an answered briefing's `source_ref` current while its condition lasts (#1031). */
+export function refreshAnsweredBriefing(db: Db, id: number, sourceRef: string): void {
+  db.prepare(
+    `UPDATE briefings SET source_ref = ? WHERE id = ? AND state IN ('ruled','dismissed')`,
+  ).run(sourceRef, id);
+}
+
+/**
+ * The condition behind the subject's answered briefings is over (#1031): their `source_ref` is
+ * cleared, so they no longer count as in force and a later occurrence is briefed afresh. Their
+ * `updated_at` becomes `now`, when it was found over (#1052).
+ */
+export function endAnsweredBriefing(db: Db, zoneId: string, subject: string, now: Date): void {
+  db.prepare(
+    `UPDATE briefings SET source_ref = NULL, updated_at = ?
+       WHERE zone_id = ? AND subject = ? AND state IN ('ruled','dismissed')
+         AND source_ref IS NOT NULL`,
+  ).run(now.toISOString(), zoneId, subject);
 }
 
 export function withdrawBriefing(db: Db, zoneId: string, subject: string, now: Date): void {

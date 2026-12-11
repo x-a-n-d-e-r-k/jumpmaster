@@ -2,10 +2,10 @@ import nock from 'nock';
 import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from 'vitest';
 import { verifyCited } from '../crew/trail.js';
 import { branchProtectionProblems } from '../flow/guards.js';
-import { BASE_MOVE, githubCompare, gitlabCompare } from '../test/base-move.js';
+import { BASE_MOVE, githubCompare, gitlabCompare, MOVED_LINE } from '../test/base-move.js';
 import { ACCESS, type FakeGitLab, fakeGitLab, type GitLabJobStatus } from '../test/fake-gitlab.js';
 import { makeZone } from '../test/fixtures.js';
-import { digestCompareFiles, gitBlobSha, type TokenProvider } from './github.js';
+import { type CompareFile, digestCompareFiles, gitBlobSha, type TokenProvider } from './github.js';
 import { GitLabForge, GitLabForgeError, GitLabUnsupportedError } from './gitlab.js';
 
 const GITLAB = 'https://gitlab.example.com';
@@ -1447,7 +1447,11 @@ describe('merge requests: changeDigest', () => {
   test('a pure rename (an empty diff) is incomplete', async () => {
     const { gl, forge } = setup();
     mrRepo(gl);
-    expect(await forge.changeDigest('trunk', 'agent/one')).toEqual({ digest: '', complete: false });
+    expect(await forge.changeDigest('trunk', 'agent/one')).toEqual({
+      digest: '',
+      strict: '',
+      complete: false,
+    });
   });
 
   const diff = (o: Record<string, unknown> = {}) => ({
@@ -1495,13 +1499,40 @@ describe('merge requests: changeDigest', () => {
     const gitlab = async (body: ReturnType<typeof gitlabCompare>) =>
       digestOf(body.diffs, { compare_timeout: body.compare_timeout });
     expect(await gitlab(gitlabCompare(BASE_MOVE.before))).toEqual(github);
-    expect(digestCompareFiles(githubCompare(BASE_MOVE.shifted).files)).toEqual(github);
-    expect(await gitlab(gitlabCompare(BASE_MOVE.shifted))).toEqual(github);
+    const shifted = digestCompareFiles(githubCompare(BASE_MOVE.shifted).files);
+    expect(shifted.digest).toBe(github.digest);
+    expect(await gitlab(gitlabCompare(BASE_MOVE.shifted))).toEqual(shifted);
     expect((await gitlab(gitlabCompare(BASE_MOVE.changedLine))).digest).not.toBe(github.digest);
   });
 
+  test('the strict comparison reads GitLab compare bodies as GitHub ones (#1037)', async () => {
+    const gitlab = async (files: CompareFile[]) => {
+      const body = gitlabCompare(files);
+      return digestOf(body.diffs, { compare_timeout: body.compare_timeout });
+    };
+    const github = (files: CompareFile[]) => digestCompareFiles(githubCompare(files).files);
+    const pairs: [CompareFile[], CompareFile[], boolean][] = [
+      [MOVED_LINE.twoHunks, MOVED_LINE.oneHunk, false],
+      [MOVED_LINE.inA, MOVED_LINE.inB, false],
+      [MOVED_LINE.inA, MOVED_LINE.renumbered, true],
+    ];
+    for (const [a, b, equal] of pairs) {
+      const [ga, gb] = [await gitlab(a), await gitlab(b)];
+      expect(ga).toEqual(github(a));
+      expect(gb).toEqual(github(b));
+      expect(ga.digest).toBe(gb.digest);
+      expect(ga.strict === gb.strict).toBe(equal);
+    }
+  });
+
+  test('forgeMadeHead is false and sends nothing (#1037)', async () => {
+    const { forge, calls } = jsonForge(() => ({ body: {} }));
+    expect(await forge.forgeMadeHead('c'.repeat(40), 'a'.repeat(40), ['b'.repeat(40)])).toBe(false);
+    expect(calls).toEqual([]);
+  });
+
   test('a timed-out compare, or an empty, too_large or collapsed diff, is incomplete', async () => {
-    const incomplete = { digest: '', complete: false };
+    const incomplete = { digest: '', strict: '', complete: false };
     expect(await digestOf([diff()], { compare_timeout: true })).toEqual(incomplete);
     expect(await digestOf([diff(), diff({ new_path: 'b', diff: '' })])).toEqual(incomplete);
     expect(await digestOf([diff({ diff: null })])).toEqual(incomplete);
@@ -3229,6 +3260,50 @@ describe('required pipeline: getBranchRules and checksFor agree (#885)', () => {
     expect(r.checks.state).toBe('success');
     expect([...r.checks.names].sort()).toEqual(['build', 'lint', 'pipeline']);
     expect(r.satisfied).toBe(true);
+  });
+
+  test.each(['failed', 'running'] as const)(
+    '(#1027) a newer skipped pipeline does not hide an older %s job of the same name',
+    async (status) => {
+      const { gl, forge, sha } = pipelineSetup();
+      gl.seedPipeline({ sha, jobs: [{ name: 'build', status }] });
+      gl.seedPipeline({ sha, jobs: [{ name: 'build', status: 'skipped' }] });
+      const r = await reads(forge, sha);
+      expect(r.checks.state).toBe(status === 'failed' ? 'failure' : 'pending');
+      expect(r.checks.failed).toEqual(
+        status === 'failed' ? [{ name: 'build', conclusion: 'failure' }] : [],
+      );
+      expect(r.satisfied).toBe(false);
+    },
+  );
+
+  test('(#1027) a newer jobless skipped pipeline does not hide an older failed job', async () => {
+    const { gl, forge, sha } = pipelineSetup();
+    gl.seedPipeline({ sha, jobs: [{ name: 'build', status: 'failed' }] });
+    gl.seedPipeline({ sha, jobs: [], status: 'skipped' });
+    const r = await reads(forge, sha);
+    expect(r.checks.state).toBe('failure');
+    expect(r.checks.failed).toEqual([{ name: 'build', conclusion: 'failure' }]);
+    expect(r.satisfied).toBe(false);
+  });
+
+  test('(#1027) a newer pipeline that ran still supersedes an older failed job of the same name', async () => {
+    const { gl, forge, sha } = pipelineSetup();
+    gl.seedPipeline({ sha, jobs: [{ name: 'build', status: 'failed' }] });
+    gl.seedPipeline({ sha, jobs: [{ name: 'build', status: 'success' }] });
+    const r = await reads(forge, sha);
+    expect(r.checks).toEqual({ state: 'success', names: ['pipeline', 'build'], failed: [] });
+    expect(r.satisfied).toBe(true);
+  });
+
+  test('(#1027) rerunFailedChecks retries the older failed pipeline behind a newer skipped one', async () => {
+    const { gl, forge, sha } = pipelineSetup();
+    const { pipeline } = gl.seedPipeline({ sha, jobs: [{ name: 'build', status: 'failed' }] });
+    gl.seedPipeline({ sha, jobs: [{ name: 'build', status: 'skipped' }] });
+    expect(await forge.rerunFailedChecks(1, sha, ['build'])).toEqual({
+      runIds: [pipeline.id],
+      running: false,
+    });
   });
 
   test('a green external status alone never stands in for the pipeline, even one named pipeline', async () => {

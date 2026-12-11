@@ -899,4 +899,34 @@ describe('earliestOpenPrAt (#989)', () => {
     setWorkItemState(db, older, 'pr_open', undefined, new Date());
     expect(earliestOpenPrAt(db, 'main')).toBe('2026-02-01T01:00:00.000Z');
   });
+
+  test('a new head on the PR does not move the clock (#1038)', () => {
+    setWorkItemState(db, workItemId, 'pr_open', undefined, new Date());
+    const pr = (sha: string, when: string) =>
+      upsertPullRequest(
+        db,
+        { workItemId, number: 1, headRef: 'agent/issue-1', headSha: sha, state: 'open' },
+        new Date(when),
+      );
+    pr('s1', '2026-02-01T01:00:00.000Z');
+    pr('s2', '2026-02-01T09:00:00.000Z'); // a resolve push
+    expect(earliestOpenPrAt(db, 'main')).toBe('2026-02-01T01:00:00.000Z');
+    // The CI clock still follows the head.
+    expect(getPullRequest(db, workItemId)?.headFirstSeenAt).toBe('2026-02-01T09:00:00.000Z');
+  });
+
+  test('a new PR number for the same item counts from when the new PR was first seen (#1038)', () => {
+    setWorkItemState(db, workItemId, 'pr_open', undefined, new Date());
+    const pr = (n: number, when: string) =>
+      upsertPullRequest(
+        db,
+        { workItemId, number: n, headRef: 'agent/issue-1', headSha: 's', state: 'open' },
+        new Date(when),
+      );
+    pr(1, '2026-02-01T01:00:00.000Z');
+    pr(2, '2026-02-01T09:00:00.000Z'); // the retry after a close, same head
+    expect(earliestOpenPrAt(db, 'main')).toBe('2026-02-01T09:00:00.000Z');
+    pr(2, '2026-02-01T10:00:00.000Z');
+    expect(earliestOpenPrAt(db, 'main')).toBe('2026-02-01T09:00:00.000Z');
+  });
 });

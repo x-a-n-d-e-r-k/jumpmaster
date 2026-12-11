@@ -660,10 +660,65 @@ describe('carry facts', () => {
       fromDecision: 'approve',
       fromForced: false,
       requestChangesAfter: false,
-      digestFrom: { digest: 'd', complete: true },
-      digestHead: { digest: 'd', complete: true },
+      digestFrom: { digest: 'd', strict: 'd', complete: true },
+      digestHead: { digest: 'd', strict: 'd', complete: true },
+      forgeMade: false,
     });
     expect(decide(s)).toEqual({ kind: 'carry_verdict', fromVerdictId: 'v1', headSha: 'sha2' });
+    // Equal on the strict comparison: who made the head is not asked.
+    expect(w.f.author.calls.filter((c) => c.method === 'forgeMadeHead')).toEqual([]);
+  });
+
+  describe('whether the head is forge-made (#1037)', () => {
+    const madeReads = () => w.f.author.calls.filter((c) => c.method === 'forgeMadeHead');
+    const merge = {
+      parents: ['sha1', 'base1'],
+      committer: { name: 'GitHub', email: 'noreply@github.com' },
+      verified: true,
+    };
+    /** sha1 approved; sha2 changes the same lines as sha1, in another place. */
+    const movedLine = (updatedWith: string | null) => {
+      insertVerdict(w.db, row('v1', 'sha1', { createdAt: at(1) }));
+      if (updatedWith) setBranchUpdateOutcome(w.db, 1, 'sha1', updatedWith, 'updated', now);
+      moveHead('sha2');
+      w.f.state.digests.set('main...sha1', { digest: 'd', strict: 's1', complete: true });
+      w.f.state.digests.set('main...sha2', { digest: 'd', strict: 's2', complete: true });
+    };
+
+    test("is read with the recorded bases, and the forge's own merge carries", async () => {
+      movedLine('base1');
+      w.f.state.headCommits.set('sha2', merge);
+      const s = await snapshotOf();
+      expect(s.carry?.forgeMade).toBe(true);
+      expect(madeReads().map((c) => c.args)).toEqual([['sha2', 'sha1', ['base1']]]);
+      expect(decide(s)).toMatchObject({ kind: 'carry_verdict' });
+    });
+
+    test('no base recorded for the approved head: not forge-made, nothing read', async () => {
+      movedLine(null);
+      w.f.state.headCommits.set('sha2', merge);
+      const s = await snapshotOf();
+      expect(s.carry?.forgeMade).toBe(false);
+      expect(madeReads()).toEqual([]);
+      expect(decide(s)).toMatchObject({ kind: 'enqueue', role: 'review' });
+    });
+
+    test('a read that fails is not forge-made, and the head is reviewed', async () => {
+      movedLine('base1');
+      w.f.state.headCommits.set('sha2', merge);
+      w.f.author.failNext('forgeMadeHead', '5xx');
+      const s = await snapshotOf();
+      expect(s.carry?.forgeMade).toBe(false);
+      expect(decide(s)).toMatchObject({ kind: 'enqueue', role: 'review' });
+    });
+
+    test('lenient digests that differ are reviewed without asking who made the head', async () => {
+      movedLine('base1');
+      w.f.state.digests.set('main...sha2', { digest: 'd2', strict: 's2', complete: true });
+      const s = await snapshotOf();
+      expect(s.carry?.forgeMade).toBe(false);
+      expect(madeReads()).toEqual([]);
+    });
   });
 
   test.each<[string, VerdictRow[]]>([
@@ -706,6 +761,92 @@ describe('carry facts', () => {
     });
     expect((await snapshotOf()).carry).toBeNull();
     expect(digestReads()).toEqual([]);
+  });
+
+  describe('a behind head (#1046)', () => {
+    const behindHead = () => {
+      insertVerdict(w.db, row('v1', 'sha1', { createdAt: at(1) }));
+      moveHead('sha2');
+      w.f.state.compares.set('main...sha2', {
+        aheadBy: 1,
+        behindBy: 1,
+        baseSha: 'b2',
+        mergeBaseSha: 'b1',
+      });
+      w.f.state.checks.set('sha2', { state: 'success', names: ['ci'] });
+      w.f.state.digests.set('main...sha1', { digest: 'd', complete: true });
+      w.f.state.digests.set('main...sha2', { digest: 'd', complete: true });
+    };
+
+    test('on_turn: reads carry facts and decide carries the approval', async () => {
+      w.zone = { ...w.zone, baseSync: 'on_turn' };
+      behindHead();
+      const s = await snapshotOf();
+      expect(s.carry).toMatchObject({ fromVerdictId: 'v1', fromHead: 'sha1' });
+      expect(digestReads()).toHaveLength(2);
+      expect(decide(s)).toEqual({
+        kind: 'carry_verdict',
+        fromVerdictId: 'v1',
+        headSha: 'sha2',
+      });
+    });
+
+    test('always: no carry facts and no digest read', async () => {
+      behindHead();
+      const s = await snapshotOf();
+      expect(s.carry).toBeNull();
+      expect(digestReads()).toEqual([]);
+      expect(decide(s)).toEqual({
+        kind: 'update_branch',
+        headSha: 'sha2',
+        baseSha: 'b2',
+      });
+    });
+
+    test('on_turn: a digest read that throws leads to a review, never a carry or a park', async () => {
+      w.zone = { ...w.zone, baseSync: 'on_turn' };
+      behindHead();
+      w.f.author.failNext('changeDigest', '5xx');
+      const s = await snapshotOf();
+      expect(s.carry).toBeNull();
+      expect(s.forgeUnavailable).toBeNull();
+      expect(decide(s)).toEqual({
+        kind: 'enqueue',
+        role: 'review',
+        fingerprint: expect.any(String),
+      });
+    });
+
+    test('on_turn, starter: once it holds the carried approve and CI is green, it is updated, never merged', async () => {
+      w = zoneWorld({ baseSync: 'on_turn', identity: 'starter' });
+      itemId = w.prItem(1, 'sha1');
+      behindHead();
+      insertVerdict(w.db, row('v2', 'sha2', { createdAt: at(2) }));
+      const s = await snapshotOf();
+      expect(s.carry).toBeNull();
+      expect(decide(s)).toEqual({
+        kind: 'update_branch',
+        headSha: 'sha2',
+        baseSha: 'b2',
+      });
+    });
+
+    test('on_turn, starter: it waits for the merge reservation another item holds', async () => {
+      w = zoneWorld({ baseSync: 'on_turn', identity: 'starter' });
+      itemId = w.prItem(1, 'sha1');
+      const two = w.prItem(2, 'other2');
+      insertVerdict(w.db, {
+        ...approveRow('other2'),
+        id: 'o2',
+        workItemId: two,
+        createdAt: at(0),
+      });
+      behindHead();
+      insertVerdict(w.db, row('v2', 'sha2', { createdAt: at(2) }));
+      const s = await snapshotOf();
+      expect(s.mergeReservedBy?.itemId).toBe(two);
+      expect(decide(s)).toEqual({ kind: 'wait', on: 'merge-reservation' });
+    });
   });
 
   test('a digest read that throws leaves it null and marks no read unavailable', async () => {

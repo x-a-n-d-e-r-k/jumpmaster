@@ -1,10 +1,17 @@
 import { describe, expect, test } from 'vitest';
 import { type Briefing, listBriefings, ruleBriefing } from '../briefings.js';
-import { getGateAllowance, getWorkItem, recordGateAllowance } from '../db/repo.js';
+import {
+  getGateAllowance,
+  getWorkItem,
+  insertVerdict,
+  recordGateAllowance,
+  setBranchUpdateOutcome,
+  verdictsForItem,
+} from '../db/repo.js';
 import type { CompareFile } from '../forge/github.js';
 import { promptVersions } from '../payloads.js';
 import { syncParked } from '../sync.js';
-import { BASE_MOVE } from '../test/base-move.js';
+import { BASE_MOVE, MOVED_LINE } from '../test/base-move.js';
 import { usageCfg, type ZoneWorld, zoneWorld } from '../test/fixtures.js';
 import { plus, t0 } from '../test/helpers.js';
 import { decide } from './decide.js';
@@ -129,13 +136,69 @@ describe("carrying Command's gate allowance across a merge of main (issue #422)"
     expect(rowsFor(w, B)).toHaveLength(1);
   });
 
-  test('a base move that only shifts line numbers and context carries (#1008)', async () => {
-    const { w, id, rulingId } = await allowedAtA(BASE_MOVE.before);
+  // #1008 carried this. Since #1037 a head the forge did not make (here, nothing records a forge
+  // update of A) carries only on the strict comparison, and the edited context line differs.
+  test('a base move that edited context lines, on a head the forge did not make, parks (#1037)', async () => {
+    const { w, id } = await allowedAtA(BASE_MOVE.before);
     mergedMain(w, { files: BASE_MOVE.shifted });
+    await parksAndBriefs(w, id);
+  });
+
+  test('a head whose diff differs only in hunk line numbers carries (#1037)', async () => {
+    const { w, id, rulingId } = await allowedAtA(MOVED_LINE.inA);
+    mergedMain(w, { files: MOVED_LINE.renumbered });
     await reconcile(w, plus(t0, 11 * MIN));
     expect(stateOf(w, id)).toBe('pr_open');
     expect(openParked(w)).toEqual([]);
     expect(getGateAllowance(w.db, id, 1, B)).toMatchObject({ rulingId, carriedFromHead: A });
+  });
+
+  test('a resolve-drop head moving the allowed line into another function parks (#1037)', async () => {
+    const { w, id } = await allowedAtA(MOVED_LINE.inA);
+    mergedMain(w, { files: MOVED_LINE.inB });
+    await parksAndBriefs(w, id);
+  });
+
+  describe('a GitHub forge update of A (#1037)', () => {
+    const webFlow = { name: 'GitHub', email: 'noreply@github.com' };
+    const approveA = (w: ZoneWorld, id: number) =>
+      insertVerdict(w.db, {
+        id: 'rev-a',
+        workItemId: id,
+        headSha: A,
+        decision: 'approve',
+        forced: false,
+        summary: 'ok',
+        findingsJson: '[]',
+        gatesJson: '[]',
+        createdAt: plus(t0, 5 * MIN).toISOString(),
+      });
+
+    test("GitHub's own signed merge of A and the recorded base carries the approval and the allowance", async () => {
+      const { w, id, rulingId } = await allowedAtA(BASE_MOVE.before);
+      approveA(w, id);
+      setBranchUpdateOutcome(w.db, id, A, 'base1', 'updated', plus(t0, 6 * MIN));
+      mergedMain(w, { files: BASE_MOVE.shifted });
+      w.f.state.headCommits.set(B, { parents: [A, 'base1'], committer: webFlow, verified: true });
+      await reconcile(w, plus(t0, 11 * MIN));
+      expect(stateOf(w, id)).toBe('pr_open');
+      expect(openParked(w)).toEqual([]);
+      expect(getGateAllowance(w.db, id, 1, B)).toMatchObject({ rulingId, carriedFromHead: A });
+      expect(verdictsForItem(w.db, id).map((v) => [v.headSha, v.decision])).toEqual([
+        [A, 'approve'],
+        [B, 'approve'],
+      ]);
+    });
+
+    test('the same merge, amended (no verified signature), parks and records nothing for B', async () => {
+      const { w, id } = await allowedAtA(BASE_MOVE.before);
+      approveA(w, id);
+      setBranchUpdateOutcome(w.db, id, A, 'base1', 'updated', plus(t0, 6 * MIN));
+      mergedMain(w, { files: BASE_MOVE.shifted });
+      w.f.state.headCommits.set(B, { parents: [A, 'base1'], committer: webFlow, verified: false });
+      await parksAndBriefs(w, id);
+      expect(verdictsForItem(w.db, id).map((v) => v.headSha)).toEqual([A]);
+    });
   });
 
   test('the same base move with one `+` line different parks (#1008)', async () => {

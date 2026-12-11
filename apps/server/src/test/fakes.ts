@@ -16,7 +16,13 @@ import type {
   ReadProbe,
   RepoAccess,
 } from '../forge/github.js';
-import { digestCompareFiles, gitBlobSha, MAX_CHECK_ANNOTATIONS } from '../forge/github.js';
+import {
+  digestCompareFiles,
+  gitBlobSha,
+  type HeadCommit,
+  isForgeMerge,
+  MAX_CHECK_ANNOTATIONS,
+} from '../forge/github.js';
 
 /** A fake's issue: `authorType` defaults to `User`. */
 export type FakeIssue = Omit<ForgeIssue, 'authorType'> & { authorType?: string };
@@ -135,7 +141,12 @@ export interface FakeForgeState {
    * `changeDigest` answers, keyed `base...head`. Absent: digested from `compareFiles` with the
    * real digest, else complete and distinct per head (a head changes something of its own).
    */
-  digests: Map<string, ChangeDigest>;
+  digests: Map<string, Omit<ChangeDigest, 'strict'> & { strict?: string }>;
+  /**
+   * Head commits as GitHub's `GET …/git/commits/{sha}` reads them, judged by `forgeMadeHead` with
+   * the real `isForgeMerge`. Absent: the read 404s (rejects).
+   */
+  headCommits: Map<string, HeadCommit>;
   /** The compare response's file list for `base...head`, digested as GitHub's would be. */
   compareFiles: Map<string, CompareFile[]>;
   reviews: StateReview[];
@@ -359,6 +370,7 @@ function createState(opts: {
       return sha;
     },
     digests: new Map(),
+    headCommits: new Map(),
     compareFiles: new Map(),
     reviews: [],
     comments: [],
@@ -608,11 +620,17 @@ function forgeFor(
     changeDigest: async (base, head) => {
       const key = `${base}...${head}`;
       const seeded = state.digests.get(key);
-      if (seeded) return { ...seeded };
+      // A seeded digest without a strict one stands for the same diff read both ways.
+      if (seeded) return { ...seeded, strict: seeded.strict ?? seeded.digest };
       const files = state.compareFiles.get(key);
       return files
         ? digestCompareFiles(structuredClone(files))
-        : { digest: `change of ${head}`, complete: true };
+        : { digest: `change of ${head}`, strict: `change of ${head}`, complete: true };
+    },
+    forgeMadeHead: async (head, from, bases) => {
+      const c = state.headCommits.get(head);
+      if (!c) throw forgeError(404, `no commit ${head}`);
+      return isForgeMerge(structuredClone(c), from, bases);
     },
     listPullFiles: async (n) => {
       const seeded = state.pullFiles.get(n);

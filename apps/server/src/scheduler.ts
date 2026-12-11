@@ -209,7 +209,10 @@ export function mergeStall(
   return `waiting: no merge in ${hours}h with ${openCount} open PRs`;
 }
 
-/** Where the zone's stall clock starts: its last merge, else its earliest open PR, else null. */
+/**
+ * Where the zone's stall clock starts: its last merge (even one older than its open PRs), else when
+ * the earliest PR of its `pr_open` items was first seen (not its current head, #1038), else null.
+ */
 export const stallClockStart = (db: Db, zoneId: string): string | null =>
   lastMergeAt(db, zoneId) ?? earliestOpenPrAt(db, zoneId);
 
@@ -226,19 +229,21 @@ export function implementHold(db: Db, zone: DropZoneConfig, now: Date): string |
 }
 
 /**
- * The hold's words while the zone has an open `ci_backlog` briefing (#997), else null: its CI
- * checks wait for a runner, so a new implement would only add to the queue. The count is the
- * briefing's waiting pull requests (its `sourceRef`).
+ * The hold's words while the zone has a `ci_backlog` briefing in force (#997), else null: its CI
+ * checks wait for a runner, so a new implement would only add to the queue. In force: open, or
+ * ruled or dismissed while the same backlog lasts (#1031), its waiting pull requests (its
+ * `sourceRef`) not yet cleared. The count is those pull requests.
  */
 export function ciBacklogHold(db: Db, zoneId: string): string | null {
   const row = db
     .prepare(
-      `SELECT source_ref AS ref FROM briefings
-         WHERE zone_id = ? AND kind = 'ci_backlog' AND state = 'open' ORDER BY id LIMIT 1`,
+      `SELECT state, source_ref AS ref FROM briefings
+         WHERE zone_id = ? AND kind = 'ci_backlog' ORDER BY id DESC LIMIT 1`,
     )
-    .get(zoneId) as { ref: string | null } | undefined;
-  if (!row) return null;
+    .get(zoneId) as { state: string; ref: string | null } | undefined;
+  if (!row || !['open', 'ruled', 'dismissed'].includes(row.state)) return null;
   const n = (row.ref ?? '').split(',').filter((s) => s !== '').length;
+  if (row.state !== 'open' && n === 0) return null;
   return `waiting: CI backlog (${n} pull requests waiting for a runner)`;
 }
 

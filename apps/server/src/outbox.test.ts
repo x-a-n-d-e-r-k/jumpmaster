@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import Database from 'better-sqlite3';
 import nock from 'nock';
 import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
+import { crewBodySha } from './crew/flush.js';
 import { getCrewIssueByKey, insertCrewIssue } from './crew/store.js';
 import { MIGRATIONS } from './db/migrations.js';
 import { type Db, openDb } from './db/open.js';
@@ -2428,6 +2429,7 @@ describe('resend a lost issue filing or review after three clean reads (issue #9
           objective: 'obj',
           title: 'Crew issue',
           body: 'Do it.',
+          bodySha: crewBodySha('Do it.'),
           priority: null,
           state: 'promoted',
           createdAt: t0.toISOString(),
@@ -2537,6 +2539,77 @@ describe('resend a lost issue filing or review after three clean reads (issue #9
         });
         expect(closes()).toHaveLength(0);
         expect(calls('setLabels')).toHaveLength(1);
+      });
+
+      test('a late copy whose body was edited is not promoted: the record stays', async () => {
+        await promotedResent();
+        const e = f.state.issues.get(1);
+        if (e?.issue) e.issue.body = `Do something else.\n\n${opMarker(issueKey)}`;
+        surface(1);
+        await passes(5, 6, 7);
+        expect(labelsOf(1)).not.toContain(READY);
+        expect(labelWrites(1)).toHaveLength(0);
+        expect(f.state.issues.get(1)?.state).toBe('closed');
+        expect(f.state.issues.get(2)?.state).toBe('open');
+        expect(crewRow()).toMatchObject({ number: 2, state: 'promoted' });
+        expect(JSON.parse(getOutbox(db, issueKey)?.resultJson ?? '{}')).toMatchObject({
+          number: 2,
+        });
+        await syncDropZone(db, forges, crewZone(), at(8));
+        expect(live()).toEqual([2]);
+      });
+
+      test('a late copy closed on the forge is not promoted: the open recorded issue is kept', async () => {
+        await promotedResent();
+        f.state.closeIssue(1);
+        surface(1);
+        await passes(5, 6, 7);
+        expect(labelWrites(1)).toHaveLength(0);
+        expect(labelsOf(1)).not.toContain(READY);
+        expect(f.state.issues.get(1)?.state).toBe('closed');
+        expect(f.state.issues.get(2)?.state).toBe('open');
+        expect(crewRow()).toMatchObject({ number: 2, state: 'promoted' });
+        expect(JSON.parse(getOutbox(db, issueKey)?.resultJson ?? '{}')).toMatchObject({
+          number: 2,
+        });
+        await syncDropZone(db, forges, crewZone(), at(8));
+        expect(live()).toEqual([2]);
+      });
+
+      test('a failed read of the kept issue decides nothing; the next pass moves the record', async () => {
+        await promotedResent();
+        surface(1);
+        f.author.failNext('getIssue', { status: 503 });
+        const writes = FORGE_WRITES.flatMap((m) => calls(m)).length;
+        await passes(5);
+        // The read comes before the swap is recorded: no kept promotion is even queued.
+        expect(getOutbox(db, `labels:${crewId}:kept:1`)).toBeUndefined();
+        expect(FORGE_WRITES.flatMap((m) => calls(m))).toHaveLength(writes);
+        expect(f.state.issues.get(1)?.state).toBe('open');
+        expect(f.state.issues.get(2)?.state).toBe('open');
+        expect(crewRow()).toMatchObject({ number: 2, state: 'promoted' });
+        await passes(6, 7);
+        expect(labelWrites(1)).toHaveLength(1);
+        expect(labelsOf(1)).toContain(READY);
+        expect(f.state.issues.get(2)?.state).toBe('closed');
+        expect(crewRow()).toMatchObject({ number: 1, state: 'promoted' });
+      });
+
+      test('a read of the kept issue that returns null writes, closes and moves nothing', async () => {
+        await promotedResent();
+        surface(1);
+        const spy = vi.spyOn(f.author, 'getIssue').mockResolvedValueOnce(null);
+        const writes = FORGE_WRITES.flatMap((m) => calls(m)).length;
+        await passes(5);
+        expect(spy).toHaveBeenCalledWith(1);
+        expect(FORGE_WRITES.flatMap((m) => calls(m))).toHaveLength(writes);
+        expect(f.state.issues.get(1)?.state).toBe('open');
+        expect(f.state.issues.get(2)?.state).toBe('open');
+        expect(crewRow()).toMatchObject({ number: 2, state: 'promoted' });
+        expect(JSON.parse(getOutbox(db, issueKey)?.resultJson ?? '{}')).toMatchObject({
+          number: 2,
+        });
+        spy.mockRestore();
       });
 
       test.each([

@@ -2,6 +2,11 @@ import { createHash } from 'node:crypto';
 import { isOwnerName, isRepoName } from '@jumpmaster/protocol';
 import { Octokit } from '@octokit/rest';
 import { credentialKey, noteHeaders, noteLimited } from './github-budget.js';
+import {
+  type ConditionalCache,
+  conditionalRequestHook,
+  sharedConditionalCache,
+} from './github-cache.js';
 
 export type ForgeIssue = {
   number: number;
@@ -188,10 +193,53 @@ export type CompareFacts = {
 };
 
 /**
- * What a branch changes against its merge base with the base branch (`changeDigest`). `digest` is
- * '' when `complete` is false: a cut-short file list or a file without a patch proves nothing.
+ * What a branch changes against its merge base with the base branch (`changeDigest`), two ways
+ * (#1037). Both are computed in memory and never stored.
+ * - `digest`, the lenient comparison (#1008): each file's `+`/`-` lines and no-newline markers
+ *   only. It does not say where a changed line sits, so a line moved into another function digests
+ *   the same. Only a head the forge made itself (`Forge.forgeMadeHead`) carries on it.
+ * - `strict`: each file's whole patch, hunk boundaries and context lines included, with only the
+ *   line numbers of each `@@` header dropped. Any other head carries only on it.
+ * Both are '' when `complete` is false: a cut-short file list or a file without a patch proves
+ * nothing.
  */
-export type ChangeDigest = { digest: string; complete: boolean };
+export type ChangeDigest = { digest: string; strict: string; complete: boolean };
+
+/**
+ * Whether two change digests show the same change, read in full: on the lenient comparison when
+ * `lenient` (a forge-made head), else on the strict one. Empty digests never match.
+ */
+export function sameChange(from: ChangeDigest, head: ChangeDigest, lenient: boolean): boolean {
+  if (!from.complete || !head.complete) return false;
+  const [a, b] = lenient ? [from.digest, head.digest] : [from.strict, head.strict];
+  return a !== '' && a === b;
+}
+
+/** A commit as `forgeMadeHead` judges it: its parents, committer and signature. */
+export type HeadCommit = {
+  parents: readonly string[];
+  committer: { name?: string | null; email?: string | null } | null | undefined;
+  verified: boolean;
+};
+
+/** The committer GitHub writes on the merge commits it makes and signs itself (web-flow). */
+export const GITHUB_COMMITTER = { name: 'GitHub', email: 'noreply@github.com' } as const;
+
+/**
+ * Whether `c` is the merge commit GitHub's update-branch makes from `from` (#1037): its parents are
+ * exactly `[from, base]` for one of `bases`, GitHub is its committer, and GitHub verified its
+ * signature. Parents alone prove nothing: anyone can push a commit with those parents.
+ */
+export function isForgeMerge(c: HeadCommit, from: string, bases: readonly string[]): boolean {
+  return (
+    c.parents.length === 2 &&
+    c.parents[0] === from &&
+    bases.includes(c.parents[1] as string) &&
+    c.committer?.name === GITHUB_COMMITTER.name &&
+    c.committer?.email === GITHUB_COMMITTER.email &&
+    c.verified === true
+  );
+}
 
 export type PullFiles = { files: { path: string; previousPath?: string }[]; complete: boolean };
 
@@ -425,11 +473,23 @@ export interface Forge {
   ): Promise<{ commits: { sha: string; message: string }[]; complete: boolean }>;
   listPullFiles(number: number): Promise<PullFiles>;
   /**
-   * sha256 over the three-dot comparison `base...head` (merge base to `head`): each changed file,
-   * sorted by path, as `path NUL status NUL previousPath-or-empty NUL patch`, records joined with
-   * NUL. Two heads with equal complete digests change the same files the same way.
+   * Two sha256 digests over the three-dot comparison `base...head` (merge base to `head`): each
+   * changed file, sorted by path, as `path NUL status NUL previousPath-or-empty NUL lines`, records
+   * joined with NUL. In `digest` (lenient) `lines` are only the patch's `+`/`-` lines and
+   * no-newline markers: hunk headers and context lines are dropped, so equal lenient digests do
+   * not prove a changed line sits where it did. In `strict` `lines` are the whole patch, hunk
+   * boundaries and context lines included, with only the line numbers of each `@@` header
+   * dropped. Neither is stored. See `ChangeDigest`.
    */
   changeDigest(base: string, head: string): Promise<ChangeDigest>;
+  /**
+   * Whether `head` is the merge commit the forge made when it brought `from` up to date with one of
+   * `bases` (the bases recorded `updated` for `from`), and not a head anyone else pushed (#1037).
+   * GitHub: `isForgeMerge` over the head's commit (parents, committer, verified signature); a
+   * failed read rejects, and callers count that as not forge-made. GitLab: always false, with no
+   * request (a rebase head is not proved forge-made).
+   */
+  forgeMadeHead(head: string, from: string, bases: readonly string[]): Promise<boolean>;
   checksFor(sha: string): Promise<ChecksFacts>;
   /**
    * The `failure`-level annotations of check run `checkRunId` (`GET …/check-runs/{id}/annotations`),
@@ -530,25 +590,49 @@ function changedLines(patch: string): string {
     .join('\n');
 }
 
+/** A hunk header's line numbers: `@@ -a,b +c,d @@`, the counts optional. */
+const HUNK_NUMBERS = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/;
+
 /**
- * The digest of a comparison's file list (see `Forge.changeDigest`): each file's path, status,
- * previous path and changed lines. Never stored, so it can change without a migration.
+ * A patch for the strict comparison (#1037): every line, hunk headers and context included, with
+ * only each `@@` header's line numbers dropped (its section text kept). A final newline (GitLab's
+ * diffs end with one, GitHub's patches don't) is dropped, so both forges read alike.
+ */
+function strictLines(patch: string): string {
+  const lines = patch.split('\n');
+  if (lines.at(-1) === '') lines.pop();
+  return lines.map((l) => (l.startsWith('@@') ? l.replace(HUNK_NUMBERS, '@@ @@') : l)).join('\n');
+}
+
+const sha256 = (text: string): string => createHash('sha256').update(text).digest('hex');
+
+/**
+ * The digests of a comparison's file list (see `Forge.changeDigest`): each file's path, status,
+ * previous path and its changed lines (lenient) or its whole patch less hunk line numbers
+ * (strict). Never stored, so they can change without a migration.
  */
 export function digestCompareFiles(files: readonly CompareFile[] | undefined): ChangeDigest {
-  const incomplete: ChangeDigest = { digest: '', complete: false };
+  const incomplete: ChangeDigest = { digest: '', strict: '', complete: false };
   if (files === undefined || files.length >= COMPARE_FILES_CAP) return incomplete;
-  const records: { path: string; text: string }[] = [];
+  const records: { path: string; lenient: string; strict: string }[] = [];
   for (const f of files) {
     if (typeof f.patch !== 'string') return incomplete; // binary, or too large to show
     const fields = [f.filename, f.status, f.previous_filename ?? '', f.patch];
     // A NUL inside a field could move a record boundary: two different lists, one digest.
     if (fields.some((x) => x.includes('\0'))) return incomplete;
-    const text = [f.filename, f.status, f.previous_filename ?? '', changedLines(f.patch)];
-    records.push({ path: f.filename, text: text.join('\0') });
+    const head = [f.filename, f.status, f.previous_filename ?? ''];
+    records.push({
+      path: f.filename,
+      lenient: [...head, changedLines(f.patch)].join('\0'),
+      strict: [...head, strictLines(f.patch)].join('\0'),
+    });
   }
   records.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  const text = records.map((r) => r.text).join('\0');
-  return { digest: createHash('sha256').update(text).digest('hex'), complete: true };
+  return {
+    digest: sha256(records.map((r) => r.lenient).join('\0')),
+    strict: sha256(records.map((r) => r.strict).join('\0')),
+    complete: true,
+  };
 }
 const FAILED_CONCLUSIONS = new Set([
   'failure',
@@ -794,7 +878,13 @@ export class GitHubForge implements Forge {
     private readonly owner: string,
     private readonly repo: string,
     token: string | TokenProvider,
-    opts: { requestTimeoutMs?: number; identity?: AppForgeIdentity; budgetIdentity?: string } = {},
+    opts: {
+      requestTimeoutMs?: number;
+      identity?: AppForgeIdentity;
+      budgetIdentity?: string;
+      /** The conditional-GET cache (issue #994); absent, the process's shared one. */
+      conditionalCache?: ConditionalCache;
+    } = {},
   ) {
     // A value in the wrong slot (a token as `owner`) would end up in every request path, and
     // Octokit logs request paths. Refuse it here, and never echo it in the error.
@@ -827,6 +917,9 @@ export class GitHubForge implements Forge {
             },
           }),
     });
+    // The conditional cache wraps before the provider's hook, so it runs inside it and sees the
+    // token that hook sets; a string token is set by Octokit's own auth, innermost of all.
+    this.cacheConditionally(token, opts.conditionalCache ?? sharedConditionalCache, id);
     if (typeof token !== 'string') this.authorizeEachRequest(token);
     // An app installation's tokens rotate (every push mints one) but its budget does not: key by
     // the identity whenever one is given, so short-lived forges share one row.
@@ -837,6 +930,34 @@ export class GitHubForge implements Forge {
             (typeof token === 'string' ? token : `provider:${owner}/${repo}`)),
     );
     this.recordBudget();
+  }
+
+  /**
+   * Installs the conditional-GET hook (issue #994) in both auth modes. Entries are keyed by a
+   * SHA-256 of the credential: the string token, or for a provider the forge's identity plus the
+   * token the provider set on this request, so a rotated token never reads another's entries.
+   */
+  private cacheConditionally(
+    token: string | TokenProvider,
+    cache: ConditionalCache,
+    id: AppForgeIdentity | undefined,
+  ): void {
+    const where = id
+      ? appBudgetIdentity(this.owner, id.appId, id.slug)
+      : `provider:${this.owner}/${this.repo}`;
+    const keyOf =
+      typeof token === 'string'
+        ? (() => {
+            const key = credentialKey(token ? `token\n${token}` : 'anonymous');
+            return () => key;
+          })()
+        : (headers: Record<string, unknown>) => {
+            const auth = headers.authorization;
+            return credentialKey(
+              `provider\n${where}\n${typeof auth === 'string' ? auth : 'anonymous'}`,
+            );
+          };
+    this.octokit.hook.wrap('request', conditionalRequestHook(cache, keyOf));
   }
 
   /**
@@ -1363,6 +1484,24 @@ export class GitHubForge implements Forge {
       per_page: 1,
     });
     return digestCompareFiles(data.files);
+  }
+
+  async forgeMadeHead(head: string, from: string, bases: readonly string[]): Promise<boolean> {
+    if (bases.length === 0) return false;
+    const { data } = await this.octokit.rest.git.getCommit({
+      owner: this.owner,
+      repo: this.repo,
+      commit_sha: head,
+    });
+    return isForgeMerge(
+      {
+        parents: (data.parents ?? []).map((p) => p.sha),
+        committer: data.committer,
+        verified: data.verification?.verified === true,
+      },
+      from,
+      bases,
+    );
   }
 
   async listPullFiles(number: number): Promise<PullFiles> {

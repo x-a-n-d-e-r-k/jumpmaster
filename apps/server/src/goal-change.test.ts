@@ -577,6 +577,7 @@ describe('checksPass on GitLab reads (#885)', () => {
     'jobless-failed',
     'skipped',
     'all-jobs-skipped',
+    'failed-then-skipped',
   ] as const)('a GitLab head with pipeline %s does not pass', async (c) => {
     const r = await gitlabPipelineReads(c);
     expect(checksPass(zone, r.requiredChecks, r.checks)).toBe(false);

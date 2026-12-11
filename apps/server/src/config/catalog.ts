@@ -556,7 +556,7 @@ const WORDS: Words[] = [
   z_(
     'mergeStallHours',
     'Hours without a merge before new work waits',
-    'No new implement drop starts while the project has 3 or more open pull requests and none has merged for this many hours. 0 turns it off.',
+    'No new implement drop starts while the project has 3 or more open pull requests and its last merge was this many hours ago or more, even when the pull requests opened since. With no merge ever, the hours count from when the oldest open pull request opened; new pushes to it do not restart them. 0 turns it off.',
     'number',
   ),
   z_(

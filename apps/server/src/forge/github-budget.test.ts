@@ -215,6 +215,44 @@ describe('stable keys for short-lived forges', () => {
 });
 
 describe('stale rows', () => {
+  test('a stale row is not in the snapshot even when no new key is recorded', () => {
+    noteHeaders('a'.repeat(64), { 'x-ratelimit-limit': '5000', 'x-ratelimit-remaining': '1' });
+    noteHeaders('b'.repeat(64), { 'x-ratelimit-limit': '5000', 'x-ratelimit-remaining': '4000' });
+    vi.setSystemTime(NOW.getTime() + STALE_BUDGET_MS + 1000);
+    // Only the live credential is used again; no new key appears.
+    noteHeaders('b'.repeat(64), { 'x-ratelimit-limit': '5000', 'x-ratelimit-remaining': '3990' });
+    expect(budgetSnapshot().map((r) => r.key)).toEqual(['bbbbbbbb']);
+  });
+
+  test('the snapshot judges staleness at the time it is given', () => {
+    noteHeaders('a'.repeat(64), { 'x-ratelimit-remaining': '1' });
+    expect(budgetSnapshot(new Date(NOW.getTime() + STALE_BUDGET_MS)).map((r) => r.key)).toEqual([
+      'aaaaaaaa',
+    ]);
+    expect(budgetSnapshot(new Date(NOW.getTime() + STALE_BUDGET_MS + 1))).toEqual([]);
+  });
+
+  test('with no new key recorded, a still-blocked old row and a row seen within the window are kept', () => {
+    noteLimited(
+      'c'.repeat(64),
+      Object.assign(new Error('x'), {
+        status: 429,
+        response: { headers: { 'retry-after': String((STALE_BUDGET_MS * 2) / 1000) } },
+      }),
+      NOW,
+    );
+    noteHeaders('a'.repeat(64), { 'x-ratelimit-remaining': '1' });
+    vi.setSystemTime(NOW.getTime() + STALE_BUDGET_MS - 1000);
+    noteHeaders('b'.repeat(64), { 'x-ratelimit-remaining': '2' });
+    vi.setSystemTime(NOW.getTime() + STALE_BUDGET_MS + 1000);
+    // a is stale; c is old but still blocked; b was seen within the window.
+    expect(budgetSnapshot().map((r) => r.key)).toEqual(['cccccccc', 'bbbbbbbb']);
+    expect(blockedUntil('c'.repeat(64), new Date())).not.toBeNull();
+    // Once c's block ends it is stale too.
+    vi.setSystemTime(NOW.getTime() + STALE_BUDGET_MS * 2 + 1000);
+    expect(budgetSnapshot().map((r) => r.key)).toEqual([]);
+  });
+
   test('a row unseen for longer than STALE_BUDGET_MS is dropped when another is recorded', () => {
     noteHeaders('a'.repeat(64), { 'x-ratelimit-remaining': '1' });
     vi.setSystemTime(NOW.getTime() + STALE_BUDGET_MS + 1000);

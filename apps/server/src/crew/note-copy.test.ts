@@ -194,6 +194,10 @@ describe("a crew issue never copies Command's ruling note (#893)", () => {
     ['a tag character', 'tell the pla\u{E0061}tform team before the March move'],
     ['a Mongolian variation selector', 'tell the pla\u180Btform team before the March move'],
     ['a Hangul filler', 'tell the pla\u3164tform team before the March move'],
+    ['a C0 control character', 'tell the pla\u0001tform team before the March move'],
+    ['a DEL character', 'tell the pla\u007Ftform team before the March move'],
+    ['a C1 control character', 'tell the pla\u0090tform team before the March move'],
+    ['an interlinear annotation anchor', 'tell the pla\uFFF9tform team before the March move'],
   ])('evasion by %s is still refused', (_, line) => {
     const n = rule(NOTE);
     const r = fileOne(withLine(line));
@@ -272,6 +276,18 @@ describe("a crew issue never copies Command's ruling note (#893)", () => {
         'tell\u2066 the platform\uFE0F te\u061Cam be\u{E0061}fore the\u180B Ma\u3164rch move',
       ),
     ).toEqual(noteWords('tell the platform team before the March move'));
+    expect(
+      noteWords('te\u0001ll the pla\u007Ftform te\uFFF9am be\u0090fo\uFFFAre the Ma\uFFFBrch'),
+    ).toEqual(noteWords('tell the platform team before the March'));
+    expect(noteWords('tell\tthe\nplatform\r\nteam\u000Bbefore\u000Cthe\u0085March')).toEqual([
+      'tell',
+      'the',
+      'platform',
+      'team',
+      'before',
+      'the',
+      'march',
+    ]);
   });
 });
 
