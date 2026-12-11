@@ -199,6 +199,51 @@ describe('capabilities and lease logging', () => {
     expect((err as Error).message.length).toBeLessThan(600);
   });
 
+  test('a network failure on lease logs its cause code and host, once a minute (#1061)', async () => {
+    let now = 0;
+    const lines: string[] = [];
+    const log = leaseLogger(
+      (l) => lines.push(l),
+      () => now,
+    );
+    const dns = () =>
+      new TypeError('fetch failed', {
+        cause: Object.assign(new Error('getaddrinfo'), {
+          code: 'ENOTFOUND',
+          hostname: 'h.example',
+        }),
+      });
+    // Through the real client: its lease rejects with what fetch threw.
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw dns();
+      }),
+    );
+    log.error(await new StickClient('http://127.0.0.1:1', 't', { info }).lease(1).catch((e) => e));
+    log.error(dns());
+    const refused = new TypeError('fetch failed', {
+      cause: Object.assign(new Error('connect'), { code: 'ECONNREFUSED' }),
+    });
+    log.error(refused);
+    expect(lines).toEqual([
+      'lease error: fetch failed (ENOTFOUND h.example)',
+      'lease error: fetch failed (ECONNREFUSED)',
+    ]);
+    now = 60_000;
+    log.error(dns());
+    expect(lines[2]).toBe('lease error: fetch failed (ENOTFOUND h.example)');
+    // Other errors keep their text: a TypeError with no coded cause, and a non-Error.
+    log.error(new TypeError('fetch failed'));
+    log.error(new Error('lease failed: 409 {"error":"x"}'));
+    log.error('plain');
+    expect(lines.slice(3)).toEqual([
+      'lease error: fetch failed',
+      'lease error: lease failed: 409 {"error":"x"}',
+      'lease error: plain',
+    ]);
+  });
+
   test('the stick logs a non-2xx lease body and skip reasons at most once a minute', () => {
     let now = 0;
     const lines: string[] = [];

@@ -2,7 +2,13 @@ import { type Briefing, isNotice } from '../briefings.js';
 import type { Pending } from '../config/confirm.js';
 import { ACTIVE_DROP_STATES, type WorkItem } from '../db/repo.js';
 import { STICK_LIVE_MS } from '../doctor/checks.js';
-import { ACTIVITY_DROPS_HREF, ACTIVITY_WORK_HREF, projectHref, SYSTEM_HREF } from './links.js';
+import {
+  ACTIVITY_DROPS_HREF,
+  ACTIVITY_WORK_HREF,
+  projectHref,
+  SYSTEM_HREF,
+  SYSTEM_STICKS_HREF,
+} from './links.js';
 import type { HomeState, StickLine } from './pages.js';
 import { relativeTime } from './time.js';
 import { type ZoneRef, zoneName, zoneNamer } from './zone-name.js';
@@ -249,11 +255,25 @@ export interface FailingCheck {
   summary: string;
 }
 
-/** What a Needs you row is, ranked in this order (#625): checks first, parked work last. */
-export const NEEDS_KINDS = ['check', 'change', 'briefing', 'parked'] as const;
+/**
+ * An enrolled stick that has not asked for work in over STICK_GONE_MS (#1061): a row of Needs you
+ * while it is gone. `since` is its last-seen time, or when it enrolled if it never was seen.
+ */
+export interface GoneStick {
+  name: string;
+  lastSeenAt: string | null;
+  since: string;
+}
+
+/**
+ * What a Needs you row is, ranked in this order (#625): checks first, parked work last. A gone
+ * stick (#1061) ranks with the checks: a share of the capacity is missing until it is back.
+ */
+export const NEEDS_KINDS = ['check', 'stick', 'change', 'briefing', 'parked'] as const;
 export type NeedsKind = (typeof NEEDS_KINDS)[number];
 const NEEDS_CHIP: Record<NeedsKind, string> = {
   check: 'Failing check',
+  stick: 'Stick gone',
   change: 'Guarded change',
   briefing: 'Briefing',
   parked: 'Parked',
@@ -284,6 +304,8 @@ export interface NeedsInputs {
   pending?: readonly PendingLine[];
   briefings?: readonly Briefing[];
   items: readonly WorkItem[];
+  /** The gone sticks (`goneStickLines`), read from the sticks table, not the doctor's run. */
+  goneSticks?: readonly GoneStick[];
   now: Date;
 }
 
@@ -361,6 +383,13 @@ export function needsRows(s: NeedsInputs): NeedsRow[] {
       kind: 'check',
       what: `${name(zoneId)}: ${plural(fails.length, 'failing check')} (${fails.map((f) => `<code>${esc(f.id)}</code>`).join(', ')})`,
       action: { label: 'Fix in System', href: SYSTEM_HREF },
+    });
+
+  for (const g of s.goneSticks ?? [])
+    rows.push({
+      kind: 'stick',
+      what: `<strong>${esc(g.name)}</strong> ${g.lastSeenAt ? 'last asked for work' : 'enrolled, never seen,'} ${when(g.since, s.now)}: check its log for <code>lease error</code>`,
+      action: { label: 'See the sticks', href: SYSTEM_STICKS_HREF },
     });
 
   return rankNeeds(rows);

@@ -19,7 +19,7 @@ import {
   type ZoneMode,
 } from './db/repo.js';
 import type { Pages } from './doctor/actions.js';
-import { type DoctorCheck, doctorDropWait, liveSticks } from './doctor/checks.js';
+import { type DoctorCheck, doctorDropWait, goneSticks, liveSticks } from './doctor/checks.js';
 import { latestDoctorRun } from './doctor/run.js';
 import { isReservationReason } from './flow/decide.js';
 import { type BudgetRow, budgetSnapshot, hhmmUtc } from './forge/github-budget.js';
@@ -29,6 +29,7 @@ import { missingWords } from './missing-words.js';
 import { isBlocked, isOverlapReason, mergeStall, openPrCap, stallClockStart } from './scheduler.js';
 import { redactionList } from './scrub.js';
 import { isSharedFailureReason } from './shared-failure.js';
+import type { GoneStick } from './ui/floor.js';
 import {
   goalConfirmHref,
   PROJECTS_HREF,
@@ -761,6 +762,19 @@ export function cannotRunText(sticks: { name: string; missing: string[] }[]): st
   const words = (missing: string[]) => missing.map(missingWords).join(', ');
   if (shared.length > 0) return `no live stick has ${words(shared)}`;
   return `no live stick can run it (${sticks.map((s) => `${s.name} lacks ${words(s.missing)}`).join('; ')})`;
+}
+
+/**
+ * The enrolled sticks gone longer than STICK_GONE_MS (#1061), for Home's Needs you: read from the
+ * sticks table now, so a gone stick shows without a doctor run, and leaves once it is seen again
+ * or removed (`listSticks` skips a removed one).
+ */
+export function goneStickLines(db: Db, now: Date): GoneStick[] {
+  return goneSticks(listSticks(db), now).map((s) => ({
+    name: s.name,
+    lastSeenAt: s.lastSeenAt,
+    since: s.lastSeenAt ?? s.createdAt,
+  }));
 }
 
 /** Stamps the end of a pass (main.ts), so the status knows it across a restart. */

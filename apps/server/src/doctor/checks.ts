@@ -299,6 +299,11 @@ export const CHECK_TIMEOUT_MS = 60_000;
 const MAX_LISTED_HOSTS = 10;
 /** A stick is live when it asked for work this recently. */
 export const STICK_LIVE_MS = 120_000;
+/**
+ * A stick is gone when it has not asked for work for longer than this (never seen: enrolled longer
+ * ago). Between STICK_LIVE_MS and this is a restart or an upgrade, which is not worth a warning.
+ */
+export const STICK_GONE_MS = 15 * 60_000;
 const TOKEN_WARN_DAYS = 330;
 const TOKEN_LIFE_DAYS = 365;
 const TOKEN_EXPIRY_WARN_MS = 14 * 86_400_000;
@@ -790,6 +795,31 @@ export const liveSticks = (sticks: Stick[], now: Date): Stick[] =>
     (s) => s.lastSeenAt !== null && now.getTime() - Date.parse(s.lastSeenAt) <= STICK_LIVE_MS,
   );
 
+/** When a stick last asked for work, or when it enrolled if it never has. */
+const stickSince = (s: Stick): string => s.lastSeenAt ?? s.createdAt;
+
+/** The enrolled sticks that have not asked for work in over STICK_GONE_MS (#1061). */
+export const goneSticks = (sticks: Stick[], now: Date): Stick[] =>
+  sticks.filter((s) => now.getTime() - Date.parse(stickSince(s)) > STICK_GONE_MS);
+
+/** A gone stick's silence, coarse: `2d 20h`, `3h 5m`, `16m`. */
+export function goneFor(s: Stick, now: Date): string {
+  const m = Math.max(0, Math.floor((now.getTime() - Date.parse(stickSince(s))) / 60_000));
+  const d = Math.floor(m / 1440);
+  const h = Math.floor((m % 1440) / 60);
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m % 60}m`;
+  return `${m}m`;
+}
+
+/** One gone stick, as the doctor and Needs you name it: since when, and for how long. */
+export function goneText(s: Stick, now: Date): string {
+  const at = s.lastSeenAt
+    ? `has not asked for work since ${s.lastSeenAt}`
+    : `has never asked for work since it enrolled at ${s.createdAt}`;
+  return `${s.name} ${at} (${goneFor(s, now)})`;
+}
+
 /**
  * Why a queued doctor drop in `zone` has not started, from what the lease route goes by: the kill
  * switch, the zone's mode, the usage gate (dispatchGate) and the live sticks' capabilities. A doctor
@@ -843,6 +873,14 @@ function stickSeenCheck(d: DoctorDeps, sticks: Stick[]): DoctorCheck {
       status: 'fail',
       summary: `no stick has asked for work in the last ${STICK_LIVE_MS / 60_000} minutes: ${stale.map(seen).join('; ')}`,
       fix: 'Check that the stick is running and can reach the server: docker compose ps, then docker compose logs stick. If the host restarted and the stick did not come back, make Docker start at boot and start the services with docker compose up -d (install runbook, Start at boot).',
+    };
+  const gone = goneSticks(stale, now);
+  if (gone.length > 0)
+    return {
+      ...base,
+      status: 'warn',
+      summary: `${gone.map((s) => goneText(s, now)).join('; ')}; live: ${live.map(seen).join('; ')}`,
+      fix: "Check that stick's log (docker compose logs stick on its host) for `lease error`. A stick that cannot reach the server usually has a network or DNS problem on its host: restarting the stick container (docker compose restart stick) picks up the host's current resolver. A stick you retired is removed with jumpmaster ctl sticks remove <name>.",
     };
   return {
     ...base,

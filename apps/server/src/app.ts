@@ -82,7 +82,7 @@ import {
 import { AppManifestStore } from './setup/app-manifest-state.js';
 import { registerGitHubAppInstalledRoutes } from './setup/github-app-installed.js';
 import { registerGitHubAppRoutes } from './setup/github-app-routes.js';
-import { buildStatus, projectFails } from './status.js';
+import { buildStatus, goneStickLines, projectFails } from './status.js';
 import { lastSyncResult } from './sync.js';
 import { transcriptPruned } from './transcripts.js';
 import { registerAuthPages } from './ui/auth-pages.js';
@@ -499,6 +499,7 @@ export function createApp(
       pending: pendingLinesFor(req),
       briefings: floorBriefings(deps.db, zones).listed,
       items: zones.flatMap((z) => listWorkItems(deps.db, z.id)),
+      goneSticks: goneStickLines(deps.db, deps.now()),
       now: deps.now(),
     }).length;
   };
@@ -730,6 +731,7 @@ export function createApp(
       usage: usageView(db, config, at),
       pending,
       doctorFails: projectFails(latestDoctorRun(db)?.checks ?? [], config.dropZones),
+      goneSticks: goneStickLines(db, at),
       needsAll: req.query.needs === 'all',
     });
     return reply.type('text/html; charset=utf-8').send(withCsrf(req, html));
