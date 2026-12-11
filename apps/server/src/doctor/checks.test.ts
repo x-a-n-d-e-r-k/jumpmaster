@@ -331,6 +331,14 @@ describe('global checks', () => {
       expect(c.fix).toContain('jumpmaster ctl sticks remove <name>');
     });
 
+    test('the gone-stick fix also names the free-space floor, which stops leasing without a lease error (#1063)', async () => {
+      const c = one(await withSecond(3_600_000).run(), 'stick.seen');
+      expect(c.status).toBe('warn');
+      expect(c.fix).toContain('lease error');
+      expect(c.fix).toContain('is below the floor: not leasing');
+      expect(c.fix).toContain('free disk space');
+    });
+
     test('a stick inside the restart window is not gone: pass, with the not-seen note', async () => {
       // Past STICK_LIVE_MS, inside STICK_GONE_MS: a warn here would mean the wrong threshold.
       const c = one(await withSecond(10 * 60_000).run(), 'stick.seen');

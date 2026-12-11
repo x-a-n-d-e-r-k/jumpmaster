@@ -388,7 +388,7 @@ export function needsRows(s: NeedsInputs): NeedsRow[] {
   for (const g of s.goneSticks ?? [])
     rows.push({
       kind: 'stick',
-      what: `<strong>${esc(g.name)}</strong> ${g.lastSeenAt ? 'last asked for work' : 'enrolled, never seen,'} ${when(g.since, s.now)}: check its log for <code>lease error</code>`,
+      what: `<strong>${esc(g.name)}</strong> ${g.lastSeenAt ? 'last asked for work' : 'enrolled, never seen,'} ${when(g.since, s.now)}: check its log for <code>lease error</code> (it cannot reach the server) or <code>is below the floor: not leasing</code> (free disk space on its host)`,
       action: { label: 'See the sticks', href: SYSTEM_STICKS_HREF },
     });
 

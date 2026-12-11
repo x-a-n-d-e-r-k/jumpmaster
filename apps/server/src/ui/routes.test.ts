@@ -792,6 +792,32 @@ describe("a gone stick in Home's Needs you (#1061)", () => {
   });
 });
 
+describe("a gone stick's Needs you row names both causes of silence (#1063)", () => {
+  const ADVERT = {
+    capabilities: [],
+    imagePolicy: 'allowlist' as const,
+    version: '1',
+    pinnedImages: [],
+  };
+
+  test('an unreachable server (lease error) and free space below the floor (not leasing)', async () => {
+    const h = await harness({ live: true, zone: { protectedPaths: [...DEFAULT_PROTECTED_PATHS] } });
+    for (const { id } of h.db.prepare('SELECT id FROM sticks').all() as { id: string }[])
+      stampStick(h.db, id, ADVERT, h.now());
+    insertStick(h.db, { id: 'b', name: 'stick-b', tokenHash: 'hb', slots: 1 });
+    // A stick below the free-space floor stops calling the lease route, so it goes quiet too.
+    stampStick(h.db, 'b', ADVERT, new Date(h.now().getTime() - 3_600_000));
+    const html = (await h.view('/')).body;
+    const at = html.indexOf('data-kind="stick"');
+    expect(at).toBeGreaterThan(-1);
+    const row = html.slice(at, html.indexOf('</li>', at));
+    expect(row).toContain('<strong>stick-b</strong>');
+    expect(row).toContain('<code>lease error</code>');
+    expect(row).toContain('is below the floor: not leasing');
+    expect(row).toContain('free disk space');
+  });
+});
+
 describe('/work and /drops list pages (#119)', () => {
   async function lists() {
     const h = await harness({ extraZones: [{ id: 'ref', repo: 'octo/ref' }] });
