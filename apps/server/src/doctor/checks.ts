@@ -880,7 +880,7 @@ function stickSeenCheck(d: DoctorDeps, sticks: Stick[]): DoctorCheck {
       ...base,
       status: 'warn',
       summary: `${gone.map((s) => goneText(s, now)).join('; ')}; live: ${live.map(seen).join('; ')}`,
-      fix: "Check that stick's log (docker compose logs stick on its host) for `lease error`. A stick that cannot reach the server usually has a network or DNS problem on its host: restarting the stick container (docker compose restart stick) picks up the host's current resolver. A stick you retired is removed with jumpmaster ctl sticks remove <name>.",
+      fix: "Check that stick's log (docker compose logs stick on its host). `lease error` means it cannot reach the server, usually a network or DNS problem on its host: restarting the stick container (docker compose restart stick) picks up the host's current resolver. `free space <n> bytes is below the floor: not leasing` means it reaches the server but stopped asking for work: free disk space on its host, and it leases again within about 30 seconds. A stick you retired is removed with jumpmaster ctl sticks remove <name>.",
     };
   return {
     ...base,

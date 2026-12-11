@@ -1901,9 +1901,13 @@ did not come back, Docker is not starting at boot, or the services were last sto
 
 While another stick is live, a stick that has not asked for work in over 15 minutes is a warn,
 named with its last-seen time, and has its own row in Home's Needs you until it is seen again
-or removed. Its log says why it can't reach the server: `lease error: fetch failed (ENOTFOUND
-<host>)` is a DNS problem on the stick's host, and restarting the stick container
-(`docker compose restart stick`) picks up the host's current resolver. Remove a retired stick
+or removed. A stick goes quiet for one of two reasons, and its log (`docker compose logs stick`
+on its host) says which. `lease error` means it can't reach the server: `lease error: fetch
+failed (ENOTFOUND <host>)` is a DNS problem on the stick's host, and restarting the stick
+container (`docker compose restart stick`) picks up the host's current resolver. `free space <n>
+bytes is below the floor: not leasing` means it reaches the server but has stopped asking for
+work ([Sticks](#sticks), free space below 10 GiB): free disk space on its host, and it leases again
+within about 30 seconds; restarting does not help. Remove a retired stick
 with `jumpmaster ctl sticks remove <name>`. A stick seen 2 to 15 minutes ago is restarting or
 upgrading, and the check still passes.
 
