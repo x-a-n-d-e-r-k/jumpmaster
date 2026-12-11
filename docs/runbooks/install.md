@@ -1180,7 +1180,8 @@ capability (`gitlab-ca-v1`). A zone without `gitlab.caCert` does not need it.
 
 When the server does not trust the host's certificate, the doctor's GitLab checks say so and point
 to `gitlab.caCert`: to set it when the zone has none, or, when it has one, to check that it is the
-certificate of the CA that issued the host's (with any intermediate).
+certificate of the CA that issued the host's (with any intermediate). The test of a read deploy
+token under Settings → Credentials says so too.
 
 ### The stick's egress ceiling
 

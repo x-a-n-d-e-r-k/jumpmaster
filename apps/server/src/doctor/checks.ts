@@ -54,6 +54,7 @@ import {
   type ReadProbe,
 } from '../forge/github.js';
 import { type BudgetRow, budgetSnapshot, hhmmUtc } from '../forge/github-budget.js';
+import { GitLabForgeError } from '../forge/gitlab.js';
 import { gitlabPushHost } from '../forge/gitlab-host.js';
 import {
   InstallationCheckError,
@@ -91,7 +92,7 @@ import {
   testAppEntry,
 } from '../vault/credentials.js';
 import type { GitHubAppEntry } from '../vault/github-app-entries.js';
-import { testGitlabReadEntry } from '../vault/gitlab-pat-entries.js';
+import { GITLAB_TLS_UNTRUSTED, testGitlabReadEntry } from '../vault/gitlab-pat-entries.js';
 import type { CredentialProblem } from '../vault/problems.js';
 import {
   credentialFor,
@@ -434,11 +435,20 @@ function gitlabTlsUntrusted(
 ): Pick<DoctorCheck, 'status' | 'summary' | 'fix'> {
   return {
     status: 'warn',
-    summary: `could not ${what} with the ${who} token: the server does not trust the certificate of the zone's GitLab host (${gitlab.baseUrl}); the check did not run`,
-    fix: gitlab.hasCaCert
-      ? `The certificate stored in the zone's gitlab.caCert does not verify ${gitlab.baseUrl}: check it is the certificate of the CA that issued the host's certificate (with any intermediate), then run the doctor again.`
-      : `If ${gitlab.baseUrl} has a certificate from a private (company) CA, set that CA's certificate in gitlab.caCert with jumpmaster ctl zones set ${gitlab.zoneId} gitlab.caCert=<json> (the PEM as a JSON string), then run the doctor again.`,
+    summary: `could not ${what} with the ${who} token: ${gitlabTlsCause(gitlab)}; the check did not run`,
+    fix: gitlabTlsFix(gitlab),
   };
+}
+
+/** Why a GitLab read got no answer when the host's certificate is not trusted. */
+const gitlabTlsCause = (gitlab: GitLabTarget): string =>
+  `the server does not trust the certificate of the zone's GitLab host (${gitlab.baseUrl})`;
+
+/** The `gitlab.caCert` fix for an untrusted GitLab host certificate; never the PEM. */
+function gitlabTlsFix(gitlab: GitLabTarget): string {
+  return gitlab.hasCaCert
+    ? `The certificate stored in the zone's gitlab.caCert does not verify ${gitlab.baseUrl}: check it is the certificate of the CA that issued the host's certificate (with any intermediate), then run the doctor again.`
+    : `If ${gitlab.baseUrl} has a certificate from a private (company) CA, set that CA's certificate in gitlab.caCert with jumpmaster ctl zones set ${gitlab.zoneId} gitlab.caCert=<json> (the PEM as a JSON string), then run the doctor again.`;
 }
 
 /**
@@ -1147,8 +1157,16 @@ type ZoneReads = {
     () => Promise<Read<Awaited<ReturnType<Forge['repoAccess']>>>>
   >;
   branch: () => Promise<string>;
-  /** The reviewer's rules read is null in starter mode, which has no reviewer identity. */
-  rules: () => Promise<{ author: BranchRulesRead; reviewer: BranchRulesRead | null }>;
+  /**
+   * The reviewer's rules read is null in starter mode, which has no reviewer identity. A failed
+   * read is `unavailable`; `tls` names the identities whose read failed because the server does
+   * not trust the GitLab host's certificate (a GitLab forge's `tls` error; never on GitHub).
+   */
+  rules: () => Promise<{
+    author: BranchRulesRead;
+    reviewer: BranchRulesRead | null;
+    tls: Identity[];
+  }>;
   /**
    * An app role's installation grant (`installationGrant`), read once per run and bound to half
    * the check deadline: `null` with no such dependency, `undefined` when the read failed or was late.
@@ -1220,13 +1238,22 @@ function zoneReads(d: DoctorDeps, zone: DropZoneConfig): ZoneReads {
     rules: once(async () => {
       const b = await branch();
       const rev = pair().reviewer;
+      const tls: Identity[] = [];
+      const unavailable =
+        (who: Identity) =>
+        (e: unknown): BranchRulesRead => {
+          if (e instanceof GitLabForgeError && e.tls) tls.push(who);
+          return { kind: 'unavailable' };
+        };
       const [author, reviewer] = await Promise.all([
-        pair()
-          .author.getBranchRules(b)
-          .catch((): BranchRulesRead => ({ kind: 'unavailable' })),
-        rev ? rev.getBranchRules(b).catch((): BranchRulesRead => ({ kind: 'unavailable' })) : null,
+        pair().author.getBranchRules(b).catch(unavailable('author')),
+        rev ? rev.getBranchRules(b).catch(unavailable('reviewer')) : null,
       ]);
-      return { author, reviewer };
+      return {
+        author,
+        reviewer,
+        tls: (['author', 'reviewer'] as const).filter((w) => tls.includes(w)),
+      };
     }),
   });
 }
@@ -2377,6 +2404,12 @@ async function gitlabBranchRulesCheck(
     };
   }
   const problems = branchProtectionProblems(rules, zone);
+  const tlsWho = rules.tls[0];
+  if (problems === null && tlsWho !== undefined)
+    return {
+      ...base,
+      ...gitlabTlsUntrusted(tlsWho, `read the branch rules for ${branch}`, gitlabTarget(zone)),
+    };
   if (problems === null)
     return {
       ...base,
@@ -3313,6 +3346,15 @@ async function gitlabPrivateCloneCheck(
         summary: `GitLab rejected the read deploy token (${entry}) with HTTP ${t.status}: the clone container can't clone ${zone.repo}`,
         fix: `Create ${deployToken} (replacing the value there), or remove that entry so the clone falls back to the author token.`,
       };
+    if (t.problem === GITLAB_TLS_UNTRUSTED) {
+      const gitlab = gitlabTarget(zone);
+      return {
+        ...base,
+        status: 'warn',
+        summary: `could not test the read deploy token (${entry}) against ${zone.repo}: ${gitlabTlsCause(gitlab)}; the check did not run`,
+        fix: gitlabTlsFix(gitlab),
+      };
+    }
     return {
       ...base,
       status: 'warn',
