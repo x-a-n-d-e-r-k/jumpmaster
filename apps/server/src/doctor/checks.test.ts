@@ -302,6 +302,69 @@ describe('global checks', () => {
     });
   });
 
+  describe('stick.seen warns of a gone stick while another is live (#1061)', () => {
+    const ADVERT = {
+      capabilities: [],
+      imagePolicy: 'signed' as const,
+      version: null,
+      pinnedImages: [],
+    };
+    /** The world's live stick-1, and stick-2 last seen `ms` ago (null: never seen, enrolled `enrolledMs` ago). */
+    const withSecond = (ms: number | null, enrolledMs = 0) => {
+      const w = world();
+      insertStick(w.db, { id: 's2', name: 'stick-2', tokenHash: 'h2', slots: 1 });
+      w.db
+        .prepare('UPDATE sticks SET created_at = ? WHERE id = ?')
+        .run(ago(enrolledMs).toISOString(), 's2');
+      if (ms !== null) stampStick(w.db, 's2', ADVERT, ago(ms));
+      return w;
+    };
+
+    test('a live stick and one gone two days: warn, naming it and its last-seen time', async () => {
+      const seen = ago(2 * 86_400_000 + 20 * 3_600_000).toISOString();
+      const c = one(await withSecond(2 * 86_400_000 + 20 * 3_600_000).run(), 'stick.seen');
+      expect(c.status).toBe('warn');
+      expect(c.summary).toContain(`stick-2 has not asked for work since ${seen} (2d 20h)`);
+      expect(c.summary).toContain('live: stick-1');
+      expect(c.fix).toContain('lease error');
+      expect(c.fix).toContain('DNS');
+      expect(c.fix).toContain('jumpmaster ctl sticks remove <name>');
+    });
+
+    test('a stick inside the restart window is not gone: pass, with the not-seen note', async () => {
+      // Past STICK_LIVE_MS, inside STICK_GONE_MS: a warn here would mean the wrong threshold.
+      const c = one(await withSecond(10 * 60_000).run(), 'stick.seen');
+      expect(c.status).toBe('pass');
+      expect(c.summary).toContain('not seen lately (ignored): stick-2');
+    });
+
+    test('the boundary is strict: 15:00 is not gone, 15:01 is', async () => {
+      expect(one(await withSecond(15 * 60_000).run(), 'stick.seen').status).toBe('pass');
+      const c = one(await withSecond(15 * 60_000 + 1_000).run(), 'stick.seen');
+      expect(c.status).toBe('warn');
+      expect(c.summary).toContain('stick-2');
+    });
+
+    test('a never-seen stick is gone once enrolled more than STICK_GONE_MS ago', async () => {
+      const old = one(await withSecond(null, 16 * 60_000).run(), 'stick.seen');
+      expect(old.status).toBe('warn');
+      expect(old.summary).toContain('stick-2 has never asked for work');
+      const fresh = one(await withSecond(null, 60_000).run(), 'stick.seen');
+      expect(fresh.status).toBe('pass');
+    });
+
+    test('a gone stick never yields pass, and no live stick is still a fail', async () => {
+      for (const ms of [15 * 60_000 + 1_000, 3_600_000, 30 * 86_400_000])
+        expect(one(await withSecond(ms).run(), 'stick.seen').status).toBe('warn');
+      const w = withSecond(3 * 3_600_000);
+      stampStick(w.db, 's1', ADVERT, ago(3 * 3_600_000));
+      expect(one(await w.run(), 'stick.seen')).toMatchObject({
+        status: 'fail',
+        summary: expect.stringContaining('no stick has asked for work'),
+      });
+    });
+  });
+
   test('stick.capabilities fails a zone no live stick can run, naming what each lacks and why', async () => {
     const w = world({ config: { requireSignedImages: true } });
     stampStick(

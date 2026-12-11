@@ -39,6 +39,7 @@ import { type Gate, type GateReason, gateReasonText, type UsageWarning } from '.
 import {
   type FailingCheck,
   floorCounts,
+  type GoneStick,
   isRunning,
   listHref,
   liveSticks,
@@ -144,6 +145,8 @@ export interface HomeState {
   pending?: PendingLine[];
   /** Every enrolled stick, and the zones each can't run. */
   sticks?: StickLine[];
+  /** The gone sticks, for Needs you (#1061): `goneStickLines`, read without a doctor run. */
+  goneSticks?: GoneStick[];
 }
 
 export interface StickLine {
@@ -1718,6 +1721,7 @@ export function renderHome(state: HomeState): string {
     ...(state.pending ? { pending: state.pending } : {}),
     ...(state.briefings ? { briefings: state.briefings } : {}),
     items: state.items,
+    ...(state.goneSticks ? { goneSticks: state.goneSticks } : {}),
     now,
   });
   return page(

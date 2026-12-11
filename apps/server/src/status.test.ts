@@ -25,6 +25,7 @@ import {
 } from './forge/github-budget.js';
 import {
   cannotRunText,
+  goneStickLines,
   lastPassAt,
   projectFails,
   recordPass,
@@ -40,6 +41,7 @@ import type { FakeIssue } from './test/fakes.js';
 import { makeZone, usageCfg } from './test/fixtures.js';
 import { harness } from './test/flowHarness.js';
 import { plus, t0, tmpDbFile } from './test/helpers.js';
+import { renderHome } from './ui/pages.js';
 import type { CredentialProblem } from './vault/problems.js';
 
 const NOW = plus(t0, 60 * 60_000);
@@ -1617,5 +1619,63 @@ describe('GitHub API budget (#995)', () => {
     const texts = (statusOf(input, later).also ?? []).map((a) => a.text);
     expect(texts.some((t) => t.startsWith('GitHub API:'))).toBe(false);
     resetBudgets();
+  });
+});
+
+describe('a gone stick is a Needs you row, never the headline (#1061)', () => {
+  const ADVERT = {
+    capabilities: [],
+    imagePolicy: 'allowlist' as const,
+    version: null,
+    pinnedImages: [],
+  };
+
+  test('a credential problem keeps the headline; the gone stick is listed beside it', () => {
+    const db = openDb(tmpDbFile());
+    insertStick(db, { id: 'a', name: 'stick-a', tokenHash: 'ha', slots: 1 });
+    insertStick(db, { id: 'b', name: 'stick-b', tokenHash: 'hb', slots: 1 });
+    stampStick(db, 'a', ADVERT, plus(NOW, -5_000));
+    stampStick(db, 'b', ADVERT, plus(NOW, -2 * 86_400_000));
+    const config = {
+      dropZones: [makeZone({})],
+      usage: usageCfg,
+      secrets: {},
+    } as unknown as Config;
+    const input = statusInputOf({
+      db,
+      config,
+      now: NOW,
+      pages: { zones: true, settings: true, credentials: true },
+    });
+    (input.zones[0] as StatusZone).credentialProblems = [problem()];
+    const status = statusOf(input, NOW);
+    expect(status.headline).toMatch(/^Blocked: main needs claudeToken/);
+    expect(status.headline).not.toContain('stick-b');
+    const gone = goneStickLines(db, NOW);
+    expect(gone.map((g) => g.name)).toEqual(['stick-b']);
+    const html = renderHome({
+      status,
+      zones: config.dropZones,
+      items: [],
+      drops: [],
+      sticks: [],
+      goneSticks: gone,
+      now: NOW,
+    });
+    const card = html.slice(html.indexOf('id="waiting-on-you"'));
+    expect(card).toContain('<strong>stick-b</strong>');
+    expect(card).toContain('data-kind="stick"');
+    expect(html).toContain('Blocked: ');
+  });
+
+  test('none while every stick is live or inside the restart window', () => {
+    const db = openDb(tmpDbFile());
+    insertStick(db, { id: 'a', name: 'stick-a', tokenHash: 'ha', slots: 1 });
+    insertStick(db, { id: 'b', name: 'stick-b', tokenHash: 'hb', slots: 1 });
+    stampStick(db, 'a', ADVERT, plus(NOW, -5_000));
+    stampStick(db, 'b', ADVERT, plus(NOW, -15 * MIN));
+    expect(goneStickLines(db, NOW)).toEqual([]);
+    stampStick(db, 'b', ADVERT, plus(NOW, -15 * MIN - 1_000));
+    expect(goneStickLines(db, NOW).map((g) => g.name)).toEqual(['stick-b']);
   });
 });

@@ -227,7 +227,7 @@ td>code:first-child{white-space:nowrap}
 .needs-list,.project-rows{list-style:none;margin:0;padding:0;display:grid;gap:.5rem}
 .needs-row,.project-row{display:flex;flex-wrap:wrap;align-items:baseline;gap:.375rem;overflow-wrap:anywhere}
 .chip{display:inline-block;padding:0 .5rem;border-radius:999px;font-size:.75rem;line-height:1.25rem;background:var(--bg-weak-50);box-shadow:inset 0 0 0 1px var(--stroke-soft-200);color:var(--text-sub-600)}
-.needs-row[data-kind=check] .chip{color:var(--error-base)}
+.needs-row[data-kind=check] .chip,.needs-row[data-kind=stick] .chip{color:var(--error-base)}
 .zone-card>h2 a{color:var(--text-strong-950);overflow-wrap:anywhere}
 .card-state{margin-left:auto;font:500 .6875rem/1rem var(--font-sans);letter-spacing:.06em;text-transform:uppercase;color:var(--text-soft-400)}
 .zone-card[data-state=needs-you]{box-shadow:var(--shadow-xs),inset 0 0 0 1px var(--warning-light),inset 4px 0 0 var(--warning-base)}

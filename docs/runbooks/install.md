@@ -1899,6 +1899,14 @@ join token, or a server it can't reach ([Stick](#stick)). If the host restarted 
 did not come back, Docker is not starting at boot, or the services were last stopped by hand
 ([Start at boot](#start-at-boot)).
 
+While another stick is live, a stick that has not asked for work in over 15 minutes is a warn,
+named with its last-seen time, and has its own row in Home's Needs you until it is seen again
+or removed. Its log says why it can't reach the server: `lease error: fetch failed (ENOTFOUND
+<host>)` is a DNS problem on the stick's host, and restarting the stick container
+(`docker compose restart stick`) picks up the host's current resolver. Remove a retired stick
+with `jumpmaster ctl sticks remove <name>`. A stick seen 2 to 15 minutes ago is restarting or
+upgrading, and the check still passes.
+
 ### `stick.capabilities`
 
 **Action:** See the sticks on home (`/`).

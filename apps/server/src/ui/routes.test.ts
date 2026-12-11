@@ -15,6 +15,7 @@ import {
   insertStick,
   listWorkItems,
   recordObservation,
+  removeStick,
   setStickDesiredSlots,
   setWorkItemState,
   setZoneMode,
@@ -35,6 +36,7 @@ import { crewOn, GOAL } from '../test/crew.js';
 import { harness, toPrOpen } from '../test/flowHarness.js';
 import { operatorSession } from '../test/helpers.js';
 import { DEFAULT_USAGE_CONFIG, ingestRateLimit } from '../usage.js';
+import { SYSTEM_STICKS_HREF } from './links.js';
 import { renderSticks } from './sticks.js';
 
 const get = async (h: Awaited<ReturnType<typeof harness>>, url: string) => h.view(url);
@@ -738,6 +740,55 @@ describe('the status line (Task 12)', () => {
       headers: { host: 'localhost:80' },
     });
     expect(anon.statusCode).toBe(401);
+  });
+});
+
+describe("a gone stick in Home's Needs you (#1061)", () => {
+  const ADVERT = {
+    capabilities: [],
+    imagePolicy: 'allowlist' as const,
+    version: '1',
+    pinnedImages: [],
+  };
+  const needsCard = (html: string) => {
+    const at = html.indexOf('id="waiting-on-you"');
+    return html.slice(at, html.indexOf('</section>', at));
+  };
+
+  test('lists it while gone, from the sticks table, until it is seen again or removed', async () => {
+    const h = await harness({ live: true, zone: { protectedPaths: [...DEFAULT_PROTECTED_PATHS] } });
+    // The harness's own stick stays live; stick-b enrolled long ago and went quiet.
+    for (const { id } of h.db.prepare('SELECT id FROM sticks').all() as { id: string }[])
+      stampStick(h.db, id, ADVERT, h.now());
+    insertStick(h.db, { id: 'b', name: 'stick-b', tokenHash: 'hb', slots: 1 });
+    h.db
+      .prepare('UPDATE sticks SET created_at = ? WHERE id = ?')
+      .run(new Date(h.now().getTime() - 86_400_000).toISOString(), 'b');
+    stampStick(h.db, 'b', ADVERT, new Date(h.now().getTime() - 10 * 60_000));
+    // Inside the restart window: not gone, nothing listed. No doctor run is needed either way.
+    expect(needsCard((await h.view('/')).body)).not.toContain('stick-b');
+
+    stampStick(h.db, 'b', ADVERT, new Date(h.now().getTime() - 2 * 86_400_000));
+    for (const { id } of h.db.prepare('SELECT id FROM sticks WHERE id != ?').all('b') as {
+      id: string;
+    }[])
+      stampStick(h.db, id, ADVERT, h.now());
+    const gone = needsCard((await h.view('/')).body);
+    expect(gone).toContain('data-kind="stick"');
+    expect(gone).toContain('<strong>stick-b</strong>');
+    expect(gone).toContain('2 d ago');
+    expect(gone).toContain(`href="${SYSTEM_STICKS_HREF}"`);
+    expect((gone.match(/data-kind="stick"/g) ?? []).length).toBe(1);
+
+    // Seen again: the row goes.
+    stampStick(h.db, 'b', ADVERT, h.now());
+    expect(needsCard((await h.view('/')).body)).not.toContain('stick-b');
+
+    // Gone again, then removed with `ctl sticks remove`: the row goes.
+    stampStick(h.db, 'b', ADVERT, new Date(h.now().getTime() - 3_600_000));
+    expect(needsCard((await h.view('/')).body)).toContain('stick-b');
+    removeStick(h.db, 'b', h.now());
+    expect(needsCard((await h.view('/')).body)).not.toContain('stick-b');
   });
 });
 
