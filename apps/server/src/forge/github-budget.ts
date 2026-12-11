@@ -39,11 +39,14 @@ export const STALE_BUDGET_MS = 2 * 60 * 60_000;
 
 const budgets = new Map<string, Budget>();
 
+/** Whether a row is unseen for `STALE_BUDGET_MS` and not blocked at `now`. */
+function isStale(b: Budget, now: number): boolean {
+  return now - b.seenAt > STALE_BUDGET_MS && (b.blockedUntil === null || b.blockedUntil <= now);
+}
+
 /** Drops every row unseen for `STALE_BUDGET_MS` that is not blocked at `now`. */
 function pruneStale(now: number): void {
-  for (const [key, b] of budgets)
-    if (now - b.seenAt > STALE_BUDGET_MS && (b.blockedUntil === null || b.blockedUntil <= now))
-      budgets.delete(key);
+  for (const [key, b] of budgets) if (isStale(b, now)) budgets.delete(key);
 }
 
 /** The SHA-256 (hex) of a credential, or of a stable credential identity: the budget's key. */
@@ -128,17 +131,24 @@ export function noteSkipped(key: string): void {
 
 const iso = (t: number | null) => (t === null ? null : new Date(t).toISOString());
 
-/** Every credential with anything recorded; each key shortened to its first 8 hex characters. */
-export function budgetSnapshot(): BudgetRow[] {
-  return [...budgets.entries()].map(([key, b]) => ({
-    key: key.slice(0, 8),
-    limit: b.limit,
-    remaining: b.remaining,
-    resetAt: iso(b.resetAt),
-    blockedUntil: iso(b.blockedUntil),
-    skippedPasses: b.skippedPasses,
-    lastLimitedAt: iso(b.lastLimitedAt),
-  }));
+/**
+ * Every credential with anything recorded that is not stale at `now` (#1033): a row unseen for
+ * `STALE_BUDGET_MS` and not blocked is left out, whether or not a new key was recorded since.
+ * Each key shortened to its first 8 hex characters.
+ */
+export function budgetSnapshot(now: Date = new Date()): BudgetRow[] {
+  const at = now.getTime();
+  return [...budgets.entries()]
+    .filter(([, b]) => !isStale(b, at))
+    .map(([key, b]) => ({
+      key: key.slice(0, 8),
+      limit: b.limit,
+      remaining: b.remaining,
+      resetAt: iso(b.resetAt),
+      blockedUntil: iso(b.blockedUntil),
+      skippedPasses: b.skippedPasses,
+      lastLimitedAt: iso(b.lastLimitedAt),
+    }));
 }
 
 /** `HH:MM UTC` of an ISO time or a date. */
