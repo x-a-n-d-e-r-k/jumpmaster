@@ -77,3 +77,32 @@ export const gitlabCompare = (files: readonly CompareFile[]) => ({
     diff: `${f.patch ?? ''}\n`,
   })),
 });
+
+/** One `src/g.ts` file whose patch is `lines`. */
+const gFile = (lines: readonly string[]): CompareFile[] => [
+  { filename: 'src/g.ts', status: 'modified', patch: lines.join('\n') },
+];
+const inFunction = (start: number, name: string, local: string) => [
+  `@@ -${start},3 +${start},4 @@ export function ${name}() {`,
+  `   const ${local} = 1;`,
+  '+  return true;',
+  `   use(${local});`,
+];
+
+/**
+ * Diffs the lenient comparison (#1008) cannot tell apart, and what the strict one makes of them
+ * (#1037). The same `+` line inside two functions, or in two hunks or one, digests the same on
+ * the changed lines alone; only `renumbered` is the same diff with other `@@` line numbers.
+ */
+export const MOVED_LINE = {
+  /** At the approved head: `return true;` added inside `a`. */
+  inA: gFile(inFunction(3, 'a', 'a')),
+  /** The same diff after the base added ten lines above it: only the header numbers differ. */
+  renumbered: gFile(inFunction(13, 'a', 'a')),
+  /** The same `+` line inside `b` instead. */
+  inB: gFile(inFunction(20, 'b', 'b')),
+  /** Two hunks, each adding a line. */
+  twoHunks: gFile(['@@ -1,2 +1,3 @@', ' a', '+x', ' b', '@@ -9,2 +10,3 @@', ' c', '+y', ' d']),
+  /** The same lines as one hunk. */
+  oneHunk: gFile(['@@ -1,4 +1,6 @@', ' a', '+x', ' b', ' c', '+y', ' d']),
+};

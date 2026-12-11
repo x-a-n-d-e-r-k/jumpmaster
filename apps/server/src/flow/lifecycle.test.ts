@@ -11,7 +11,7 @@ import {
 } from '../db/repo.js';
 import type { CompareFile } from '../forge/github.js';
 import { opKeys, opMarker } from '../outbox.js';
-import { BASE_MOVE } from '../test/base-move.js';
+import { BASE_MOVE, MOVED_LINE } from '../test/base-move.js';
 import { type Harness, harness, toApproved, toPrOpen } from '../test/flowHarness.js';
 import { workItem } from '../test/helpers.js';
 
@@ -414,7 +414,8 @@ describe('an approval carried across a clean merge of the base', () => {
       headSha: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
       decision: 'approve',
       forced: false,
-      summary: 'Carried from aaaaaaa: the change is identical after merging the base branch.\n\nok',
+      summary:
+        "Carried from aaaaaaa: the pull request's diff against the base branch is the same, apart from hunk line numbers.\n\nok",
     });
     expect(carried?.id).toMatch(/^carry:.+:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb$/);
     expect(getAttempts(h.db, 1, 'resolve_total').count).toBe(0);
@@ -440,8 +441,21 @@ describe('an approval carried across a clean merge of the base', () => {
     expect(dropRoles().filter((r) => r === 'review')).toHaveLength(1);
   });
 
-  test('a base move that only shifts line numbers and context carries the approval (#1008)', async () => {
+  // #1008 carried this resolve-drop head. Since #1037 a head the forge did not make carries only on
+  // the strict comparison, and the edited context line differs, so it is reviewed.
+  test('a resolve drop whose base move edited context lines is reviewed (#1037, was #1008)', async () => {
     await resolvedTo(BASE_MOVE.shifted, BASE_MOVE.before);
+    await h.reconcile();
+    expect(h.queuedRoles()).toEqual(['review']);
+    expect(verdictRows().map((v) => v.headSha)).toEqual([
+      'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    ]);
+    // A resolve drop's head is no forge merge: who made it is not even asked.
+    expect(h.forge.author.calls.filter((c) => c.method === 'forgeMadeHead')).toEqual([]);
+  });
+
+  test('a resolve drop whose diff differs only in hunk line numbers carries the approval (#1037)', async () => {
+    await resolvedTo(MOVED_LINE.renumbered, MOVED_LINE.inA);
     await h.reconcile();
     expect(h.queuedRoles()).toEqual([]);
     expect(latestVerdict(h.db, 1)).toMatchObject({
@@ -450,6 +464,16 @@ describe('an approval carried across a clean merge of the base', () => {
       forced: false,
     });
     expect(getAttempts(h.db, 1, 'base_sync').count).toBe(1);
+  });
+
+  test('a resolve drop moving the approved line into another function is reviewed, not carried (#1037)', async () => {
+    await resolvedTo(MOVED_LINE.inB, MOVED_LINE.inA);
+    await h.reconcile();
+    expect(h.queuedRoles()).toEqual(['review']);
+    expect(verdictRows().map((v) => v.headSha)).toEqual([
+      'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    ]);
+    expect(h.forge.state.merges).toEqual([]);
   });
 
   test('the same base move with one `+` line different is reviewed (#1008)', async () => {
@@ -667,6 +691,109 @@ describe('a behind PR brought up to date by the forge (#292)', () => {
     ]);
     expect(dropRoles()).toEqual(['implement', 'review']);
     expect(updateCalls()).toHaveLength(1);
+  });
+
+  describe('who made the new head (#1037)', () => {
+    const AAA = '6161610000000000000000000000000000000000';
+    const BBB = '6262620000000000000000000000000000000000';
+    const CCC = '6363630000000000000000000000000000000000';
+    const BASE1 = '6261736531000000000000000000000000000000';
+    const webFlow = { name: 'GitHub', email: 'noreply@github.com' };
+    const madeCalls = () => h.forge.author.calls.filter((c) => c.method === 'forgeMadeHead');
+    const verdictHeads = () =>
+      (
+        h.db.prepare('SELECT head_sha AS headSha FROM verdicts ORDER BY rowid').all() as {
+          headSha: string;
+        }[]
+      ).map((v) => v.headSha);
+    /** `aaa` approved with `before`; the forge's update makes `bbb`, whose diff is `after`. */
+    async function updated(before: CompareFile[], after: CompareFile[]): Promise<void> {
+      await behindAfterApproval();
+      h.forge.state.compareFiles.set(`main...${AAA}`, before);
+      h.forge.state.compareFiles.set(`main...${BBB}`, after);
+      await h.reconcile();
+      expect(h.forge.state.pulls.get(1)?.headSha).toBe(BBB);
+    }
+
+    test("GitHub's own signed merge carries a base move that shifted lines and context", async () => {
+      await updated(BASE_MOVE.before, BASE_MOVE.shifted);
+      h.forge.state.headCommits.set(BBB, {
+        parents: [AAA, BASE1],
+        committer: webFlow,
+        verified: true,
+      });
+      await h.reconcile();
+      expect(h.queuedRoles()).toEqual([]);
+      expect(madeCalls().map((c) => c.args)).toEqual([[BBB, AAA, [BASE1]]]);
+      expect(latestVerdict(h.db, 1)).toMatchObject({
+        headSha: BBB,
+        decision: 'approve',
+        summary:
+          "Carried from 6161610: the forge merged the base branch in, and the pull request's changed lines are the same.\n\nok",
+      });
+    });
+
+    test('an agent push after the forge update, moving the approved line, is reviewed', async () => {
+      await updated(MOVED_LINE.inA, MOVED_LINE.renumbered);
+      h.forge.state.headCommits.set(BBB, {
+        parents: [AAA, BASE1],
+        committer: webFlow,
+        verified: true,
+      });
+      // Before bbb's verdict is carried, an agent pushes ccc on top of it.
+      h.forge.state.setHead(1, CCC);
+      h.forge.state.compareFiles.set(`main...${CCC}`, MOVED_LINE.inB);
+      h.forge.state.checks.set(CCC, { state: 'pending', names: [] });
+      h.forge.state.headCommits.set(CCC, {
+        parents: [BBB],
+        committer: { name: 'agent', email: 'agent@example.com' },
+        verified: false,
+      });
+      await h.reconcile();
+      expect(h.queuedRoles()).toEqual(['review']);
+      expect(madeCalls().map((c) => c.args)).toEqual([[CCC, AAA, [BASE1]]]);
+      expect(verdictHeads()).toEqual([AAA]);
+    });
+
+    test('a merge with the right parents but no verified GitHub signature (amended) is reviewed', async () => {
+      await updated(MOVED_LINE.inA, MOVED_LINE.inB);
+      h.forge.state.headCommits.set(BBB, {
+        parents: [AAA, BASE1],
+        committer: webFlow,
+        verified: false,
+      });
+      await h.reconcile();
+      expect(h.queuedRoles()).toEqual(['review']);
+      expect(madeCalls()).toHaveLength(1);
+      expect(verdictHeads()).toEqual([AAA]);
+    });
+
+    test("GitHub's merge of a newer base than the recorded one compares strictly", async () => {
+      const newer = {
+        parents: [AAA, '6261736532000000000000000000000000000000'],
+        committer: webFlow,
+        verified: true,
+      };
+      await updated(BASE_MOVE.before, BASE_MOVE.shifted);
+      h.forge.state.headCommits.set(BBB, newer);
+      await h.reconcile();
+      expect(h.queuedRoles()).toEqual(['review']);
+      expect(verdictHeads()).toEqual([AAA]);
+    });
+
+    test('a newer-base merge still carries on an equal strict comparison', async () => {
+      const newer = {
+        parents: [AAA, '6261736532000000000000000000000000000000'],
+        committer: webFlow,
+        verified: true,
+      };
+      await updated(MOVED_LINE.inA, MOVED_LINE.renumbered);
+      h.forge.state.headCommits.set(BBB, newer);
+      await h.reconcile();
+      expect(h.queuedRoles()).toEqual([]);
+      expect(madeCalls()).toEqual([]);
+      expect(latestVerdict(h.db, 1)).toMatchObject({ headSha: BBB, decision: 'approve' });
+    });
   });
 
   test('the new head is gated like any other: a protected path on it parks', async () => {

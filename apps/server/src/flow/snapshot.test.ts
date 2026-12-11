@@ -660,10 +660,65 @@ describe('carry facts', () => {
       fromDecision: 'approve',
       fromForced: false,
       requestChangesAfter: false,
-      digestFrom: { digest: 'd', complete: true },
-      digestHead: { digest: 'd', complete: true },
+      digestFrom: { digest: 'd', strict: 'd', complete: true },
+      digestHead: { digest: 'd', strict: 'd', complete: true },
+      forgeMade: false,
     });
     expect(decide(s)).toEqual({ kind: 'carry_verdict', fromVerdictId: 'v1', headSha: 'sha2' });
+    // Equal on the strict comparison: who made the head is not asked.
+    expect(w.f.author.calls.filter((c) => c.method === 'forgeMadeHead')).toEqual([]);
+  });
+
+  describe('whether the head is forge-made (#1037)', () => {
+    const madeReads = () => w.f.author.calls.filter((c) => c.method === 'forgeMadeHead');
+    const merge = {
+      parents: ['sha1', 'base1'],
+      committer: { name: 'GitHub', email: 'noreply@github.com' },
+      verified: true,
+    };
+    /** sha1 approved; sha2 changes the same lines as sha1, in another place. */
+    const movedLine = (updatedWith: string | null) => {
+      insertVerdict(w.db, row('v1', 'sha1', { createdAt: at(1) }));
+      if (updatedWith) setBranchUpdateOutcome(w.db, 1, 'sha1', updatedWith, 'updated', now);
+      moveHead('sha2');
+      w.f.state.digests.set('main...sha1', { digest: 'd', strict: 's1', complete: true });
+      w.f.state.digests.set('main...sha2', { digest: 'd', strict: 's2', complete: true });
+    };
+
+    test("is read with the recorded bases, and the forge's own merge carries", async () => {
+      movedLine('base1');
+      w.f.state.headCommits.set('sha2', merge);
+      const s = await snapshotOf();
+      expect(s.carry?.forgeMade).toBe(true);
+      expect(madeReads().map((c) => c.args)).toEqual([['sha2', 'sha1', ['base1']]]);
+      expect(decide(s)).toMatchObject({ kind: 'carry_verdict' });
+    });
+
+    test('no base recorded for the approved head: not forge-made, nothing read', async () => {
+      movedLine(null);
+      w.f.state.headCommits.set('sha2', merge);
+      const s = await snapshotOf();
+      expect(s.carry?.forgeMade).toBe(false);
+      expect(madeReads()).toEqual([]);
+      expect(decide(s)).toMatchObject({ kind: 'enqueue', role: 'review' });
+    });
+
+    test('a read that fails is not forge-made, and the head is reviewed', async () => {
+      movedLine('base1');
+      w.f.state.headCommits.set('sha2', merge);
+      w.f.author.failNext('forgeMadeHead', '5xx');
+      const s = await snapshotOf();
+      expect(s.carry?.forgeMade).toBe(false);
+      expect(decide(s)).toMatchObject({ kind: 'enqueue', role: 'review' });
+    });
+
+    test('lenient digests that differ are reviewed without asking who made the head', async () => {
+      movedLine('base1');
+      w.f.state.digests.set('main...sha2', { digest: 'd2', strict: 's2', complete: true });
+      const s = await snapshotOf();
+      expect(s.carry?.forgeMade).toBe(false);
+      expect(madeReads()).toEqual([]);
+    });
   });
 
   test.each<[string, VerdictRow[]]>([

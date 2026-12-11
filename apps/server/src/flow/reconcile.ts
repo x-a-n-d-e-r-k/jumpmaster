@@ -366,8 +366,9 @@ export function originalVerdictId(id: string): string {
 }
 
 /**
- * Copies the source verdict to the new head (decide proved the change identical after merging the
- * base). The resolve that made the head spends `base_sync` instead of `resolve_total`, once.
+ * Copies the source verdict to the new head (decide proved the change the same: the changed lines
+ * for a forge-made merge of the base, the diff apart from hunk line numbers for any other head,
+ * `carriedBecause`). The resolve that made the head spends `base_sync` instead of `resolve_total`, once.
  */
 function carryVerdict(
   db: Db,
@@ -384,7 +385,7 @@ function carryVerdict(
       headSha: a.headSha,
       decision: from.decision,
       forced: false,
-      summary: `Carried from ${from.headSha.slice(0, 7)}: the change is identical after merging the base branch.\n\n${from.summary}`,
+      summary: `Carried from ${from.headSha.slice(0, 7)}: ${carriedBecause(s.carry?.forgeMade === true)}\n\n${from.summary}`,
       findingsJson: from.findingsJson,
       gatesJson: from.gatesJson,
       createdAt: now.toISOString(),
@@ -392,6 +393,17 @@ function carryVerdict(
     // A head the forge brought up to date already spent its base_sync, and no resolve_total.
     if (inserted && !forgeUpdatedFrom(db, s.item.id, from.headSha)) creditBaseSync(db, s.item.id);
   })();
+}
+
+/**
+ * What a carried verdict's summary says was compared (#1037): for a head the forge made by merging
+ * the base in, only the changed lines (`+`/`-`); for any other head, the whole diff, hunks and
+ * context lines included, apart from hunk line numbers.
+ */
+export function carriedBecause(forgeMade: boolean): string {
+  return forgeMade
+    ? "the forge merged the base branch in, and the pull request's changed lines are the same."
+    : "the pull request's diff against the base branch is the same, apart from hunk line numbers.";
 }
 
 /** Failed update requests for one head and base before the resolve drop runs instead. */
