@@ -818,7 +818,7 @@ export function statusInputOf(o: {
   const gateCount = db.prepare(
     "SELECT COUNT(*) AS n FROM drop_events WHERE drop_id = ? AND kind = 'gate'",
   );
-  const githubBudget = budgetSnapshot();
+  const githubBudget = budgetSnapshot(now);
   const opt = <K extends string, V>(k: K, v: V | null | undefined) =>
     (v === null || v === undefined ? {} : { [k]: v }) as Partial<Record<K, V>>;
   return {
