@@ -23,6 +23,6 @@
   },
   "devDependencies": {
     "@types/better-sqlite3": "^9.6.0",
-    "nock": "^15.0.6"
+    "nock": "^15.0.7"
   }
 }
