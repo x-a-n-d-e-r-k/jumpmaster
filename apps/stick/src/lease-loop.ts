@@ -88,7 +88,7 @@ export async function runLeaseLoop(d: LeaseLoopDeps): Promise<void> {
     } catch (e) {
       asked = now();
       wait = STARTING_RETRY_MS;
-      leaseLog.error(e instanceof Error ? e.message : String(e));
+      leaseLog.error(e);
     }
     if (checked) break;
     // Rethrows a failed first check, which ends the stick as awaiting it did.
@@ -111,7 +111,7 @@ export async function runLeaseLoop(d: LeaseLoopDeps): Promise<void> {
           answered();
         } catch (e) {
           asked = now();
-          leaseLog.error(e instanceof Error ? e.message : String(e));
+          leaseLog.error(e);
         }
       }
       await sleep(500);
@@ -127,7 +127,7 @@ export async function runLeaseLoop(d: LeaseLoopDeps): Promise<void> {
           answered();
         } catch (e) {
           asked = now();
-          leaseLog.error(e instanceof Error ? e.message : String(e));
+          leaseLog.error(e);
         }
       }
       await sleep(500);
@@ -155,7 +155,7 @@ export async function runLeaseLoop(d: LeaseLoopDeps): Promise<void> {
           running--;
         });
     } catch (e) {
-      leaseLog.error(e instanceof Error ? e.message : String(e));
+      leaseLog.error(e);
       await sleep(5000);
     }
   }

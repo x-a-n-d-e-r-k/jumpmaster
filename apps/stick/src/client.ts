@@ -139,6 +139,20 @@ function slotsOf(res: Response): number | null {
 }
 
 /**
+ * A lease error's text: its message, and for a network failure (undici's `fetch failed`, whose
+ * `cause` carries a `code`) that code and the host it looked up, so the log says why the server is
+ * unreachable: `fetch failed (ENOTFOUND server.example.ts.net)`. Any other error keeps its text.
+ */
+export function leaseErrorText(e: unknown): string {
+  if (!(e instanceof Error)) return String(e);
+  const cause = (e as { cause?: unknown }).cause;
+  if (!(e instanceof TypeError) || typeof cause !== 'object' || cause === null) return e.message;
+  const { code, hostname } = cause as { code?: unknown; hostname?: unknown };
+  if (typeof code !== 'string' || code === '') return e.message;
+  return `${e.message} (${code}${typeof hostname === 'string' && hostname !== '' ? ` ${hostname}` : ''})`;
+}
+
+/**
  * Lease logging that doesn't flood: each distinct skip reason and each distinct lease error is
  * logged at most once a minute, though the stick polls every few seconds.
  */
@@ -160,8 +174,9 @@ export function leaseLogger(
       for (const s of list)
         once(`lease: zone ${s.zoneId} skipped: this stick lacks ${s.missing.join(', ')}`);
     },
-    error(message: string) {
-      once(`lease error: ${message}`);
+    /** A lease's failure: what it threw (`leaseErrorText`), or a message as is. */
+    error(e: unknown) {
+      once(`lease error: ${typeof e === 'string' ? e : leaseErrorText(e)}`);
     },
   };
 }
