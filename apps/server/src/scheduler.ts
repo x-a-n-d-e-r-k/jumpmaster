@@ -209,7 +209,10 @@ export function mergeStall(
   return `waiting: no merge in ${hours}h with ${openCount} open PRs`;
 }
 
-/** Where the zone's stall clock starts: its last merge, else its earliest open PR, else null. */
+/**
+ * Where the zone's stall clock starts: its last merge (even one older than its open PRs), else when
+ * the earliest PR of its `pr_open` items was first seen (not its current head, #1038), else null.
+ */
 export const stallClockStart = (db: Db, zoneId: string): string | null =>
   lastMergeAt(db, zoneId) ?? earliestOpenPrAt(db, zoneId);
 

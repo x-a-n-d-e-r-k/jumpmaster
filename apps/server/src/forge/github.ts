@@ -2,6 +2,11 @@ import { createHash } from 'node:crypto';
 import { isOwnerName, isRepoName } from '@jumpmaster/protocol';
 import { Octokit } from '@octokit/rest';
 import { credentialKey, noteHeaders, noteLimited } from './github-budget.js';
+import {
+  type ConditionalCache,
+  conditionalRequestHook,
+  sharedConditionalCache,
+} from './github-cache.js';
 
 export type ForgeIssue = {
   number: number;
@@ -794,7 +799,13 @@ export class GitHubForge implements Forge {
     private readonly owner: string,
     private readonly repo: string,
     token: string | TokenProvider,
-    opts: { requestTimeoutMs?: number; identity?: AppForgeIdentity; budgetIdentity?: string } = {},
+    opts: {
+      requestTimeoutMs?: number;
+      identity?: AppForgeIdentity;
+      budgetIdentity?: string;
+      /** The conditional-GET cache (issue #994); absent, the process's shared one. */
+      conditionalCache?: ConditionalCache;
+    } = {},
   ) {
     // A value in the wrong slot (a token as `owner`) would end up in every request path, and
     // Octokit logs request paths. Refuse it here, and never echo it in the error.
@@ -827,6 +838,9 @@ export class GitHubForge implements Forge {
             },
           }),
     });
+    // The conditional cache wraps before the provider's hook, so it runs inside it and sees the
+    // token that hook sets; a string token is set by Octokit's own auth, innermost of all.
+    this.cacheConditionally(token, opts.conditionalCache ?? sharedConditionalCache, id);
     if (typeof token !== 'string') this.authorizeEachRequest(token);
     // An app installation's tokens rotate (every push mints one) but its budget does not: key by
     // the identity whenever one is given, so short-lived forges share one row.
@@ -837,6 +851,34 @@ export class GitHubForge implements Forge {
             (typeof token === 'string' ? token : `provider:${owner}/${repo}`)),
     );
     this.recordBudget();
+  }
+
+  /**
+   * Installs the conditional-GET hook (issue #994) in both auth modes. Entries are keyed by a
+   * SHA-256 of the credential: the string token, or for a provider the forge's identity plus the
+   * token the provider set on this request, so a rotated token never reads another's entries.
+   */
+  private cacheConditionally(
+    token: string | TokenProvider,
+    cache: ConditionalCache,
+    id: AppForgeIdentity | undefined,
+  ): void {
+    const where = id
+      ? appBudgetIdentity(this.owner, id.appId, id.slug)
+      : `provider:${this.owner}/${this.repo}`;
+    const keyOf =
+      typeof token === 'string'
+        ? (() => {
+            const key = credentialKey(token ? `token\n${token}` : 'anonymous');
+            return () => key;
+          })()
+        : (headers: Record<string, unknown>) => {
+            const auth = headers.authorization;
+            return credentialKey(
+              `provider\n${where}\n${typeof auth === 'string' ? auth : 'anonymous'}`,
+            );
+          };
+    this.octokit.hook.wrap('request', conditionalRequestHook(cache, keyOf));
   }
 
   /**

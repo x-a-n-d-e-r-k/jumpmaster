@@ -9,6 +9,7 @@ import {
   insertOutbox,
   insertVerdict,
   lastMergeAt,
+  listDrops,
   listObservations,
   listOutbox,
   listWorkItems,
@@ -16,6 +17,7 @@ import {
   setWorkItemState,
   updateDrop,
   updateOutbox,
+  verdictsForHead,
 } from '../db/repo.js';
 import { expireLeases } from '../leases.js';
 import { opKeys, opMarker } from '../outbox.js';
@@ -1354,5 +1356,78 @@ describe('baseSync (#1007): five approved PRs and one merge per pass, over sever
     expect(r.merged).toHaveLength(5);
     // 4 behind after the first merge, 3 after the second, and so on: one update each.
     expect(r.updates).toBe(4 + 3 + 2 + 1);
+  });
+});
+
+describe('baseSync on_turn: a behind head with an unchanged diff is carried, not reviewed (#1046)', () => {
+  const behind = (sha: string, by: number, base: string) => {
+    w.f.state.compares.set(`main...${sha}`, {
+      aheadBy: 1,
+      behindBy: by,
+      baseSha: base,
+      mergeBaseSha: 'b0',
+    });
+    w.f.state.checks.set(sha, { state: 'success', names: ['ci'] });
+    w.f.state.digests.set(`main...${sha}`, {
+      digest: 'the change',
+      complete: true,
+    });
+  };
+
+  const run = async (now: Date) => {
+    const forges = {
+      ...w.forges,
+      pusher: async () => ({ forge: w.f.author, release: async () => {} }),
+    };
+    const p = await zonePass(forges, w.zone, 'main');
+    return reconcileZone(w.db, forges, w.zone, p, promptVersions(), usageCfg, [], now);
+  };
+
+  test('the forge updates the PR, the base moves, and the next pass carries the approval', async () => {
+    w = zoneWorld({ baseSync: 'on_turn', mergeReservationMinutes: 0 });
+    const id = w.prItem(1, 'h1');
+    approve(id, 'h1');
+    behind('h1', 1, 'b1');
+
+    // Pass 1: approved, posted and green but behind: the forge brings it up to date.
+    await run(t);
+    expect(w.f.state.pulls.get(1)?.headSha).toBe('h1+base');
+
+    // The base moves again before the next pass (another PR merged, or a person pushed).
+    behind('h1+base', 1, 'b2');
+    await run(new Date(t.getTime() + 20_000));
+    expect(verdictsForHead(w.db, id, 'h1+base')).toMatchObject([
+      { decision: 'approve', forced: false },
+    ]);
+    expect(activeDropFor(w.db, id)).toBeUndefined();
+    expect(
+      listDrops(w.db, { workItemId: id, limit: 100 }).filter((d) => d.role === 'review'),
+    ).toEqual([]);
+
+    // Its carried review is posted and CI is green: it is brought up to date, never merged.
+    for (let i = 2; i < 6 && w.f.state.branchUpdates.length < 2; i++) {
+      await run(new Date(t.getTime() + i * 20_000));
+    }
+    expect(w.f.state.branchUpdates.map((u) => u.expectedHeadSha)).toEqual(['h1', 'h1+base']);
+    expect(w.f.state.merges).toEqual([]);
+    expect(
+      listDrops(w.db, { workItemId: id, limit: 100 }).filter((d) => d.role === 'review'),
+    ).toEqual([]);
+  });
+
+  test('a digest read that throws for the behind head leads to a review drop, not a carry or a park', async () => {
+    w = zoneWorld({ baseSync: 'on_turn', mergeReservationMinutes: 0 });
+    const id = w.prItem(1, 'h2');
+    approve(id, 'h1');
+    behind('h1', 1, 'b1');
+    behind('h2', 1, 'b2');
+    w.f.author.failNext('changeDigest', '5xx');
+    await pass(t);
+    expect(verdictsForHead(w.db, id, 'h2')).toEqual([]);
+    expect(item(id).state).toBe('pr_open');
+    expect(activeDropFor(w.db, id)).toMatchObject({
+      role: 'review',
+      headSha: 'h2',
+    });
   });
 });

@@ -55,6 +55,23 @@ beforeEach(() => {
   w = world();
 });
 
+/** Open PRs #1..#3 with `preflight` queued; #3 also has a failed Actions check (run 903). */
+const withFailedLint = () => {
+  openPrs(3);
+  w.f.state.checks.set('sha3', {
+    state: 'failure',
+    names: ['preflight', 'lint'],
+    failed: [{ name: 'lint', conclusion: 'failure', checkRunId: 903, app: 'github-actions' }],
+    queued: ['preflight'],
+  });
+};
+/** Every annotation read throws from now on: the PR's checks are read, its annotations are not. */
+const annotationReadThrows = () => {
+  w.forges.author.checkAnnotations = async () => {
+    throw Object.assign(new Error('boom'), { status: 502 });
+  };
+};
+
 describe('the ci_backlog briefing', () => {
   test('a backlog raises one briefing naming the pull requests, the checks and the oldest wait', async () => {
     openPrs(3);
@@ -131,6 +148,38 @@ describe('the ci_backlog briefing', () => {
     expect(backlogBriefings()).toEqual([]);
     await pass(at(91));
     expect(backlogBriefings('open')).toHaveLength(1);
+  });
+
+  test('a PR whose annotation read failed still counts: the briefing stays open', async () => {
+    withFailedLint();
+    await pass(at(90));
+    expect(backlogBriefings('open')).toHaveLength(1);
+
+    annotationReadThrows();
+    await pass(at(100));
+    expect(backlogBriefings('open')).toHaveLength(1);
+    expect(backlogBriefings('withdrawn')).toEqual([]);
+    expect(backlogBriefings('open')[0]?.why).toContain('#1, #2, #3');
+  });
+
+  test('a Noted briefing stays in force through a pass whose annotation read failed', async () => {
+    withFailedLint();
+    const ready = w.item(4);
+    await pass(at(90));
+    const first = backlogBriefings('open')[0];
+    if (!first) throw new Error('no briefing');
+    expect(ruleBriefing(w.db, first.id, 'noted', '', at(91)).ok).toBe(true);
+    const before = backlogBriefings()[0]?.sourceRef;
+    expect(before).toBeTruthy();
+
+    annotationReadThrows();
+    await pass(at(100));
+    const all = backlogBriefings();
+    expect(all).toHaveLength(1);
+    expect(all[0]).toMatchObject({ state: 'ruled', sourceRef: before });
+    for (const n of [1, 2, 3]) expect(all[0]?.sourceRef).toContain(String(n));
+    expect(activeDropFor(w.db, ready)).toBeUndefined();
+    expect(getWorkItem(w.db, ready)?.state).toBe('ready');
   });
 
   test('the check makes no forge request: the same pass with it off makes the same requests', async () => {

@@ -70,7 +70,9 @@ export type BriefingKind =
   | 'goal_change'
   | 'ci_backlog'
   /** One CI failure shared by many open PRs (#991). */
-  | 'shared_failure';
+  | 'shared_failure'
+  /** A zone stalled for an hour, every crew slot held by a waiting promotion (#1041). */
+  | 'zone_stalled';
 /** Every option effect the server defines. */
 export const EFFECTS = [
   'none',
@@ -102,6 +104,8 @@ export const EFFECT_TEXT: Record<
       credits_required: 'recorded; nothing runs on credits and nothing changes on GitHub',
       ci_backlog:
         'Noted: the briefing is not raised again while this backlog lasts; the hold lifts by itself once checks start',
+      zone_stalled:
+        'Noted: the briefing is not raised again while this stall lasts; nothing else changes',
       shared_failure:
         'Noted: the hold lifts by itself once fewer than 3 open PRs fail this way; fix the cause on the default branch',
     },
@@ -362,14 +366,15 @@ export function refreshAnsweredBriefing(db: Db, id: number, sourceRef: string): 
 
 /**
  * The condition behind the subject's answered briefings is over (#1031): their `source_ref` is
- * cleared, so they no longer count as in force and a later occurrence is briefed afresh.
+ * cleared, so they no longer count as in force and a later occurrence is briefed afresh. Their
+ * `updated_at` becomes `now`, when it was found over (#1052).
  */
-export function endAnsweredBriefing(db: Db, zoneId: string, subject: string): void {
+export function endAnsweredBriefing(db: Db, zoneId: string, subject: string, now: Date): void {
   db.prepare(
-    `UPDATE briefings SET source_ref = NULL
+    `UPDATE briefings SET source_ref = NULL, updated_at = ?
        WHERE zone_id = ? AND subject = ? AND state IN ('ruled','dismissed')
          AND source_ref IS NOT NULL`,
-  ).run(zoneId, subject);
+  ).run(now.toISOString(), zoneId, subject);
 }
 
 export function withdrawBriefing(db: Db, zoneId: string, subject: string, now: Date): void {

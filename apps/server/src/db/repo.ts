@@ -950,8 +950,9 @@ export function getPullRequest(db: Db, itemId: number): PullRequestRow | undefin
 }
 
 /**
- * Records the observed PR. `headFirstSeenAt` is reset only when `headSha` changes. Mirrors `number`
- * into `work_items.pr_number` (a UI copy; `pull_requests` is authoritative).
+ * Records the observed PR. `headFirstSeenAt` (the CI clock) is reset when `headSha` or `number`
+ * changes; `pr_first_seen_at` (the merge-stall clock, #1038) only when `number` does. Mirrors
+ * `number` into `work_items.pr_number` (a UI copy; `pull_requests` is authoritative).
  */
 export function upsertPullRequest(
   db: Db,
@@ -969,12 +970,15 @@ export function upsertPullRequest(
     if (newPr) db.prepare('DELETE FROM verdicts WHERE work_item_id = ?').run(row.workItemId);
     db.prepare(
       `INSERT INTO pull_requests (work_item_id, number, head_ref, head_sha, head_first_seen_at, state,
-         observed_at)
-       VALUES (@workItemId, @number, @headRef, @headSha, @at, @state, @at)
+         observed_at, pr_first_seen_at)
+       VALUES (@workItemId, @number, @headRef, @headSha, @at, @state, @at, @at)
        ON CONFLICT(work_item_id) DO UPDATE SET number = excluded.number, head_ref = excluded.head_ref,
          head_first_seen_at = CASE
            WHEN pull_requests.head_sha = excluded.head_sha AND pull_requests.number = excluded.number
            THEN pull_requests.head_first_seen_at ELSE excluded.head_first_seen_at END,
+         pr_first_seen_at = CASE
+           WHEN pull_requests.number = excluded.number AND pull_requests.pr_first_seen_at IS NOT NULL
+           THEN pull_requests.pr_first_seen_at ELSE excluded.pr_first_seen_at END,
          head_sha = excluded.head_sha, state = excluded.state, observed_at = excluded.observed_at`,
     ).run({ ...row, at });
     db.prepare('UPDATE work_items SET pr_number = ? WHERE id = ?').run(row.number, row.workItemId);
@@ -1289,12 +1293,13 @@ export function lastMergeAt(db: Db, zoneId: string): string | null {
 
 /**
  * When the earliest PR of the zone's current `pr_open` items was first seen (its row's
- * `head_first_seen_at`), or null when none of them has a PR row (#989).
+ * `pr_first_seen_at`, which a new head does not move, #1038), or null when none of them has a PR
+ * row (#989).
  */
 export function earliestOpenPrAt(db: Db, zoneId: string): string | null {
   const row = db
     .prepare(
-      `SELECT MIN(p.head_first_seen_at) AS at FROM pull_requests p
+      `SELECT MIN(p.pr_first_seen_at) AS at FROM pull_requests p
        JOIN work_items w ON w.id = p.work_item_id
        WHERE w.drop_zone_id = ? AND w.state = 'pr_open'`,
     )

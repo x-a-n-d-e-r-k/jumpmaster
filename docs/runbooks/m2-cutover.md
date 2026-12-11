@@ -193,10 +193,13 @@ implement drop is queued. Near the usage limit only finishing work and doctor dr
   PRs from going stale and spending their `resolve-total` budget.
 - **Merge-stall hold:** `mergeStallHours` (an integer from 0 to 72, default 4; 0 turns it off).
   When the zone has 3 or more items in `pr_open` and no PR has merged for that many hours (merged
-  by Jumpmaster or on the forge; with no merge ever, counted from the earliest open PR), a pass
-  starts no new implement drop and the status line says
+  by Jumpmaster or on the forge), a pass starts no new implement drop and the status line says
   `waiting: no merge in <H>h with <N> open PRs`. Other drops still run, and the next pass after a
-  merge starts work again. When the open PR cap also applies, the cap's words are shown.
+  merge starts work again. When the open PR cap also applies, the cap's words are shown. The clock
+  starts at the zone's last merge even when its open PRs are younger, so a zone idle past the
+  threshold holds as soon as its third PR opens. With no merge ever, it starts when the earliest
+  of the open PRs was first seen; new pushes to that PR (resolve, heal, base sync) do not move it,
+  and a PR reopened under a new number counts from when the new PR was first seen.
 - **CI backlog:** when `ciBacklogPrs` (2 to 50, default 3) or more open PRs have checks that have
   waited `ciBacklogMinutes` (0 to 1440, default 60; 0 turns the check off) for a runner, a pass
   raises one `ci_backlog` briefing naming the PRs, the stuck checks and the oldest wait, and starts
@@ -208,6 +211,18 @@ implement drop is queued. Near the usage limit only finishing work and doctor dr
   It reads only what each pass already reads, so it costs no forge request. Because a head past
   `ciDeadlineMinutes` (default 45) with approved review parks on its own queued checks, set
   `ciBacklogMinutes` below `ciDeadlineMinutes` if approved PRs should count too.
+- **Zone stalled:** a parked crew issue no longer holds its objective's other promotions: one
+  without `after` goes ahead, and a parked issue takes no `maxConcurrentImplement` place (an
+  `after` naming it still waits for it to merge; retried, it counts again). When the zone is not
+  paused, no drop runs but a crew lead's or a refute's, every item is done or parked, no crew slot
+  is free and there is at least one promotion and every promotion waits, for 60 minutes since the
+  newest change to an item or pending crew issue, a pass raises one `zone_stalled` briefing naming
+  each waiting promotion and what it waits on (a parked target with its open briefing's number).
+  Slots held only by crew issues that are not promotions (say `staged` ones awaiting a ruling), or
+  `maxStaged: 0`, are never a stall. It is withdrawn on the first pass the zone is no longer
+  stalled; it changes nothing else. Once noted, it is not raised again while the same stall lasts;
+  the first pass that finds a noted stall over ends it, and a later stall is measured afresh from
+  that pass, as after a withdrawal.
 - **Shared CI failure:** when 3 or more open PRs fail the same GitHub Actions check at the same
   annotated file and line set, a pass raises one `shared_failure` briefing per such signature
   naming the check, the locations and the PRs: the cause is likely on the default branch or in
