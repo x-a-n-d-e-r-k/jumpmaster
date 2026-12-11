@@ -463,7 +463,7 @@ describe('startup under the signed policy', () => {
         release,
         log: (l) => log.push(l),
       }),
-    ).rejects.toThrow(/cosign not found.*JM_IMAGE_POLICY=signed needs cosign v3\.1\.4/);
+    ).rejects.toThrow(/cosign not found.*JM_IMAGE_POLICY=signed needs cosign v3\.1\.6/);
     await expect(
       prepareImageTrust(base(dir), {
         cosign: cosignVersion('v2.6.5').cosign,
@@ -473,7 +473,7 @@ describe('startup under the signed policy', () => {
     ).rejects.toThrow(`cosign is v2.6.5, not the pinned ${COSIGN_VERSION}`);
     await expect(
       prepareImageTrust(base(dir), {
-        cosign: fakeCosign(() => ({ code: 0, stdout: 'v3.1.4', stderr: '' })).cosign,
+        cosign: fakeCosign(() => ({ code: 0, stdout: 'v3.1.6', stderr: '' })).cosign,
         release,
         log: () => {},
       }),

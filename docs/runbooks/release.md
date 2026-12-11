@@ -391,7 +391,7 @@ A stick in `server` mode never falls back to the registry, and never loads anyth
 
 The trusted root is Sigstore's public-good root, committed as `images/sigstore/trusted_root.json`
 and copied into the stick and server images. It is not refreshed on its own: when Sigstore rotates
-its keys, a release updates the file. `COSIGN_BIN=<a cosign v3.1.4> npm test` runs the real
+its keys, a release updates the file. `COSIGN_BIN=<a cosign v3.1.6> npm test` runs the real
 cosign on the rc.2 fixtures under `apps/stick/src/fixtures/rc2-stick`
 (`apps/stick/src/verify-real-cosign.test.ts`, and the stick/installer parity table in
 `apps/server/src/install/stick-sh.test.ts`); without `COSIGN_BIN` those tests are skipped. By

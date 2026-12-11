@@ -28,11 +28,11 @@ export type StickScriptParams = {
 };
 
 /** The cosign the stick image ships (images/stick/Dockerfile), served to the installer. */
-export const COSIGN_VERSION = 'v3.1.4';
+export const COSIGN_VERSION = 'v3.1.6';
 /** The SHA-256 of that cosign per platform, as images/stick/Dockerfile checks it. */
 export const COSIGN_SHA256 = {
-  amd64: 'be06b2d8da722330fa78fd7cd858a74b589b20ab314a7d901e8cefcf387c965d',
-  arm64: '4ec67587bcf621c50f5309c7301b16033cd0b1b8ce3a3bf0ce945ff61cf0dacb',
+  amd64: '392924f2eac5f3686fadb6f687bfef2d4322abaa3b5a0fa2c3b2fdbbb2dfb7f7',
+  arm64: '47703aa81e3bbdb85a10c90345b183edce7a8cb087f2d362c336a77919d17a96',
 } as const;
 
 export const GITHUB_ISSUER = 'https://token.actions.githubusercontent.com';

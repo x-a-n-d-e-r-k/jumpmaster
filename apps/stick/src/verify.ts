@@ -37,7 +37,7 @@ import { allowedImages } from './runner.js';
 import { stateDir } from './state.js';
 
 /** The cosign the stick image ships; startup under `signed` refuses any other. */
-export const COSIGN_VERSION = 'v3.1.4';
+export const COSIGN_VERSION = 'v3.1.6';
 export const GITHUB_ISSUER = 'https://token.actions.githubusercontent.com';
 export const VERIFY_TIMEOUT_MS = 60_000;
 export const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;

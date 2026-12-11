@@ -24,12 +24,12 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       # CLAIM = PROOF (issue #167): the stick's offline layout verification, with the real cosign
-      # v3.1.4 the images ship, on the real v0.4.0-rc.2 signature fixtures. It must run, not skip.
+      # v3.1.6 the images ship, on the real v0.4.0-rc.2 signature fixtures. It must run, not skip.
       - name: The real cosign verifies the rc.2 fixtures offline
         env:
-          COSIGN_SHA256: be06b2d8da722330fa78fd7cd858a74b589b20ab314a7d901e8cefcf387c965d
+          COSIGN_SHA256: 392924f2eac5f3686fadb6f687bfef2d4322abaa3b5a0fa2c3b2fdbbb2dfb7f7
         run: |
-          id="$(docker create --platform linux/amd64 ghcr.io/sigstore/cosign/cosign:v3.1.4@sha256:0f06154836d2de34f887a5c273506d52ca43edaa1d9e53e6510fa78a48f69c2d)"
+          id="$(docker create --platform linux/amd64 ghcr.io/sigstore/cosign/cosign:v3.1.6@sha256:7d08ec40d6f6fd9ced81a498c367ee6d4dd90d73218f58a791f78661bdbef769)"
           docker cp "$id:/ko-app/cosign" "$RUNNER_TEMP/cosign"
           docker rm "$id" >/dev/null
           echo "$COSIGN_SHA256  $RUNNER_TEMP/cosign" | sha256sum -c -

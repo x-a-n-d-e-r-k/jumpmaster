@@ -23,9 +23,9 @@ SOURCE_URL="${SOURCE_URL:-}"
 # every signed image before cosign runs, and the cosign refusals below would go unexercised.
 RELEASE_VERSION="${E2E_RELEASE_VERSION:-0.0.0}"
 # Pinned by digest: the local registry (distribution 3.1.1) and an image Sigstore signs keyless
-# with its own identity (cosign v3.1.4), which this repository's identity must not accept.
+# with its own identity (cosign v3.1.6), which this repository's identity must not accept.
 REGISTRY_IMAGE="registry:3.1.1@sha256:325b4b29b041e82803abeb703e201655e4e23ab83264ec1a7c9ddb0a5b14a6e0"
-OTHER_SIGNED="ghcr.io/sigstore/cosign/cosign@sha256:0f06154836d2de34f887a5c273506d52ca43edaa1d9e53e6510fa78a48f69c2d"
+OTHER_SIGNED="ghcr.io/sigstore/cosign/cosign@sha256:7d08ec40d6f6fd9ced81a498c367ee6d4dd90d73218f58a791f78661bdbef769"
 REG="jm-e2e-registry-$$"
 # The architecture these images were built for and ran on (release images are amd64 and arm64).
 echo "verify e2e: Docker Engine $(docker version --format '{{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}')"

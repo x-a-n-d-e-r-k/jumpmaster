@@ -2,13 +2,13 @@
 # code. No Docker client of any kind: only the stick talks to the engine.
 # Run it with a read-only root, a tmpfs at /tmp (SQLite temp files), /data writable and secrets
 # passed as *_FILE paths. Compose overrides the user with the host uid that owns the secret files.
-# cosign v3.1.4 for each platform a stick runs on, served to the stick installer (issue #138) at
+# cosign v3.1.6 for each platform a stick runs on, served to the stick installer (issue #138) at
 # /install/cosign. The same image the stick image takes its cosign from, pinned by digest; the
 # installer checks each binary's SHA-256 (as images/stick/Dockerfile does) before it runs it.
-FROM --platform=linux/amd64 ghcr.io/sigstore/cosign/cosign:v3.1.4@sha256:0f06154836d2de34f887a5c273506d52ca43edaa1d9e53e6510fa78a48f69c2d AS cosign-amd64
-FROM --platform=linux/arm64 ghcr.io/sigstore/cosign/cosign:v3.1.4@sha256:0f06154836d2de34f887a5c273506d52ca43edaa1d9e53e6510fa78a48f69c2d AS cosign-arm64
+FROM --platform=linux/amd64 ghcr.io/sigstore/cosign/cosign:v3.1.6@sha256:7d08ec40d6f6fd9ced81a498c367ee6d4dd90d73218f58a791f78661bdbef769 AS cosign-amd64
+FROM --platform=linux/arm64 ghcr.io/sigstore/cosign/cosign:v3.1.6@sha256:7d08ec40d6f6fd9ced81a498c367ee6d4dd90d73218f58a791f78661bdbef769 AS cosign-arm64
 
-FROM node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS build
+FROM node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS build
 # better-sqlite3 is compiled here from source against the image's own Node headers, so nothing
 # is downloaded outside npm's integrity-checked lockfile and no prebuilt binary runs.
 RUN apt-get update \
@@ -43,15 +43,15 @@ RUN cp /src/package.json /src/package-lock.json ./ \
  && node -e "new (require('better-sqlite3'))(':memory:').close()" \
  && chmod 0755 apps/server/dist/cli.js
 
-FROM node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530
+FROM node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f
 ARG SOURCE_URL
 LABEL org.opencontainers.image.source="${SOURCE_URL}" \
       org.opencontainers.image.title="jumpmaster-server"
 COPY --from=build /out /app
 COPY --from=cosign-amd64 /ko-app/cosign /app/install/cosign/linux-amd64/cosign
 COPY --from=cosign-arm64 /ko-app/cosign /app/install/cosign/linux-arm64/cosign
-RUN echo "be06b2d8da722330fa78fd7cd858a74b589b20ab314a7d901e8cefcf387c965d  /app/install/cosign/linux-amd64/cosign" | sha256sum -c - \
- && echo "4ec67587bcf621c50f5309c7301b16033cd0b1b8ce3a3bf0ce945ff61cf0dacb  /app/install/cosign/linux-arm64/cosign" | sha256sum -c - \
+RUN echo "392924f2eac5f3686fadb6f687bfef2d4322abaa3b5a0fa2c3b2fdbbb2dfb7f7  /app/install/cosign/linux-amd64/cosign" | sha256sum -c - \
+ && echo "47703aa81e3bbdb85a10c90345b183edce7a8cb087f2d362c336a77919d17a96  /app/install/cosign/linux-arm64/cosign" | sha256sum -c - \
  && chmod 0444 /app/install/cosign/linux-amd64/cosign /app/install/cosign/linux-arm64/cosign
 # Sigstore's public-good trusted root, served to the stick installer at /install/trusted-root.json
 # (issue #167); the installer checks it against the sha256 the server renders from this copy.
