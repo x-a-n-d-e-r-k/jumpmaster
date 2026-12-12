@@ -15,6 +15,10 @@
 // - `listBlockedBy` is a no-op (no blockers, nothing unreadable) that sends no request: GitLab Free
 //   has no "blocked by" links, and the issue-links API's `is_blocked_by` is a paid feature.
 // - `addBlockedBy` is refused with GitLabUnsupportedError and sends no request.
+// - `probeReads` and `probeAdministration` are refused with GitLabUnsupportedError and send no
+//   request. GitHub's fine-grained token reads (`probeReads`) and its Administration probe
+//   (`probeAdministration`) have no GitLab counterpart, and the doctor checks that use them
+//   (forge.author-reads, forge.reviewer-reads, forge.admin) skip on GitLab zones (#804).
 // - `updateIssue`'s `stateReason` has no GitLab counterpart and is dropped.
 // - `getIssue` never sets `pullRequest`: GitLab numbers issues and merge requests separately.
 // - `getIssue`'s `stateReason`: GitLab has no close reason, and the spec is silent, so this mapping
@@ -232,7 +236,8 @@
 //     `unsupportedRules` are left unset.
 //   - A 403 or 404 on `protected_branches`, or a 403 on the member read, gives `unreachable`. Any
 //     other error (the project read's included) rejects with a GitLabForgeError, as on GitHub.
-// Every other `Forge` method throws GitLabUnsupportedError, naming the method, until a later slice.
+// The GitLabUnsupportedError refusals above (`addBlockedBy`, `probeReads`, `probeAdministration`)
+// are permanent, not pending work; the error names the method and nothing else.
 //
 // Secrets: the token goes only in the PRIVATE-TOKEN header, a redirect is never followed, and no
 // error carries the token, a redirect's Location, the request headers, a fetch failure's cause, a
@@ -270,7 +275,7 @@ import { isHttpsOrigin } from './kind.js';
 export class GitLabUnsupportedError extends Error {
   readonly method: string;
   constructor(method: string) {
-    super(`GitLabForge: ${method} is not supported on GitLab yet`);
+    super(`GitLabForge: ${method} is not supported on GitLab`);
     this.name = 'GitLabUnsupportedError';
     this.method = method;
   }
@@ -1620,7 +1625,7 @@ export class GitLabForge implements Forge {
     return namespaceOwnerType(await this.readProject());
   }
 
-  // --- Later slices --------------------------------------------------------------------------
+  // --- Refused on GitLab: no counterpart (see the mapping notes) ------------------------------
 
   async probeReads(_sha: string): Promise<ReadProbe[]> {
     throw new GitLabUnsupportedError('probeReads');

@@ -403,11 +403,18 @@ describe('no-op and refusals', () => {
     expect(gl.requests).toEqual([]);
   });
 
-  test('a later-slice method throws GitLabUnsupportedError and sends no request', async () => {
+  test('probeAdministration and probeReads are refused permanently and send no request', async () => {
     const { gl, forge } = setup();
-    const err = await forge.probeAdministration().catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(GitLabUnsupportedError);
-    expect((err as Error).message).toContain('probeAdministration');
+    const refusals: [string, Promise<unknown>][] = [
+      ['probeAdministration', forge.probeAdministration()],
+      ['probeReads', forge.probeReads('abc123')],
+    ];
+    for (const [method, call] of refusals) {
+      const err = await call.catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(GitLabUnsupportedError);
+      expect((err as Error).message).toContain(method);
+      expect((err as Error).message).not.toContain('yet');
+    }
     expect(gl.requests).toEqual([]);
   });
 });
