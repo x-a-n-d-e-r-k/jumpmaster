@@ -11,7 +11,7 @@ ARG BASE=ghcr.io/x-a-n-d-e-r-k/jumpmaster-trooper@sha256:d317048b6ab4ad86d03f0d0
 # Temurin JDK 21.0.13.1+2, an index with amd64 and arm64. A named stage, so Dependabot bumps the digest.
 FROM eclipse-temurin:21.0.13.1_2-jdk-noble@sha256:43151467884a80872f6b3683c08969a8d07188ce3d0c357da52bb7e931c350c1 AS jdk
 
-FROM node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS fetch
+FROM node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8 AS fetch
 RUN apt-get update \
  && apt-get install -y --no-install-recommends curl ca-certificates \
  && rm -rf /var/lib/apt/lists/*
