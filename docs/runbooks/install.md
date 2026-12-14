@@ -1739,8 +1739,11 @@ never the token. `skip` until the server has read GitHub since it started (no da
 under 10% of its limit left. While a credential is rate-limited, the passes of its projects wait
 until `retry-after`, else the limit's reset (60 seconds when GitHub names neither), with one log
 line `zone <id> waits for the GitHub rate limit until <HH:MM UTC>`, then resume on their own; the
-status shows `GitHub API: <remaining>/<limit>, resets <HH:MM UTC>`. If it keeps happening, give
-projects separate credentials or the GitHub App, or raise `pollSeconds`.
+status (Home and `ctl status`) shows `GitHub API: <remaining> of <limit> calls left, resets <HH:MM UTC>`,
+with `, waiting until <HH:MM UTC>` while the credential is blocked. That line appears only when a
+credential has 5% or less of its limit left, or while it is blocked; this check keeps the full
+numbers. If it keeps happening, give projects separate credentials or the GitHub App, or raise
+`pollSeconds`.
 
 ### `config.uid`
 

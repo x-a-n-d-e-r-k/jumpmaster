@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 import { raiseBriefing } from './briefings.js';
 import type { Config } from './config.js';
 import { openDb } from './db/open.js';
@@ -25,6 +25,8 @@ import {
 } from './forge/github-budget.js';
 import {
   cannotRunText,
+  GITHUB_BUDGET_LOW_PERCENT,
+  githubBudgetText,
   goneStickLines,
   lastPassAt,
   projectFails,
@@ -1571,20 +1573,60 @@ describe('GitHub API budget (#995)', () => {
   const config = { dropZones: [], usage: usageCfg, secrets: {} } as unknown as Config;
   const reset = Date.parse('2026-12-06T23:06:00Z') / 1000;
 
-  test('each credential with data gets its line, and the waiting suffix while blocked', () => {
+  const texts = (db: ReturnType<typeof openDb>, at: Date) =>
+    (statusOf(statusInputOf({ db, config, now: at, pages }), at).also ?? []).map((a) => a.text);
+  const budgetLines = (db: ReturnType<typeof openDb>, at: Date) =>
+    texts(db, at).filter((t) => t.startsWith('GitHub API'));
+  const seen = (remaining: string, limit = '5000') => {
     resetBudgets();
     const db = openDb(tmpDbFile());
-    const now = new Date('2026-12-06T22:50:00Z');
-    expect(statusInputOf({ db, config, now, pages }).githubBudget).toBeUndefined();
     const key = credentialKey(TOKEN);
     noteHeaders(key, {
-      'x-ratelimit-limit': '5000',
-      'x-ratelimit-remaining': '4200',
+      'x-ratelimit-limit': limit,
+      'x-ratelimit-remaining': remaining,
       'x-ratelimit-reset': String(reset),
     });
-    const texts = (at: Date) =>
-      (statusOf(statusInputOf({ db, config, now: at, pages }), at).also ?? []).map((a) => a.text);
-    expect(texts(now)).toContain('GitHub API: 4200/5000, resets 23:06 UTC');
+    return { db, key };
+  };
+  const now = new Date('2026-12-06T22:50:00Z');
+
+  test('the threshold is 5%', () => {
+    expect(GITHUB_BUDGET_LOW_PERCENT).toBe(5);
+  });
+
+  test('a credential above 5% left and not blocked adds no line', () => {
+    for (const remaining of ['4823', '251']) {
+      const { db } = seen(remaining);
+      expect(statusInputOf({ db, config, now, pages }).githubBudget).toHaveLength(1);
+      expect(budgetLines(db, now)).toEqual([]);
+    }
+    resetBudgets();
+  });
+
+  test('exactly 5% left shows the line in the new wording', () => {
+    const { db } = seen('250');
+    expect(budgetLines(db, now)).toEqual(['GitHub API: 250 of 5,000 calls left, resets 23:06 UTC']);
+    resetBudgets();
+  });
+
+  test('a blocked credential shows its line with the waiting suffix, whatever its count', () => {
+    const { db, key } = seen('4823');
+    noteLimited(
+      key,
+      Object.assign(new Error('API rate limit exceeded'), {
+        status: 403,
+        response: { headers: { 'x-ratelimit-reset': String(reset) } },
+      }),
+      now,
+    );
+    expect(budgetLines(db, now)).toEqual([
+      'GitHub API: 4,823 of 5,000 calls left, resets 23:06 UTC, waiting until 23:06 UTC',
+    ]);
+    resetBudgets();
+  });
+
+  test('0 left: blocked with the suffix, then after the reset without it', () => {
+    const { db, key } = seen('4200');
     noteLimited(
       key,
       Object.assign(new Error('API rate limit exceeded'), {
@@ -1593,13 +1635,76 @@ describe('GitHub API budget (#995)', () => {
       }),
       now,
     );
-    expect(texts(now)).toContain('GitHub API: 0/5000, resets 23:06 UTC, waiting until 23:06 UTC');
+    expect(budgetLines(db, now)).toEqual([
+      'GitHub API: 0 of 5,000 calls left, resets 23:06 UTC, waiting until 23:06 UTC',
+    ]);
     // At the reset the wait is over: the line stays, the suffix goes.
-    expect(texts(new Date(reset * 1000))).toContain('GitHub API: 0/5000, resets 23:06 UTC');
+    expect(budgetLines(db, new Date(reset * 1000))).toEqual([
+      'GitHub API: 0 of 5,000 calls left, resets 23:06 UTC',
+    ]);
+    resetBudgets();
+  });
+
+  test('a row with null remaining or limit adds no line', () => {
+    const row = {
+      key: 'k',
+      limit: 5000 as number | null,
+      remaining: 0 as number | null,
+      resetAt: null,
+      blockedUntil: '2026-12-06T23:06:00.000Z',
+      skippedPasses: 0,
+      lastLimitedAt: null,
+    };
+    expect(githubBudgetText({ ...row, remaining: null }, now)).toBeNull();
+    expect(githubBudgetText({ ...row, limit: null }, now)).toBeNull();
+    const input = { ...statusInputOf({ db: openDb(tmpDbFile()), config, now, pages }) };
+    const also =
+      statusOf({ ...input, githubBudget: [{ ...row, remaining: null }] }, now).also ?? [];
+    expect(also.some((a) => a.text.startsWith('GitHub API'))).toBe(false);
+  });
+
+  test('the status never contains the token or its credential key', () => {
+    const { db, key } = seen('3');
+    expect(budgetLines(db, now)).toHaveLength(1);
     const all = JSON.stringify(statusOf(statusInputOf({ db, config, now, pages }), now));
     expect(all).not.toContain(TOKEN);
     expect(all).not.toContain(key);
     resetBudgets();
+  });
+
+  test('githubBudgetText groups thousands with the en-US locale, never the host default', () => {
+    const row = {
+      key: 'k',
+      limit: 5000,
+      remaining: 4823,
+      resetAt: '2026-12-06T23:06:00.000Z',
+      blockedUntil: '2026-12-06T23:06:00.000Z',
+      skippedPasses: 0,
+      lastLimitedAt: null,
+    };
+    const spy = vi.spyOn(Intl, 'NumberFormat');
+    try {
+      expect(githubBudgetText(row, now)).toBe(
+        'GitHub API: 4,823 of 5,000 calls left, resets 23:06 UTC, waiting until 23:06 UTC',
+      );
+      expect(spy).toHaveBeenCalled();
+      for (const call of spy.mock.calls) expect(call[0]).toBe('en-US');
+    } finally {
+      spy.mockRestore();
+    }
+    // With the host default swapped for de-DE, the text still reads 5,000.
+    const Real = Intl.NumberFormat;
+    const stub = vi.spyOn(Intl, 'NumberFormat').mockImplementation(function (
+      locales?: string | string[],
+      options?: Intl.NumberFormatOptions,
+    ) {
+      return new Real(locales ?? 'de-DE', options);
+    } as typeof Intl.NumberFormat);
+    try {
+      expect(githubBudgetText(row, now)).toContain('4,823 of 5,000');
+    } finally {
+      stub.mockRestore();
+    }
   });
 
   test('a stale row is omitted and prints no GitHub API line', () => {
