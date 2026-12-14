@@ -176,17 +176,27 @@ export type StatusInput = {
 };
 
 /**
- * One GitHub credential's budget (#995): `GitHub API: <remaining>/<limit>, resets <HH:MM UTC>`,
- * and `, waiting until <HH:MM UTC>` while its zones' passes wait. Null for one with no data.
+ * The share of a GitHub credential's limit, in percent, at or under which Home and `ctl status`
+ * show its budget line (#1067). Above it the line is noise; the doctor keeps the full numbers.
+ */
+export const GITHUB_BUDGET_LOW_PERCENT = 5;
+
+/**
+ * One GitHub credential's budget (#995, #1067), only when it is nearly spent: at or under
+ * `GITHUB_BUDGET_LOW_PERCENT` of its limit left, or while it is blocked. It reads
+ * `GitHub API: <remaining> of <limit> calls left, resets <HH:MM UTC>`, with
+ * `, waiting until <HH:MM UTC>` while its zones' passes wait. Numbers are grouped in en-US
+ * (`5,000`), never the host locale. Null otherwise, and for a credential with no data.
  */
 export function githubBudgetText(row: BudgetRow, now: Date): string | null {
   if (row.remaining === null || row.limit === null) return null;
+  const blocked = row.blockedUntil !== null && Date.parse(row.blockedUntil) > now.getTime();
+  const low = row.remaining * 100 <= row.limit * GITHUB_BUDGET_LOW_PERCENT;
+  if (!blocked && !low) return null;
+  const n = new Intl.NumberFormat('en-US');
   const reset = row.resetAt ? `, resets ${hhmmUtc(row.resetAt)}` : '';
-  const waiting =
-    row.blockedUntil && Date.parse(row.blockedUntil) > now.getTime()
-      ? `, waiting until ${hhmmUtc(row.blockedUntil)}`
-      : '';
-  return `GitHub API: ${row.remaining}/${row.limit}${reset}${waiting}`;
+  const waiting = blocked && row.blockedUntil ? `, waiting until ${hhmmUtc(row.blockedUntil)}` : '';
+  return `GitHub API: ${n.format(row.remaining)} of ${n.format(row.limit)} calls left${reset}${waiting}`;
 }
 
 /** Home's Needs you (#625): where `/briefings` went. */
