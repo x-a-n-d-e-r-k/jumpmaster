@@ -603,6 +603,7 @@ export function createApp(
     const { db } = deps;
     const config = cfg(req);
     const target = upgradeTargetOf(deps.images, version);
+    const at = deps.now();
     const html = renderSticks({
       sticks: listSticks(db).map((s): StickRow => {
         const fetching = fetches.get(s.id, deps.now());
@@ -617,13 +618,13 @@ export function createApp(
           ...(starting ? { starting } : {}),
           dockerVersion: s.dockerVersion,
           freeBytes: s.freeBytes,
-          upgrade: stickUpgradeView(db, s, target),
+          upgrade: stickUpgradeView(db, s, target, at),
           egressCeiling: s.egressCeiling,
         };
       }),
       pending: listPendingInvites(db, deps.now()),
       zones: config.dropZones,
-      now: deps.now(),
+      now: at,
       ...(publicOrigin(config) ? { publicUrl: publicOrigin(config) as string } : {}),
     });
     return reply.type('text/html; charset=utf-8').send(withCsrf(req, html));

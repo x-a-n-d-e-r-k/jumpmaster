@@ -70,10 +70,11 @@ function ineligibleReason(stick: Pick<Stick, 'capabilities' | 'imagePolicy'>): s
 
 export function stickUpgradeView(
   db: Db,
-  stick: Pick<Stick, 'id' | 'capabilities' | 'imagePolicy' | 'version'>,
+  stick: Pick<Stick, 'id' | 'capabilities' | 'imagePolicy' | 'version' | 'lastSeenAt'>,
   target: UpgradeTarget | null,
+  now: Date,
 ): StickUpgradeView {
-  const st = stickUpgradeStatus(db, stick, target);
+  const st = stickUpgradeStatus(db, stick, target, now);
   if (st.status === 'none' || !target) return null;
   const row = getStickUpgrade(db, stick.id);
   const requested =
