@@ -655,10 +655,21 @@ export function applyCrewActionsTracked(
           return;
         }
       }
+      // The crew issue whose decision it asks for (#1074): any of this zone's, filed earlier or by
+      // this output. A bad key costs the link, never the decision.
+      let issueKey: string | null = null;
+      if (!mcp && b.issue !== undefined) {
+        if (keyUsed.get(zone.id, b.issue)) issueKey = b.issue;
+        else
+          refuseEntry(
+            `briefing ${n + 1}: issue ${b.issue}: no such crew issue; raised without a link`,
+          );
+      }
       report.briefings.push(
         raiseBriefing(
           db,
           {
+            issueKey,
             zoneId: zone.id,
             kind: 'crew',
             // Prefixed so it can never update a server briefing (item:, issue:, credits:).

@@ -966,3 +966,99 @@ describe('the order of an objective’s issues: `after` (#843)', () => {
     expect(r.filed).toHaveLength(1);
   });
 });
+
+describe('a crew briefing linked to the crew issue it decides (#1074)', () => {
+  type Brief = CrewLeadOutput['briefings'][number];
+  const brief = (subject: string, o: Partial<Brief> = {}): Brief => ({
+    subject,
+    decision: 'Which store?',
+    why: 'w',
+    options: ['SQLite', 'Files'],
+    recommendation: 'SQLite',
+    onHold: 'the store',
+    ...o,
+  });
+  const linkOf = (id: number | undefined): string | null | undefined =>
+    (
+      w.db.prepare('SELECT issue_key AS k FROM briefings WHERE id = ?').get(id ?? -1) as
+        | { k: string | null }
+        | undefined
+    )?.k;
+
+  test('a known key and a key filed by the same output are stored', () => {
+    const known = apply({ fileIssues: [issue({ key: 'known' })] });
+    expect(known.filed).toHaveLength(1);
+    const r = apply(
+      {
+        fileIssues: [issue({ key: 'fresh', title: 'Another' })],
+        briefings: [brief('a', { issue: 'known' })],
+      },
+      t0,
+      { kind: 'drop', dropId: 'drop-2' },
+    );
+    expect(r.refused).toEqual([]);
+    expect(linkOf(r.briefings[0])).toBe('known');
+    withdrawAll();
+    const same = apply({
+      fileIssues: [issue({ key: 'same-output', title: 'Third' })],
+      briefings: [brief('b', { issue: 'same-output' })],
+    });
+    expect(same.filed).toHaveLength(1);
+    expect(same.refused).toEqual([]);
+    expect(linkOf(same.briefings[0])).toBe('same-output');
+  });
+
+  test("an unknown key or another zone's key raises the briefing unlinked, with a refused entry", () => {
+    w.db
+      .prepare(
+        `INSERT INTO crew_issues (zone_id, key, source, objective, title, title_norm, body, state,
+           created_at, updated_at)
+         VALUES ('other', 'elsewhere', 'drop', 'document-every-endpoint', 'Add docs', 'add docs',
+           'b', 'promoted', ?, ?)`,
+      )
+      .run(t0.toISOString(), t0.toISOString());
+    const r = apply({ briefings: [brief('a', { issue: 'nope' })] });
+    expect(r.briefings).toHaveLength(1);
+    expect(linkOf(r.briefings[0])).toBeNull();
+    expect(r.refused).toEqual([
+      'briefing 1: issue nope: no such crew issue; raised without a link',
+    ]);
+    withdrawAll();
+    const other = apply({ briefings: [brief('b', { issue: 'elsewhere' })] });
+    expect(other.briefings).toHaveLength(1);
+    expect(linkOf(other.briefings[0])).toBeNull();
+    expect(other.refused).toEqual([
+      'briefing 1: issue elsewhere: no such crew issue; raised without a link',
+    ]);
+  });
+
+  test('raising the same subject again replaces the link, and clears it when the entry has none', () => {
+    apply({
+      fileIssues: [issue({ key: 'one' }), issue({ key: 'two', title: 'Two' })],
+    });
+    const first = apply({ briefings: [brief('a', { issue: 'one' })] }).briefings[0];
+    expect(linkOf(first)).toBe('one');
+    const second = apply({ briefings: [brief('a', { issue: 'two' })] }).briefings[0];
+    expect(second).toBe(first);
+    expect(linkOf(first)).toBe('two');
+    const third = apply({ briefings: [brief('a')] }).briefings[0];
+    expect(third).toBe(first);
+    expect(linkOf(first)).toBeNull();
+  });
+
+  test('an MCP briefing is stored without a link', () => {
+    apply({ fileIssues: [issue({ key: 'known' })] });
+    const r = apply({ briefings: [brief('a', { issue: 'known' })] }, t0, {
+      kind: 'mcp',
+      tokenId: 7,
+    });
+    expect(r.briefings).toHaveLength(1);
+    expect(linkOf(r.briefings[0])).toBeNull();
+  });
+
+  function withdrawAll(): void {
+    for (const b of listBriefings(w.db, { zoneId: 'main', state: 'open' })) {
+      withdrawBriefing(w.db, 'main', b.subject, t0);
+    }
+  }
+});

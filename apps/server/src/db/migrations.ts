@@ -2039,6 +2039,14 @@ ALTER TABLE new_briefings RENAME TO briefings;
 CREATE UNIQUE INDEX briefings_open_subject ON briefings(zone_id, subject) WHERE state = 'open';
 `;
 
+/**
+ * v77 (#1074): a crew briefing may name the crew issue whose decision it asks for, by key, so
+ * Command's ruling on it reaches that issue's drops. Existing rows stay unlinked.
+ */
+const V77_SQL = `
+ALTER TABLE briefings ADD COLUMN issue_key TEXT;
+`;
+
 export const MIGRATIONS: Migration[] = [
   { version: 1, sql: M0_SCHEMA_SQL },
   { version: 2, sql: V2_SQL },
@@ -2116,6 +2124,7 @@ export const MIGRATIONS: Migration[] = [
   { version: 74, sql: V74_SQL, foreignKeysOff: true },
   { version: 75, sql: V75_SQL },
   { version: 76, sql: V76_SQL, foreignKeysOff: true },
+  { version: 77, sql: V77_SQL },
 ];
 
 /**

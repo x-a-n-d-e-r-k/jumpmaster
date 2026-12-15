@@ -178,9 +178,15 @@ export type NewBriefing = {
    * server adds to `why` (`objectiveDoneWhy`, #978). Null or absent for every other briefing.
    */
   leadWhy?: string | null;
+  /**
+   * The key of the crew issue of the same zone whose decision a crew briefing asks for (#1074),
+   * so Command's ruling on it reaches that issue's drops. Null or absent: no link. Updating an
+   * open briefing sets it to this, so an entry without it clears the link.
+   */
+  issueKey?: string | null;
 };
 
-export type Briefing = Required<Omit<NewBriefing, 'sourceRef' | 'leadWhy'>> & {
+export type Briefing = Required<Omit<NewBriefing, 'sourceRef' | 'leadWhy' | 'issueKey'>> & {
   id: number;
   sourceRef: string | null;
   state: BriefingState;
@@ -308,6 +314,7 @@ export function raiseBriefing(db: Db, b: NewBriefing, now: Date): number {
     source: b.source,
     sourceRef: b.sourceRef ?? null,
     leadWhy: b.leadWhy ?? null,
+    issueKey: b.issueKey ?? null,
     at,
   };
   return db.transaction(() => {
@@ -318,7 +325,8 @@ export function raiseBriefing(db: Db, b: NewBriefing, now: Date): number {
       db.prepare(
         `UPDATE briefings SET kind = @kind, decision = @decision, why = @why,
            options_json = @optionsJson, recommendation = @recommendation, on_hold = @onHold,
-           source = @source, source_ref = @sourceRef, lead_why = @leadWhy, updated_at = @at
+           source = @source, source_ref = @sourceRef, lead_why = @leadWhy, issue_key = @issueKey,
+           updated_at = @at
            WHERE id = @id`,
       ).run({ ...params, id: open.id });
       return open.id;
@@ -326,9 +334,9 @@ export function raiseBriefing(db: Db, b: NewBriefing, now: Date): number {
     const r = db
       .prepare(
         `INSERT INTO briefings (zone_id, kind, subject, decision, why, options_json, recommendation,
-           on_hold, source, source_ref, lead_why, state, created_at, updated_at)
+           on_hold, source, source_ref, lead_why, issue_key, state, created_at, updated_at)
          VALUES (@zoneId, @kind, @subject, @decision, @why, @optionsJson, @recommendation, @onHold,
-           @source, @sourceRef, @leadWhy, 'open', @at, @at)`,
+           @source, @sourceRef, @leadWhy, @issueKey, 'open', @at, @at)`,
       )
       .run(params);
     return Number(r.lastInsertRowid);

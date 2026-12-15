@@ -346,6 +346,19 @@ fully read gate park on the current head. Rule on Home's **Needs you**, or `ctl 
   `Command's direction` section, until the item parks again (a new parked briefing for it). It is
   passed as data: it can narrow how the issue is done, but it never relaxes the agents' rules, the
   gates or the protected paths. A note on a ruling made by the chat assistant is not carried.
+
+**Rulings on an issue's crew briefings are carried too.** When a crew issue leaves a decision to
+Command with a `Needs Command: ` line, the crew lead's briefing for it names the issue's key
+(`briefings[].issue`). A key that names no crew issue of the zone still raises the briefing, unlinked,
+and the lead's report lists it as refused; a briefing raised through MCP is never linked. Once
+Command's ruling on a linked briefing is applied (made in the browser or with `ctl rule`, never by
+the chat assistant), every later implement, review, heal and resolve drop of that issue carries its
+decision, the chosen option and the note, if any, in the same `Command's direction` section: crew
+rulings first (the 5 newest, oldest first), then the Retry note, in one fence, redacted and
+neutralised. A crew ruling decides the issue, not one attempt, so it stays when the item parks again
+and after a Retry; the Retry note still ends at the next parked briefing. The reviewer counts an
+acceptance criterion that needs Command's decision as met when the section holds a ruling that
+answers it. The agents are told never to quote the section in a commit, report, summary or finding.
 - **Close as done** (`close`): for work that is already done. It comments on the issue (`Closed by
   Command as already done.`, then the note, if any, and `PR #<n> is still open.` when the item's PR
   is open), closes the issue as completed, and sets the item `done`. Nothing is merged: an open PR

@@ -165,12 +165,12 @@ function crewPrRetryNote(
 }
 
 /**
- * Command's direction for this drop (#535): the note of the item's latest applied Retry ruling,
- * when Command made it (the browser or `ctl`, never the chat assistant) and wrote one. It rides
- * every drop of the item created at or after the ruling applied, until a parked briefing for the
- * item is created after that: the item parked again.
+ * The note of the item's latest applied Retry ruling (#535), when Command made it (the browser or
+ * `ctl`, never the chat assistant) and wrote one. It rides every drop of the item created at or
+ * after the ruling applied, until a parked briefing for the item is created after that: the item
+ * parked again.
  */
-function commandDirection(
+function retryDirection(
   db: Db,
   item: Pick<WorkItem, 'id' | 'dropZoneId'>,
   drop: Pick<Drop, 'createdAt'>,
@@ -196,6 +196,67 @@ function commandDirection(
     )
     .get(item.dropZoneId, subject, r.appliedAt);
   return parkedSince ? undefined : r.note;
+}
+
+/** At most this many of Command's rulings on an issue's crew briefings ride its drops (#1074). */
+const MAX_CREW_RULINGS = 5;
+
+type CrewRuling = { decision: string; label: string; note: string };
+
+/**
+ * Command's rulings on the crew briefings linked to the item's issue (#1074): a `crew` briefing of
+ * the item's zone whose link names a crew issue of that zone numbered as the item's issue, ruled
+ * by Command (never the chat assistant) and applied at or before the drop was created. A ruling
+ * decides the issue, not one attempt, so it rides every later drop, across parks and Retries. The
+ * newest `MAX_CREW_RULINGS`, oldest first.
+ */
+function crewRulings(
+  db: Db,
+  item: Pick<WorkItem, 'dropZoneId' | 'issueNumber'>,
+  drop: Pick<Drop, 'createdAt'>,
+): CrewRuling[] {
+  const vias = COMMAND_VIAS.map(() => '?').join(', ');
+  const rows = db
+    .prepare(
+      `SELECT b.decision, COALESCE(r.choice_label, r.choice) AS label, r.note FROM rulings r
+         JOIN briefings b ON b.id = r.briefing_id
+         JOIN crew_issues c ON c.zone_id = b.zone_id AND c.key = b.issue_key
+       WHERE b.zone_id = ? AND r.zone_id = b.zone_id AND b.kind = 'crew' AND c.number = ?
+         AND r.applied_at IS NOT NULL AND r.applied_at <= ? AND r.via IN (${vias})
+       ORDER BY r.applied_at DESC, r.id DESC LIMIT ?`,
+    )
+    .all(
+      item.dropZoneId,
+      item.issueNumber,
+      drop.createdAt,
+      ...COMMAND_VIAS,
+      MAX_CREW_RULINGS,
+    ) as CrewRuling[];
+  return rows.reverse();
+}
+
+/**
+ * Command's direction for this drop, as the text of its section: the crew rulings on the issue's
+ * open decisions first (#1074), then the Retry note (#535). With only a Retry note it is the note
+ * as written; with neither, undefined.
+ */
+function commandDirection(
+  db: Db,
+  item: Pick<WorkItem, 'id' | 'dropZoneId' | 'issueNumber'>,
+  drop: Pick<Drop, 'createdAt'>,
+): string | undefined {
+  const rulings = crewRulings(db, item, drop);
+  const retry = retryDirection(db, item, drop);
+  if (rulings.length === 0) return retry;
+  const parts = rulings.map((r) =>
+    [
+      `Command's ruling on: ${r.decision}`,
+      `Chosen option: ${r.label}`,
+      ...(r.note.trim() === '' ? [] : [`Note: ${r.note}`]),
+    ].join('\n'),
+  );
+  if (retry !== undefined) parts.push(`Command's note on the Retry:\n${retry}`);
+  return parts.join('\n\n');
 }
 
 /**
