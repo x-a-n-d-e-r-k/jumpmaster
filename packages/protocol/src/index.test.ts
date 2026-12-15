@@ -263,6 +263,27 @@ describe('crew roles', () => {
     expect(parseCrewOutput('crew-lead', badKey).ok).toBe(false);
   });
 
+  test('a crew-lead briefing may name the crew issue it decides; one without it still parses (#1074)', () => {
+    const briefing = {
+      subject: 's',
+      decision: 'd',
+      why: 'w',
+      options: ['a', 'b'],
+      recommendation: 'r',
+      onHold: 'h',
+    };
+    const without = { ...lead, briefings: [briefing] };
+    expect(parseCrewOutput('crew-lead', without)).toEqual({ ok: true, value: without });
+    const linked = { ...lead, briefings: [{ ...briefing, issue: 'add-x' }] };
+    expect(parseCrewOutput('crew-lead', linked)).toEqual({ ok: true, value: linked });
+    const bad = parseCrewOutput('crew-lead', {
+      ...lead,
+      briefings: [{ ...briefing, issue: 'Not A Key' }],
+    });
+    expect(bad.ok).toBe(false);
+    if (!bad.ok) expect(bad.reason).toMatch(/briefings\.0\.issue/);
+  });
+
   test('a crew-lead issue may name the rejected key it replaces; results without it still parse (#784)', () => {
     expect(parseCrewOutput('crew-lead', lead).ok).toBe(true);
     const item = lead.fileIssues[0];

@@ -1556,9 +1556,15 @@ test('v43 keeps every briefing and ruling (the rebuild ships as v46: v43 to v45 
   const db = openDb(f);
   expect(MIGRATIONS.some((m) => m.version === 46 && m.foreignKeysOff)).toBe(true);
   expect(maxVersion(db)).toBe(MIGRATIONS.length);
-  // v58 adds `diagnose_stale_reruns`, 0 on every older briefing; v72 `lead_why`, null.
+  // v58 adds `diagnose_stale_reruns`, 0 on every older briefing; v72 `lead_why` and v77
+  // `issue_key`, null.
   expect(db.prepare('SELECT * FROM briefings ORDER BY id').all()).toEqual(
-    briefings.map((b) => ({ ...(b as object), diagnose_stale_reruns: 0, lead_why: null })),
+    briefings.map((b) => ({
+      ...(b as object),
+      diagnose_stale_reruns: 0,
+      lead_why: null,
+      issue_key: null,
+    })),
   );
   // v55 adds `via`, null on every older ruling.
   expect(db.prepare('SELECT * FROM rulings ORDER BY id').all()).toEqual(
@@ -2305,5 +2311,29 @@ test('v76 lets briefings.kind be zone_stalled, every row and column kept (#1041)
     );
   insert();
   expect(insert).toThrow(/UNIQUE/);
+  db.close();
+});
+
+test('v77 adds a nullable issue_key to briefings, keeping every briefing and ruling (#1074)', () => {
+  const f = dbAt(76, (raw) =>
+    raw.exec(
+      `INSERT INTO briefings (id, zone_id, kind, subject, decision, why, options_json,
+         recommendation, on_hold, source, state, created_at, updated_at, diagnose_stale_reruns,
+         lead_why)
+       VALUES (1, 'main', 'crew', 'crew:o:s', 'd', 'w', '[]', 'r', '', 'crew', 'ruled', 't', 't',
+         0, NULL);
+       INSERT INTO rulings (id, zone_id, briefing_id, choice, note, created_at, applied_at, via,
+         choice_label)
+       VALUES (1, 'main', 1, 'o1', 'n', 't', 't', 'session', 'Yes');`,
+    ),
+  );
+  const db = openDb(f);
+  expect(maxVersion(db)).toBe(MIGRATIONS.length);
+  expect(
+    db.prepare('SELECT id, kind, subject, state, issue_key AS k FROM briefings').all(),
+  ).toEqual([{ id: 1, kind: 'crew', subject: 'crew:o:s', state: 'ruled', k: null }]);
+  expect(
+    db.prepare('SELECT briefing_id AS b, note, via, choice_label AS l FROM rulings').all(),
+  ).toEqual([{ b: 1, note: 'n', via: 'session', l: 'Yes' }]);
   db.close();
 });

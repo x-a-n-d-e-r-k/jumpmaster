@@ -576,6 +576,14 @@ export const CrewLeadOutputSchema = z.strictObject({
         options: z.array(z.string().max(200)).min(2).max(4),
         recommendation: z.string().max(1000),
         onHold: z.string().max(500),
+        /**
+         * The key of the crew issue whose `Needs Command: ` decision this briefing asks for
+         * (#1074): Command's ruling on it then reaches that issue's drops as direction.
+         */
+        issue: z
+          .string()
+          .regex(/^[a-z0-9-]{1,40}$/)
+          .optional(),
       }),
     )
     .max(3),
