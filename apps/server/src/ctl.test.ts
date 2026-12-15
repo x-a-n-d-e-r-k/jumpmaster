@@ -212,6 +212,34 @@ describe('ctl sticks upgrade (issue #428)', () => {
   });
 });
 
+describe('ctl sticks, a waiting upgrade (issue #1079)', () => {
+  test('a stick whose upgrade waits for it to reconnect says so', async () => {
+    const r = await run(
+      ['sticks'],
+      '',
+      fakeFetch(200, {
+        sticks: [
+          {
+            id: 's1',
+            name: 'kidney',
+            slots: 1,
+            desiredSlots: null,
+            maxSlots: 1,
+            running: 0,
+            lastSeenAt: '2026-12-11T00:00:00.000Z',
+            version: '0.8.1',
+            upgrade: { status: 'waiting', target: '0.8.2', reason: null, requestedBy: 'command' },
+          },
+        ],
+      }),
+    );
+    expect(r.out).toHaveLength(1);
+    expect(r.out[0]).toMatch(
+      /, v0\.8\.1, upgrade to v0\.8\.2 requested: starts when the stick reconnects$/,
+    );
+  });
+});
+
 describe('ctl public-url (issue #139)', () => {
   test('set, clear and check map to their routes; anything else is not a command', () => {
     expect(ctlRequest(['public-url', 'set', 'https://a.b.ts.net'])).toEqual({

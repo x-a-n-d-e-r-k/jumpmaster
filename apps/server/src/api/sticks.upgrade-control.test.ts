@@ -9,6 +9,7 @@ import {
   type Stick,
   settleStickUpgrade,
 } from '../db/repo.js';
+import { STICK_GONE_MS } from '../stick-gone.js';
 import { fakeMirror, type Harness, harness } from '../test/flowHarness.js';
 import { operatorSession } from '../test/helpers.js';
 import { REINSTALL_REASON, SIGNED_POLICY_REASON } from './stick-upgrade.js';
@@ -45,9 +46,25 @@ async function world(
   });
 }
 
-function stick(h: Harness, id: string, advert: Partial<StickAdvert> = ELIGIBLE): void {
+/** A stick seen just now, unless `seen` says when (null: never). */
+function stick(
+  h: Harness,
+  id: string,
+  advert: Partial<StickAdvert> = ELIGIBLE,
+  seen: Date | null = h.now(),
+): void {
   insertStick(h.db, { id, name: id, tokenHash: `hash-${id}`, slots: 1, ...advert });
+  seenAt(h, id, seen);
 }
+
+function seenAt(h: Harness, id: string, seen: Date | null): void {
+  h.db
+    .prepare('UPDATE sticks SET last_seen_at = ? WHERE id = ?')
+    .run(seen?.toISOString() ?? null, id);
+}
+
+const ago = (h: Harness, ms: number): Date => new Date(h.now().getTime() - ms);
+const FOUR_DAYS = 4 * 86_400_000;
 
 const rows = (h: Harness): number =>
   (h.db.prepare('SELECT COUNT(*) AS n FROM stick_upgrades').get() as { n: number }).n;
@@ -314,5 +331,148 @@ describe('the read API and the sticks page', () => {
     expect(page).toContain('data-stick="kidney"');
     expect(page).not.toContain('data-upgrade=');
     expect(page).not.toMatch(/up to date|update available|upgrading to|older than in-place/);
+  });
+});
+
+describe('a pending upgrade on a stick that is gone (issue #1079)', () => {
+  const WAITING_WORDS = 'upgrade to v0.6.0 requested: starts when the stick reconnects';
+  const sticksApi = async (h: Harness & { headers: Record<string, string> }) => {
+    const r = await h.app.inject({ method: 'GET', url: '/api/control/sticks', headers: h.headers });
+    expect(r.statusCode, r.body).toBe(200);
+    return Object.fromEntries(
+      (r.json() as { sticks: { name: string; upgrade: unknown }[] }).sticks.map((s) => [
+        s.name,
+        s.upgrade,
+      ]),
+    );
+  };
+  const rowOf = (page: string, id: string): string => {
+    const m = new RegExp(`<tr[^>]*data-stick="${id}"[^>]*>.*?</tr>`).exec(page);
+    expect(m, id).not.toBeNull();
+    return (m as RegExpExecArray)[0];
+  };
+
+  test('last seen 4 days ago: the API says waiting, the page says so with no button, and polls the row', async () => {
+    const h = await world();
+    stick(h, 'kidney');
+    h.sudo();
+    expect((await upgrade(h, 'kidney')).statusCode).toBe(200);
+    seenAt(h, 'kidney', ago(h, FOUR_DAYS));
+    expect((await sticksApi(h)).kidney).toEqual({
+      status: 'waiting',
+      target: '0.6.0',
+      reason: null,
+      requestedBy: 'command',
+    });
+    const row = rowOf((await h.view('/system/sticks')).body, 'kidney');
+    expect(row).toContain(WAITING_WORDS);
+    expect(row).not.toContain('upgrading to');
+    expect(row).not.toContain('data-upgrade');
+    expect(row).toMatch(/^<tr[^>]*\bdata-poll\b/);
+  });
+
+  test('the boundary: seen exactly STICK_GONE_MS ago is upgrading, a millisecond more is waiting', async () => {
+    expect(STICK_GONE_MS).toBe(15 * 60_000);
+    const h = await world();
+    stick(h, 'kidney');
+    h.sudo();
+    await upgrade(h, 'kidney');
+    seenAt(h, 'kidney', ago(h, STICK_GONE_MS));
+    expect((await sticksApi(h)).kidney).toMatchObject({ status: 'upgrading' });
+    const page = (await h.view('/system/sticks')).body;
+    expect(rowOf(page, 'kidney')).toContain('upgrading to v0.6.0');
+    seenAt(h, 'kidney', ago(h, STICK_GONE_MS + 1));
+    expect((await sticksApi(h)).kidney).toMatchObject({ status: 'waiting' });
+  });
+
+  test('a stick never seen with a pending upgrade is waiting', async () => {
+    const h = await world();
+    stick(h, 'kidney', ELIGIBLE, null);
+    h.sudo();
+    expect((await upgrade(h, 'kidney')).statusCode).toBe(200);
+    expect((await sticksApi(h)).kidney).toMatchObject({ status: 'waiting' });
+    expect(rowOf((await h.view('/system/sticks')).body, 'kidney')).toContain(WAITING_WORDS);
+  });
+
+  test('a waiting stick that asks for work is upgrading again, with no new request', async () => {
+    const h = await world();
+    const { stickId, headers } = await h.enrollStick('kidney');
+    expect((await h.leaseRaw(ELIGIBLE, headers)).statusCode).not.toBe(401);
+    h.sudo();
+    expect((await upgrade(h, stickId)).statusCode).toBe(200);
+    const before = getStickUpgrade(h.db, stickId);
+    seenAt(h, stickId, ago(h, FOUR_DAYS));
+    expect((await sticksApi(h)).kidney).toMatchObject({ status: 'waiting' });
+    await h.leaseRaw(ELIGIBLE, headers);
+    expect((await sticksApi(h)).kidney).toMatchObject({
+      status: 'upgrading',
+      requestedBy: 'command',
+    });
+    expect(rows(h)).toBe(1);
+    expect(audits(h)).toHaveLength(1);
+    expect(getStickUpgrade(h.db, stickId)).toMatchObject({
+      state: 'pending',
+      requestedBy: 'command',
+      requestedAt: before?.requestedAt,
+    });
+  });
+
+  test('upgrade all skips a waiting stick with the reason and keeps its row; an upgradable one is requested', async () => {
+    const h = await world();
+    stick(h, 'kidney');
+    stick(h, 'liver', { ...ELIGIBLE, version: '0.5.0' });
+    h.sudo();
+    await upgrade(h, 'kidney');
+    seenAt(h, 'kidney', ago(h, FOUR_DAYS));
+    const before = getStickUpgrade(h.db, 'kidney');
+    const r = await post(h, '/api/control/sticks/upgrade-all');
+    expect(r.statusCode, r.body).toBe(200);
+    expect(r.json()).toEqual({
+      requested: ['liver'],
+      skipped: [
+        {
+          name: 'kidney',
+          reason: 'upgrade to v0.6.0 already requested: starts when the stick reconnects',
+        },
+      ],
+    });
+    expect(getStickUpgrade(h.db, 'kidney')).toEqual(before);
+    expect(getStickUpgrade(h.db, 'liver')).toMatchObject({
+      state: 'pending',
+      requestedBy: 'command',
+    });
+  });
+
+  test('a stick gone 4 days keeps a failed, refused, available or up-to-date status', async () => {
+    const h = await world();
+    stick(h, 'kidney');
+    stick(h, 'lung');
+    stick(h, 'liver');
+    stick(h, 'spleen', { ...ELIGIBLE, version: '0.6.0' });
+    stick(h, 'crucible', { ...ELIGIBLE, capabilities: ['push-v1'], version: '0.4.4' });
+    h.sudo();
+    await upgrade(h, 'kidney');
+    await upgrade(h, 'lung');
+    const settle = (id: string, result: 'failed' | 'refused', reason: string) =>
+      settleStickUpgrade(h.db, id, '0.5.1', { version: '0.6.0', result, reason }, h.now());
+    settle('kidney', 'failed', 'no start');
+    settle('lung', 'refused', 'bad signature');
+    for (const id of ['kidney', 'lung', 'liver', 'spleen', 'crucible'])
+      seenAt(h, id, ago(h, FOUR_DAYS));
+    const s = await sticksApi(h);
+    expect(s.kidney).toMatchObject({ status: 'failed', reason: 'no start' });
+    expect(s.lung).toMatchObject({ status: 'refused', reason: 'bad signature' });
+    expect(s.liver).toMatchObject({ status: 'available' });
+    expect(s.spleen).toMatchObject({ status: 'up-to-date' });
+    expect(s.crucible).toMatchObject({ status: 'needs-reinstall' });
+    const page = (await h.view('/system/sticks')).body;
+    expect(rowOf(page, 'kidney')).toContain('upgrade to v0.6.0 failed: no start');
+    expect(rowOf(page, 'kidney')).toMatch(/>Retry<\/button>/);
+    expect(rowOf(page, 'lung')).toContain('upgrade to v0.6.0 refused: bad signature');
+    expect(rowOf(page, 'lung')).toMatch(/>Retry<\/button>/);
+    expect(rowOf(page, 'liver')).toMatch(/>Upgrade to v0.6.0<\/button>/);
+    expect(rowOf(page, 'spleen')).toContain('up to date');
+    expect(rowOf(page, 'spleen')).not.toContain('data-upgrade');
+    expect(rowOf(page, 'crucible')).toContain('older than in-place upgrades: reinstall to upgrade');
   });
 });

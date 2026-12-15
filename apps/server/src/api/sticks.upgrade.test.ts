@@ -13,6 +13,7 @@ import {
   UPGRADE_TIMEOUT_REASON,
   type UpgradeTarget,
 } from '../db/repo.js';
+import { STICK_GONE_MS } from '../stick-gone.js';
 import {
   fakeMirror,
   type Harness,
@@ -60,7 +61,7 @@ describe('the offer', () => {
     const again = await h.leaseRaw({ ...A, freeSlots: 0 });
     expect(again.statusCode).toBe(204);
     expect(offerOf(again)?.version).toBe('0.6.0');
-    expect(stickUpgradeStatus(h.db, stick(h), TARGET)).toEqual({ status: 'upgrading' });
+    expect(stickUpgradeStatus(h.db, stick(h), TARGET, h.now())).toEqual({ status: 'upgrading' });
   });
 
   test('auto off and no request: the drop is leased, no header, no row', async () => {
@@ -70,7 +71,7 @@ describe('the offer', () => {
     expect(res.statusCode).toBe(200);
     expect(res.headers[UPGRADE_HEADER]).toBeUndefined();
     expect(rows(h)).toBe(0);
-    expect(stickUpgradeStatus(h.db, stick(h), TARGET)).toEqual({ status: 'available' });
+    expect(stickUpgradeStatus(h.db, stick(h), TARGET, h.now())).toEqual({ status: 'available' });
   });
 
   test('a request made during a long poll ends it with 204 and the header, and leases nothing', async () => {
@@ -121,16 +122,36 @@ describe('the offer', () => {
   });
 });
 
+describe('a pending upgrade on a stick that is gone (issue #1079)', () => {
+  test('a pending row: upgrading for a stick seen just now, waiting for one that is gone', async () => {
+    const h = await world();
+    await h.leaseRaw(A);
+    expect(row(h)?.state).toBe('pending');
+    const seen = stick(h);
+    expect(stickUpgradeStatus(h.db, seen, TARGET, h.now())).toEqual({ status: 'upgrading' });
+    const later = new Date(h.now().getTime() + STICK_GONE_MS + 1);
+    expect(stickUpgradeStatus(h.db, seen, TARGET, later)).toEqual({ status: 'waiting' });
+    expect(stickUpgradeStatus(h.db, { ...seen, lastSeenAt: null }, TARGET, h.now())).toEqual({
+      status: 'waiting',
+    });
+    expect(row(h)?.state).toBe('pending');
+  });
+});
+
 describe('eligibility and versions', () => {
   test('without upgrade-v1: no row, needs-reinstall; under the allowlist policy: no row', async () => {
     const h = await world();
     const res = await h.leaseRaw({ ...A, capabilities: ['push-v1'], version: '0.4.4' });
     expect(res.headers[UPGRADE_HEADER]).toBeUndefined();
     expect(rows(h)).toBe(0);
-    expect(stickUpgradeStatus(h.db, stick(h), TARGET)).toEqual({ status: 'needs-reinstall' });
+    expect(stickUpgradeStatus(h.db, stick(h), TARGET, h.now())).toEqual({
+      status: 'needs-reinstall',
+    });
     await h.leaseRaw({ ...A, imagePolicy: 'allowlist' });
     expect(rows(h)).toBe(0);
-    expect(stickUpgradeStatus(h.db, stick(h), TARGET)).toEqual({ status: 'needs-reinstall' });
+    expect(stickUpgradeStatus(h.db, stick(h), TARGET, h.now())).toEqual({
+      status: 'needs-reinstall',
+    });
   });
 
   test('0.0.0-dev, dev and unknown are never behind; the same version or a newer one is up to date', async () => {
@@ -138,7 +159,9 @@ describe('eligibility and versions', () => {
     for (const version of ['0.0.0-dev', 'dev', 'unknown', '0.6.0', '0.7.0']) {
       const res = await h.leaseRaw({ ...A, version });
       expect(res.headers[UPGRADE_HEADER], version).toBeUndefined();
-      expect(stickUpgradeStatus(h.db, stick(h), TARGET), version).toEqual({ status: 'up-to-date' });
+      expect(stickUpgradeStatus(h.db, stick(h), TARGET, h.now()), version).toEqual({
+        status: 'up-to-date',
+      });
     }
     expect(rows(h)).toBe(0);
   });
@@ -165,7 +188,7 @@ describe('eligibility and versions', () => {
       expect(res.statusCode, what).toBe(200);
       expect(res.headers[UPGRADE_HEADER], what).toBeUndefined();
       expect(rows(h), what).toBe(0);
-      expect(stickUpgradeStatus(h.db, stick(h), null)).toEqual({ status: 'none' });
+      expect(stickUpgradeStatus(h.db, stick(h), null, h.now())).toEqual({ status: 'none' });
     }
   });
 
@@ -191,7 +214,7 @@ describe('settling', () => {
     expect(res.statusCode).toBe(200);
     expect(res.headers[UPGRADE_HEADER]).toBeUndefined();
     expect(row(h)?.state).toBe('ok');
-    expect(stickUpgradeStatus(h.db, stick(h), TARGET)).toEqual({ status: 'up-to-date' });
+    expect(stickUpgradeStatus(h.db, stick(h), TARGET, h.now())).toEqual({ status: 'up-to-date' });
   });
 
   test('a claimed ok on the old version settles nothing', async () => {
@@ -211,7 +234,7 @@ describe('settling', () => {
     expect(res.statusCode).toBe(200);
     expect(res.headers[UPGRADE_HEADER]).toBeUndefined();
     expect(row(h)).toMatchObject({ state: 'refused', reason: 'signature check failed' });
-    expect(stickUpgradeStatus(h.db, stick(h), TARGET)).toEqual({
+    expect(stickUpgradeStatus(h.db, stick(h), TARGET, h.now())).toEqual({
       status: 'refused',
       reason: 'signature check failed',
     });
@@ -225,7 +248,7 @@ describe('settling', () => {
     await h.leaseRaw(A);
     await h.leaseRaw({ ...A, upgrade: { version: '0.6.0', result: 'failed', reason: 'no start' } });
     expect(row(h)).toMatchObject({ state: 'failed', reason: 'no start' });
-    expect(stickUpgradeStatus(h.db, stick(h), TARGET)).toEqual({
+    expect(stickUpgradeStatus(h.db, stick(h), TARGET, h.now())).toEqual({
       status: 'failed',
       reason: 'no start',
     });

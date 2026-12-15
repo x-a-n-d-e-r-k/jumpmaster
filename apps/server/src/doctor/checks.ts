@@ -73,6 +73,7 @@ import { egressFor } from '../payloads.js';
 import { DETECT_FILES, detectPreset } from '../presets.js';
 import { PROJECT_URL } from '../project.js';
 import { checkReach, PUBLIC_URL_NEEDED, publicOrigin, type ReachResult } from '../reach.js';
+import { STICK_GONE_MS } from '../stick-gone.js';
 import {
   ARCHIVE_DIR,
   archiveDirBytes,
@@ -299,11 +300,9 @@ export const CHECK_TIMEOUT_MS = 60_000;
 const MAX_LISTED_HOSTS = 10;
 /** A stick is live when it asked for work this recently. */
 export const STICK_LIVE_MS = 120_000;
-/**
- * A stick is gone when it has not asked for work for longer than this (never seen: enrolled longer
- * ago). Between STICK_LIVE_MS and this is a restart or an upgrade, which is not worth a warning.
- */
-export const STICK_GONE_MS = 15 * 60_000;
+/** A stick is gone after STICK_GONE_MS (#1061); between STICK_LIVE_MS and that is a restart. */
+export { STICK_GONE_MS };
+
 const TOKEN_WARN_DAYS = 330;
 const TOKEN_LIFE_DAYS = 365;
 const TOKEN_EXPIRY_WARN_MS = 14 * 86_400_000;
