@@ -856,6 +856,15 @@ export class DockerDriver implements ContainerDriver, ImageLoader, ImageGcDriver
     return { name, mounts };
   }
 
+  /** A container's restart policy name (`no`, `always`, …), by inspecting it (issue #1078). */
+  async restartPolicy(id: string): Promise<string | undefined> {
+    const info = (await this.docker.getContainer(id).inspect()) as {
+      HostConfig?: { RestartPolicy?: { Name?: unknown } };
+    };
+    const name = info.HostConfig?.RestartPolicy?.Name;
+    return typeof name === 'string' ? name : undefined;
+  }
+
   async containerExists(name: string): Promise<boolean> {
     try {
       await this.docker.getContainer(name).inspect();

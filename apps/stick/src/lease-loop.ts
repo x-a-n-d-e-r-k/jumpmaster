@@ -2,7 +2,7 @@
 // (which pulls the trooper image, minutes on a cold cache) has a result, the stick only reports in,
 // with no free slot, so the server sees it alive and starting but leases it nothing (issue #157).
 import type { DropPayload, StickStarting, UpgradeOffer } from '@jumpmaster/protocol';
-import type { LeaseTerms, leaseLogger, StickClient } from './client.js';
+import { type LeaseTerms, type leaseLogger, lookupFailure, type StickClient } from './client.js';
 import type { SlotTarget } from './slots.js';
 
 /** How often a starting stick reports in while its first health check runs. */
@@ -15,6 +15,8 @@ const FLOOR_WAIT_MS = 30_000;
 export const UPGRADE_POLL_MS = 5_000;
 /** How often a full stick asks the server (with no free slot) whether its trooper count changed. */
 const SLOTS_POLL_MS = 10_000;
+/** How long every lease must fail to look up the server's name before the stick restarts. */
+export const LOOKUP_RESTART_MS = 10 * 60_000;
 
 const realSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -26,6 +28,22 @@ export interface UpgradeControl {
   answered(offer: UpgradeOffer | undefined): void;
   /** Each round while holding, with the drops still running. */
   idle(running: number): void;
+  /**
+   * A new stick has yet to confirm its upgrade (issue #1078): the helper waits on it, and rolls
+   * back without it, so the stick must not restart itself meanwhile.
+   */
+  replacing?(): boolean;
+}
+
+/**
+ * Restarting the stick when it can't look up the server's name (issue #1078). Given only when its
+ * container's restart policy starts it again (`canRestartSelf`).
+ */
+export interface SelfRestart {
+  /** Push containers running now (a queued push doesn't count: startup finds it again). */
+  pushing(): number;
+  /** Ends the process with status 1, after the loop logged why; the restart policy does the rest. */
+  exit(): void;
 }
 
 export interface LeaseLoopDeps {
@@ -51,6 +69,8 @@ export interface LeaseLoopDeps {
   stopped?: () => boolean;
   /** The stick upgrade (issue #430); absent, offers are ignored. */
   upgrade?: UpgradeControl;
+  /** Restarting on failed lookups (issue #1078); absent, the stick never does. */
+  restart?: SelfRestart;
 }
 
 export async function runLeaseLoop(d: LeaseLoopDeps): Promise<void> {
@@ -60,6 +80,22 @@ export async function runLeaseLoop(d: LeaseLoopDeps): Promise<void> {
   const log = d.log ?? ((line: string) => console.log(line));
   const { client, target, leaseLog } = d;
   let asked = 0;
+  // Lookups (issue #1078): since when every lease failed to look up the server's name (counted
+  // from the start of the process), and how the latest one failed; undefined after an answer or
+  // another failure.
+  let lookupSince = now();
+  let lookup: string | undefined;
+  /** A lease answered (with any status) or failed: the lookup clock goes on or starts again. */
+  const outcome = (e?: unknown) => {
+    const failed = e === undefined ? undefined : lookupFailure(e);
+    if (failed === undefined || lookup === undefined) lookupSince = now();
+    lookup = failed;
+  };
+  /** A lease's failure, logged and counted. */
+  const failed = (e: unknown) => {
+    outcome(e);
+    leaseLog.error(e);
+  };
   /** Tells the upgrade what the latest answer offered. */
   const answered = () => d.upgrade?.answered(client.upgradeOffer);
   /** Applies the server's trooper count, saying so when the target moves. */
@@ -83,12 +119,14 @@ export async function runLeaseLoop(d: LeaseLoopDeps): Promise<void> {
   while (!checked && !stopped()) {
     let wait = STARTING_REPORT_MS;
     try {
-      follow((await client.lease(0, d.terms() ?? {})).slots);
+      const answer = await client.lease(0, d.terms() ?? {});
+      outcome();
+      follow(answer.slots);
       answered();
     } catch (e) {
       asked = now();
       wait = STARTING_RETRY_MS;
-      leaseLog.error(e);
+      failed(e);
     }
     if (checked) break;
     // Rethrows a failed first check, which ends the stick as awaiting it did.
@@ -99,7 +137,26 @@ export async function runLeaseLoop(d: LeaseLoopDeps): Promise<void> {
   client.reportStarting(null);
 
   let running = 0;
+  /**
+   * Whether to restart now (issue #1078): every lease for LOOKUP_RESTART_MS failed to look up the
+   * server's name, and nothing would be cut short: no drop, no push container, no upgrade.
+   */
+  const restartDue = (): boolean =>
+    d.restart !== undefined &&
+    lookup !== undefined &&
+    now() - lookupSince >= LOOKUP_RESTART_MS &&
+    running === 0 &&
+    d.restart.pushing() === 0 &&
+    !d.upgrade?.holding() &&
+    !d.upgrade?.replacing?.();
   while (!stopped()) {
+    if (restartDue()) {
+      log(
+        `cannot look up the server's name for ${LOOKUP_RESTART_MS / 60_000} minutes (${lookup}): restarting to pick up the host's current DNS settings`,
+      );
+      d.restart?.exit();
+      return;
+    }
     if (d.upgrade?.holding()) {
       // An upgrade is offered (issue #430): no new drop. Running drops, their heartbeats and
       // pending pushes go on; the upgrade acts once they are done. Each answer (no free slot)
@@ -107,11 +164,13 @@ export async function runLeaseLoop(d: LeaseLoopDeps): Promise<void> {
       d.upgrade.idle(running);
       if (now() - asked >= UPGRADE_POLL_MS) {
         try {
-          follow((await client.lease(0, d.terms() ?? {})).slots);
+          const answer = await client.lease(0, d.terms() ?? {});
+          outcome();
+          follow(answer.slots);
           answered();
         } catch (e) {
           asked = now();
-          leaseLog.error(e);
+          failed(e);
         }
       }
       await sleep(500);
@@ -123,11 +182,13 @@ export async function runLeaseLoop(d: LeaseLoopDeps): Promise<void> {
       const terms = d.terms();
       if (terms && now() - asked >= SLOTS_POLL_MS) {
         try {
-          follow((await client.lease(0, terms)).slots);
+          const answer = await client.lease(0, terms);
+          outcome();
+          follow(answer.slots);
           answered();
         } catch (e) {
           asked = now();
-          leaseLog.error(e);
+          failed(e);
         }
       }
       await sleep(500);
@@ -143,6 +204,7 @@ export async function runLeaseLoop(d: LeaseLoopDeps): Promise<void> {
     if (!terms) continue;
     try {
       const { drop, skipped, slots: told } = await client.lease(target.free(running), terms);
+      outcome();
       follow(told);
       answered();
       leaseLog.skipped(skipped);
@@ -155,7 +217,7 @@ export async function runLeaseLoop(d: LeaseLoopDeps): Promise<void> {
           running--;
         });
     } catch (e) {
-      leaseLog.error(e);
+      failed(e);
       await sleep(5000);
     }
   }

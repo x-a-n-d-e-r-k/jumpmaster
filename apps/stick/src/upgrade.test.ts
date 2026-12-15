@@ -615,6 +615,21 @@ describe('the new stick: health handshake and startup cleanup (issue #430)', () 
     expect(readFileSync(f.ok, 'utf8')).toBe('0.6.0');
   });
 
+  test('a new stick is replacing the old one until it writes ok (issue #1078)', () => {
+    const w = world();
+    const { up: idle } = upgrader(w, { version: '0.6.0' });
+    expect(idle.replacing()).toBe(false);
+    const f = pendingFor(w.stateDir, '0.6.0');
+    const { up } = upgrader(w, { version: '0.6.0' });
+    expect(up.replacing()).toBe(true);
+    // Another version's pending.json is not this stick's upgrade.
+    expect(upgrader(w, { version: '0.5.1' }).up.replacing()).toBe(false);
+    up.selfCheckSettled(true);
+    up.beforeLease().answered?.();
+    expect(existsSync(f.ok)).toBe(true);
+    expect(up.replacing()).toBe(false);
+  });
+
   test('ok is never written when the base check failed', () => {
     const w = world();
     const f = pendingFor(w.stateDir, '0.6.0');

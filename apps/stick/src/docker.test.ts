@@ -1380,3 +1380,27 @@ describe('the image sweep on the engine (issue #425)', () => {
     expect(d.calls).toEqual([{ list: { all: true } }]);
   });
 });
+
+test('restartPolicy reads the container restart policy by inspecting it (issue #1078)', async () => {
+  const inspected: string[] = [];
+  const policies: Record<string, unknown> = {
+    a: { HostConfig: { RestartPolicy: { Name: 'unless-stopped' } } },
+    b: {},
+  };
+  const docker = {
+    getContainer(id: string) {
+      return {
+        async inspect() {
+          inspected.push(id);
+          if (!(id in policies)) throw new Error('no such container');
+          return policies[id];
+        },
+      };
+    },
+  };
+  const d = new DockerDriver(docker as never);
+  await expect(d.restartPolicy('a')).resolves.toBe('unless-stopped');
+  await expect(d.restartPolicy('b')).resolves.toBeUndefined();
+  await expect(d.restartPolicy('c')).rejects.toThrow('no such container');
+  expect(inspected).toEqual(['a', 'b', 'c']);
+});

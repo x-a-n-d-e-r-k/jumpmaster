@@ -17,6 +17,7 @@ import {
 import { enrolledSlots, maxSlotsFor, SlotTarget } from './slots.js';
 import {
   advertisedCapabilities,
+  canRestartSelf,
   canUpgrade,
   enrollStick,
   healthLine,
@@ -245,6 +246,12 @@ async function main() {
       });
   };
   // The push loop and the sweeps start once the first check has a result, as before.
+  // Restarting on failed lookups (issue #1078): only when the container's restart policy, read
+  // once here, starts the stick again; the restart writes the host's current resolver settings.
+  const restartable = await canRestartSelf({
+    containerId,
+    restartPolicy: (id) => driver.restartPolicy(id),
+  });
   firstCheck.then(
     () => {
       setInterval(() => void pushLoop.tick(), PUSH_LOOP_MS);
@@ -261,6 +268,14 @@ async function main() {
     image: TROOPER_IMAGE,
     leaseLog,
     upgrade,
+    ...(restartable
+      ? {
+          restart: {
+            pushing: () => pushLoop.running(),
+            exit: () => process.exit(1),
+          },
+        }
+      : {}),
     start: (drop) => {
       const key = `${drop.dropId}:${drop.epoch}`;
       live.add(key);

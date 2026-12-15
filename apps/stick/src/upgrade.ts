@@ -271,6 +271,19 @@ export class StickUpgrade implements UpgradeControl, LeaseUpgradeHooks {
     return this.#phase !== 'idle';
   }
 
+  /**
+   * An upgrade is replacing this container (issue #1078): an offer is held, or this is the new
+   * stick and the helper still waits for its `ok` (and rolls back without it).
+   */
+  replacing(): boolean {
+    if (this.holding()) return true;
+    if (this.#confirmed) return false;
+    return (
+      pendingVersion(readOptional(this.#files.pending)) === this.d.version &&
+      readOptional(this.#files.ok) === undefined
+    );
+  }
+
   answered(offer: UpgradeOffer | undefined): void {
     // Once the helper runs, it decides what happens to this stick.
     if (this.#phase === 'helper') return;
