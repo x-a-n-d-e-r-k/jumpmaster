@@ -22,9 +22,11 @@ import {
   type CrewIssueState,
   commandRejection,
   getCrewIssue,
+  getCrewIssueByKey,
   INTAKE_SOURCE,
   listCrewIssues,
   MAX_REPLACEMENTS,
+  OPEN_STATES,
   parseAfter,
   setCrewIssue,
 } from './store.js';
@@ -95,6 +97,10 @@ export const DEAD_AFTER_OPTIONS = [
 
 /** The `source_ref` of the briefing raised for a dead `after` target: once per target. */
 const deadAfterRef = (key: string): string => `after:${key}`;
+
+/** The `source_ref` of the briefing raised for a loop of waits, by the key it leaves by (#1076). */
+const LOOP_PREFIX = 'loop:';
+const loopRef = (key: string): string => `${LOOP_PREFIX}${key}`;
 
 /** Why an `after` target will never merge, with no replacement to wait for instead. */
 type DeadReason =
@@ -211,16 +217,88 @@ function replaceable(
 
 /**
  * Whether Command ruled Promote anyway on a dead-target briefing raised for any key of an `after`
- * key's replacement chain (#956, #1016): the ruling waives the whole chain, so one ruled on A
- * still holds once B replaces A.
+ * key's replacement chain (#956, #1016), or on a loop briefing raised for one (#1076): the ruling
+ * waives the whole chain, so one ruled on A still holds once B replaces A.
  */
 function deadAfterWaived(db: Db, row: CrewIssue, chain: string[]): boolean {
   const waived = db.prepare(
     `SELECT 1 FROM rulings r JOIN briefings b ON b.id = r.briefing_id
-       WHERE b.zone_id = ? AND b.subject = ? AND b.source_ref = ?
+       WHERE b.zone_id = ? AND b.subject = ? AND b.source_ref IN (?, ?)
          AND r.choice_effect = 'promote_issue' AND r.applied_at IS NOT NULL LIMIT 1`,
   );
-  return chain.some((k) => waived.get(row.zoneId, subjectOf(row), deadAfterRef(k)) !== undefined);
+  return chain.some(
+    (k) => waived.get(row.zoneId, subjectOf(row), deadAfterRef(k), loopRef(k)) !== undefined,
+  );
+}
+
+/**
+ * A crew issue not yet in the database, counted as the newest issue of the chain it replaces
+ * (#1076): how a filing is checked for a loop before it is stored.
+ */
+export type NewInChain = { key: string; replaces: string };
+
+/** An issue the loop walk starts from: its key and `after`, and its row once stored. */
+type WaitNode = { key: string; after: readonly string[] | null; row?: CrewIssue };
+
+/** A loop of waits (#1076): `via` is the start's `after` key it leaves by, `path` the keys in order. */
+export type WaitLoop = { via: string; path: string[] };
+
+/**
+ * The keys `node` waits on (#1076): for each of its `after` keys, the newest issue of the key's
+ * replacement chain as `afterTarget` resolves it, with `fresh` counted as the newest of the chain
+ * it replaces. A merged target is not waited on, nor one whose chain Command waived for it.
+ */
+function waitsOn(
+  db: Db,
+  zoneId: string,
+  node: WaitNode,
+  fresh: NewInChain | undefined,
+): { via: string; to: string }[] {
+  const out: { via: string; to: string }[] = [];
+  for (const via of node.after ?? []) {
+    const t = afterTarget(db, zoneId, via);
+    if (t.kind === 'merged') continue;
+    if (node.row && deadAfterWaived(db, node.row, t.chain)) continue;
+    out.push({ via, to: fresh && t.key === fresh.replaces ? fresh.key : t.key });
+  }
+  return out;
+}
+
+/**
+ * A path along the waits that leads from `start` back to it (#1076), or null. Only an open crew
+ * issue waits (a promoted, rejected or failed one holds nothing). Each issue is visited once, so
+ * the walk always ends.
+ */
+export function waitLoop(
+  db: Db,
+  zoneId: string,
+  start: WaitNode,
+  fresh?: NewInChain,
+): WaitLoop | null {
+  const seen = new Set<string>([start.key]);
+  const nodeOf = (key: string): WaitNode | null => {
+    const row = getCrewIssueByKey(db, zoneId, key);
+    return row && (OPEN_STATES as readonly string[]).includes(row.state)
+      ? { key, after: row.after, row }
+      : null;
+  };
+  const back = (key: string): string[] | null => {
+    if (key === start.key) return [];
+    if (seen.has(key)) return null;
+    seen.add(key);
+    const node = nodeOf(key);
+    if (!node) return null;
+    for (const { to } of waitsOn(db, zoneId, node, fresh)) {
+      const rest = back(to);
+      if (rest) return [key, ...rest];
+    }
+    return null;
+  };
+  for (const { via, to } of waitsOn(db, zoneId, start, fresh)) {
+    const rest = back(to);
+    if (rest) return { via, path: [start.key, ...rest] };
+  }
+  return null;
 }
 
 /** The waiting reason of a promotion held by an `after` target that will never merge (#956). */
@@ -319,6 +397,98 @@ export function promotionHold(
 }
 
 /**
+ * Whether `row` has a briefing open, or one raised under `ref` that was not withdrawn: a ruled one
+ * is never raised again, and a withdrawn one may be (#1048).
+ */
+function briefedFor(db: Db, zoneId: string, row: CrewIssue, ref: string): boolean {
+  return (
+    db
+      .prepare(
+        `SELECT 1 FROM briefings WHERE zone_id = ? AND subject = ?
+           AND (state = 'open' OR (source_ref = ? AND state <> 'withdrawn')) LIMIT 1`,
+      )
+      .get(zoneId, subjectOf(row), ref) !== undefined
+  );
+}
+
+/** `#12`, or the key of an issue not filed yet. */
+const issueName = (db: Db, zoneId: string, key: string): string => {
+  const n = getCrewIssueByKey(db, zoneId, key)?.number;
+  return n == null ? key : `#${n}`;
+};
+
+/**
+ * Puts a loop of waits to Command (#1076): issues that wait for each other are never promoted, so
+ * the oldest of the loop waiting to be promoted (`row`, promoting, the lowest id among the loop's
+ * promoting issues) gets the dead-target options. Promote anyway waives the chain it leaves the
+ * loop by, so it is promoted and the others follow as each one merges; Reject closes it, and those
+ * that waited for it follow the dead-target rules. Once per loop and target, as `briefDeadAfter`.
+ */
+function briefLoop(db: Db, zone: DropZoneConfig, row: CrewIssue, now: Date): boolean {
+  const loop = waitLoop(db, zone.id, { key: row.key, after: row.after, row });
+  if (!loop) return false;
+  const promoting = loop.path
+    .slice(1)
+    .map((k) => getCrewIssueByKey(db, zone.id, k))
+    .filter((r) => r?.state === 'promoting');
+  if (promoting.some((r) => r !== undefined && r.id < row.id)) return false;
+  const ref = loopRef(loop.via);
+  if (briefedFor(db, zone.id, row, ref)) return false;
+  const names = loop.path.map((k) => issueName(db, zone.id, k)).join(', ');
+  const self = issueName(db, zone.id, row.key);
+  const target = afterTarget(db, zone.id, loop.via);
+  const on =
+    target.kind === 'merged' ? loop.via : `${loop.via} (${issueName(db, zone.id, target.key)})`;
+  raiseBriefing(
+    db,
+    {
+      zoneId: zone.id,
+      kind: 'promote',
+      subject: subjectOf(row),
+      decision: `Crew issues ${names} wait for each other, so none of them will ever be promoted. Promote crew issue ${self} anyway, or reject it?`,
+      why: `Crew issue ${self} waits for after ${on}, and the waits lead back to it: each issue holds a crew slot and none can start. Promote anyway if its work stands without the others; they then follow as each one merges. Reject closes it and frees its slot.`,
+      options: DEAD_AFTER_OPTIONS,
+      onHold: `Crew issues ${names}`,
+      source: 'server',
+      sourceRef: ref,
+    },
+    now,
+  );
+  return true;
+}
+
+/**
+ * Withdraws each open loop briefing (#1076) once its loop is gone: its issue no longer waits to be
+ * promoted, or the key it was raised for no longer leads back to it.
+ */
+function withdrawStaleLoops(db: Db, zoneId: string, now: Date): number {
+  const open = db
+    .prepare(
+      `SELECT id, subject, source_ref AS ref FROM briefings
+         WHERE zone_id = ? AND state = 'open' AND substr(source_ref, 1, ?) = ?
+           AND subject LIKE 'issue:%'`,
+    )
+    .all(zoneId, LOOP_PREFIX.length, LOOP_PREFIX) as { id: number; subject: string; ref: string }[];
+  let n = 0;
+  for (const b of open) {
+    const row = getCrewIssue(db, Number(b.subject.slice('issue:'.length)));
+    const via = b.ref.slice(LOOP_PREFIX.length);
+    const stands =
+      row !== undefined &&
+      row.zoneId === zoneId &&
+      row.state === 'promoting' &&
+      waitLoop(db, zoneId, { key: row.key, after: [via], row }) !== null;
+    if (stands) continue;
+    db.prepare(
+      `UPDATE briefings SET state = 'withdrawn', updated_at = ?
+         WHERE id = ? AND state = 'open' AND source_ref = ?`,
+    ).run(now.toISOString(), b.id, b.ref);
+    n++;
+  }
+  return n;
+}
+
+/**
  * Puts a promotion held by a dead `after` target to Command (#956): Promote anyway, or Reject
  * (which closes it and frees its slot). Once per target: never while a briefing on the issue is
  * open, and never again once one raised for that target was ruled. One that was withdrawn, not
@@ -332,13 +502,7 @@ function briefDeadAfter(
   now: Date,
 ): boolean {
   const ref = deadAfterRef(dead.key);
-  const briefed = db
-    .prepare(
-      `SELECT 1 FROM briefings WHERE zone_id = ? AND subject = ?
-         AND (state = 'open' OR (source_ref = ? AND state <> 'withdrawn')) LIMIT 1`,
-    )
-    .get(zone.id, subjectOf(row), ref);
-  if (briefed) return false;
+  if (briefedFor(db, zone.id, row, ref)) return false;
   const target = `${dead.key}${dead.number === null ? '' : ` (#${dead.number})`}`;
   raiseBriefing(
     db,
@@ -522,7 +686,7 @@ export async function flushCrewOps(
 ): Promise<number> {
   if (isKilled(db) || getZoneMode(db, zone.id, zone.mode) !== 'active') return 0;
   const crewOn = zone.crew?.enabled === true;
-  let moved = 0;
+  let moved = withdrawStaleLoops(db, zone.id, now);
   for (const row of listCrewIssues(db, zone.id, PENDING)) {
     // An intake row is Command's issue, filed ready by its own route: never a staged crew filing.
     if (row.source === INTAKE_SOURCE) continue;
@@ -545,6 +709,7 @@ export async function flushCrewOps(
     const onWait = (dead: DeadAfter | undefined): void => {
       if (withdrawStaleDeadAfter(db, zone.id, row, now)) moved++;
       if (dead && briefDeadAfter(db, zone, row, dead, now)) moved++;
+      else if (!dead && row.after !== null && briefLoop(db, zone, row, now)) moved++;
     };
     try {
       switch (row.state) {

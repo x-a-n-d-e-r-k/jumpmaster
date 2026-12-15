@@ -1728,4 +1728,149 @@ describe('an objective’s independent issues build at once (#843)', () => {
     expect(parseAfter('["a"]')).toEqual(['a']);
     expect(parseAfter(null)).toBeNull();
   });
+
+  describe('issues that wait for each other (#1076)', () => {
+    /**
+     * The loop as the database can hold it: A refute-rejected, B after [a], then C replacing A
+     * with after [b]. B waits for C, the newest of A's chain, and C waits for B. Both promoting.
+     */
+    async function looped(): Promise<{ a: number; b: number; c: number }> {
+      const [a = -1, b = -1] = await filed([
+        { key: 'a', after: [] },
+        { key: 'b', after: ['a'] },
+      ]);
+      refuteRejected(a);
+      const c = insertCrewIssue(w.db, {
+        zoneId: 'main',
+        key: 'c',
+        source: 'crew-lead',
+        sourceRef: 'drop-2',
+        objective: 'clone-container',
+        title: 'Issue c',
+        body: placed('src/c.ts'),
+        priority: 'high',
+        after: ['b'],
+        replaces: 'a',
+        createdAt: t0.toISOString(),
+      });
+      await flushAt();
+      promoting(b, c);
+      expect(waitOf(b)).toBe(waitsFor('c', numberOf(c)));
+      expect(waitOf(c)).toBe(waitsFor('b', numberOf(b)));
+      return { a, b, c };
+    }
+
+    test('two passes raise one briefing, on the older issue, naming both numbers', async () => {
+      const { b, c } = await looped();
+      await flushAt();
+      await flushAt();
+      await flushAt();
+      expect(states([b, c])).toEqual(['promoting', 'promoting']);
+      expect(briefingsOf(c)).toHaveLength(0);
+      const raised = briefingsOf(b);
+      expect(raised).toHaveLength(1);
+      expect(raised[0]?.state).toBe('open');
+      expect(raised[0]?.options.map((o) => o.label)).toEqual(['Promote anyway', 'Reject']);
+      expect(raised[0]?.decision).toContain('wait for each other');
+      expect(raised[0]?.decision).toContain(`#${numberOf(b)}`);
+      expect(raised[0]?.decision).toContain(`#${numberOf(c)}`);
+    });
+
+    test('Promote anyway: the older one is promoted, and the other once it merges', async () => {
+      const { b, c } = await looped();
+      await flushAt();
+      await rule(b, 'promote');
+      await flushAt();
+      expect(states([b, c])).toEqual(['promoted', 'promoting']);
+      expect(waitOf(c)).toBe(waitsFor('b', numberOf(b)));
+      await flushAt();
+      expect(states([c])).toEqual(['promoting']);
+      expect(briefingsOf(c)).toHaveLength(0);
+      merge(b);
+      await flushAt();
+      expect(states([b, c])).toEqual(['promoted', 'promoted']);
+      expect(briefingsOf(b)).toHaveLength(1);
+    });
+
+    test('Reject: the older one is rejected, and the other gets a dead-target briefing', async () => {
+      const { b, c } = await looped();
+      await flushAt();
+      await rule(b, 'reject');
+      await flushAt();
+      await flushAt();
+      expect(states([b, c])).toEqual(['rejected', 'promoting']);
+      expect(crewIssueSlots(w.db, two)).toBe(two.crew.maxStaged - 1);
+      expect(waitOf(c)).toBe(`waiting: after b (#${numberOf(b)}), rejected with no replacement`);
+      const open = openOf(c);
+      expect(open).toHaveLength(1);
+      expect(open[0]?.sourceRef).toBe('after:b');
+      expect(open[0]?.options.map((o) => o.label)).toEqual(['Promote anyway', 'Reject']);
+      await flushAt();
+      expect(briefingsOf(c)).toHaveLength(1);
+    });
+
+    test('an issue waiting on both from outside the loop gets no briefing', async () => {
+      const { b, c } = await looped();
+      const d = insertCrewIssue(w.db, {
+        zoneId: 'main',
+        key: 'd',
+        source: 'crew-lead',
+        sourceRef: 'drop-3',
+        objective: 'clone-container',
+        title: 'Issue d',
+        body: placed('src/d.ts'),
+        priority: 'high',
+        after: ['b', 'c'],
+        createdAt: t0.toISOString(),
+      });
+      await flushAt();
+      promoting(d);
+      await flushAt();
+      await flushAt();
+      expect(states([b, c, d])).toEqual(['promoting', 'promoting', 'promoting']);
+      expect(briefingsOf(d)).toHaveLength(0);
+      expect(briefingsOf(c)).toHaveLength(0);
+      expect(briefingsOf(b)).toHaveLength(1);
+    });
+
+    test('the loop gone before a ruling, one of the two rejected: its briefing is withdrawn', async () => {
+      const { b, c } = await looped();
+      await flushAt();
+      expect(openOf(b)).toHaveLength(1);
+      refuteRejected(c);
+      await flushAt();
+      expect(openOf(b)).toHaveLength(0);
+      expect(briefingsOf(b).map((x) => x.state)).toEqual(['withdrawn']);
+      expect(waitOf(b)).toBe(
+        `waiting: after c (#${numberOf(c)}), rejected; the crew lead may replace it`,
+      );
+    });
+
+    test('a chain of waits with no loop raises nothing', async () => {
+      const [a = -1, b = -1, c = -1] = await filed([
+        { key: 'a', after: [] },
+        { key: 'b', after: ['a'] },
+        { key: 'c', after: ['b'] },
+      ]);
+      promoting(b, c);
+      await flushAt();
+      await flushAt();
+      expect(states([a, b, c])).toEqual(['staged', 'promoting', 'promoting']);
+      for (const id of [a, b, c]) expect(briefingsOf(id)).toHaveLength(0);
+    });
+
+    test('a merged or waived target is never part of a loop', async () => {
+      const { b, c } = await looped();
+      await flushAt();
+      await rule(b, 'promote');
+      await flushAt();
+      // B's wait on C is waived: C waiting on B is no loop, and raises nothing.
+      await flushAt();
+      expect(briefingsOf(c)).toHaveLength(0);
+      merge(b);
+      await flushAt();
+      expect(states([b, c])).toEqual(['promoted', 'promoted']);
+      expect(briefingsOf(c)).toHaveLength(0);
+    });
+  });
 });

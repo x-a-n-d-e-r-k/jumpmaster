@@ -8,7 +8,7 @@ import {
   ruleBriefing,
   withdrawBriefing,
 } from '../briefings.js';
-import { setKilled, setZoneMode } from '../db/repo.js';
+import { setKilled, setWorkItemState, setZoneMode, upsertWorkItem } from '../db/repo.js';
 import { getGoalChange, listGoalChanges } from '../goal-change.js';
 import { refreshGoals } from '../goals.js';
 import { makeZone, type ZoneWorld, zoneWorld } from '../test/fixtures.js';
@@ -964,6 +964,133 @@ describe('the order of an objective’s issues: `after` (#843)', () => {
       'b: an issue with after needs a Placement section',
     ]);
     expect(r.filed).toHaveLength(1);
+  });
+});
+
+describe('an after/replaces loop is refused (#1076)', () => {
+  const placed = (path: string) => `${BODY}\n## Placement\n\n- \`${path}\`\n`;
+  const zone9 = () => ({ ...w.zone, crew: { ...w.zone.crew, maxStaged: 10 } });
+  const file = (o: Partial<Issue> & { key: string }) =>
+    applyCrewActions(
+      w.db,
+      zone9(),
+      { fileIssues: [issue({ title: `Issue ${o.key}`, body: placed(`src/${o.key}.ts`), ...o })] },
+      DROP,
+      t0,
+    );
+  const filedId = (o: Partial<Issue> & { key: string }): number => {
+    const r = file(o);
+    const id = r.filed[0];
+    if (id === undefined) throw new Error(`not filed: ${r.refused.join('; ')}`);
+    return id;
+  };
+  const rejected = (o: Partial<Issue> & { key: string }): number => {
+    const id = filedId(o);
+    setCrewIssue(w.db, id, { state: 'rejected', number: 800 + id }, t0);
+    return id;
+  };
+  const replacing = (
+    key: string,
+    old: string,
+    after: string[],
+  ): Partial<Issue> & { key: string } => ({
+    key,
+    replaces: old,
+    after,
+    body: `${placed(`src/${key}.ts`)}\nRewritten.\n`,
+  });
+  const rowOf = (key: string) => listCrewIssues(w.db, 'main').find((r) => r.key === key);
+
+  test('C replacing A with after [b], where B waits for A: refused, and nothing stored', () => {
+    rejected({ key: 'a' });
+    filedId({ key: 'b', after: ['a'] });
+    const r = file(replacing('c', 'a', ['b']));
+    expect(r.filed).toEqual([]);
+    expect(r.refused).toEqual([
+      'c: after b: it waits for a, which this issue replaces; leave b out of after',
+    ]);
+    expect(rowOf('c')).toBeUndefined();
+  });
+
+  test('naming a key of the replaced chain directly is refused', () => {
+    rejected({ key: 'a' });
+    expect(file(replacing('c', 'a', ['a'])).refused).toEqual([
+      'c: after a: it waits for a, which this issue replaces; leave a out of after',
+    ]);
+  });
+
+  test('the path back through more issues is refused', () => {
+    rejected({ key: 'a' });
+    filedId({ key: 'b', after: ['a'] });
+    filedId({ key: 'd', after: ['b'] });
+    const r = file(replacing('c', 'a', ['d']));
+    expect(r.refused).toEqual([
+      'c: after d: it waits for a, which this issue replaces; leave d out of after',
+    ]);
+    expect(rowOf('c')).toBeUndefined();
+  });
+
+  test('the path back through an earlier replacement of the chain is refused', () => {
+    rejected({ key: 'a' });
+    filedId({ key: 'b', after: ['a'] });
+    const a2 = filedId(replacing('a2', 'a', []));
+    setCrewIssue(w.db, a2, { state: 'rejected', number: 900 }, t0);
+    const r = file(replacing('c', 'a2', ['b']));
+    expect(r.refused).toEqual([
+      'c: after b: it waits for a2, which this issue replaces; leave b out of after',
+    ]);
+    expect(rowOf('c')).toBeUndefined();
+  });
+
+  test('after [] or a key that does not lead back is filed as today', () => {
+    rejected({ key: 'a' });
+    filedId({ key: 'e', after: [] });
+    expect(file(replacing('c', 'a', [])).refused).toEqual([]);
+    rejected({ key: 'x' });
+    expect(file(replacing('y', 'x', ['e'])).refused).toEqual([]);
+  });
+
+  test('after [b] where B, waiting for A, has merged: filed', () => {
+    rejected({ key: 'a' });
+    const b = filedId({ key: 'b', after: ['a'] });
+    setCrewIssue(w.db, b, { state: 'promoted', number: 555 }, t0);
+    const item = upsertWorkItem(w.db, {
+      dropZoneId: 'main',
+      issueNumber: 555,
+      title: 'Issue b',
+      body: 'b',
+      author: 'author-bot',
+      priority: 1,
+      isFix: false,
+      issueCreatedAt: t0.toISOString(),
+    });
+    setWorkItemState(w.db, item.id, 'done', 'merged');
+    const r = file(replacing('c', 'a', ['b']));
+    expect(r.refused).toEqual([]);
+    expect(r.filed).toHaveLength(1);
+  });
+
+  test('one output with the refused C and an unrelated valid issue: the unrelated one is filed', () => {
+    rejected({ key: 'a' });
+    filedId({ key: 'b', after: ['a'] });
+    const r = applyCrewActions(
+      w.db,
+      zone9(),
+      {
+        fileIssues: [
+          issue({ ...replacing('c', 'a', ['b']), title: 'Issue c' }),
+          issue({ key: 'f', title: 'Issue f', body: placed('src/f.ts'), after: [] }),
+        ],
+      },
+      DROP,
+      t0,
+    );
+    expect(r.refused).toEqual([
+      'c: after b: it waits for a, which this issue replaces; leave b out of after',
+    ]);
+    expect(r.filed).toHaveLength(1);
+    expect(rowOf('f')?.state).toBe('filing');
+    expect(rowOf('c')).toBeUndefined();
   });
 });
 

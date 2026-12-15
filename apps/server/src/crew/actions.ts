@@ -7,7 +7,7 @@ import { GOAL_CHANGE_PREFIX, proposeGoalChange } from '../goal-change.js';
 import { getGoals, zoneObjective } from '../goals.js';
 import { sanitizeCrewText } from '../outbox.js';
 import { placementPaths } from '../scheduler.js';
-import { crewBodySha } from './flush.js';
+import { crewBodySha, waitLoop } from './flush.js';
 import {
   type CrewIssue,
   closedWithoutMerging,
@@ -358,13 +358,21 @@ export const AFTER_NEEDS_PLACEMENT = 'an issue with after needs a Placement sect
 /**
  * Why `issue`'s `after` list is refused (#843), or null when it holds: at most `MAX_AFTER` keys,
  * each an existing crew issue of the zone and the same objective (an earlier item of the same
- * result is one by now), never the issue's own key nor a later item; and the issue's Placement
- * names at least one path, so the scheduler can keep two builds off the same files.
+ * result is one by now), never the issue's own key nor a later item; a replacement's keys never
+ * lead back to it, with it counted as the newest issue of the chain it replaces (#1076); and the
+ * issue's Placement names at least one path, so the scheduler can keep two builds off the same
+ * files.
  */
 function afterRefusal(
   db: Db,
   zoneId: string,
-  issue: { key: string; objective: string; body: string; after: readonly string[] },
+  issue: {
+    key: string;
+    objective: string;
+    body: string;
+    after: readonly string[];
+    replaces?: string | undefined;
+  },
   later: ReadonlySet<string>,
 ): string | null {
   if (issue.after.length > MAX_AFTER) return `after names more than ${MAX_AFTER} issues`;
@@ -377,6 +385,12 @@ function afterRefusal(
         : `after ${key}: no such crew issue`;
     }
     if (target.objective !== issue.objective) return `after ${key}: another objective's issue`;
+  }
+  if (issue.replaces !== undefined) {
+    const loop = waitLoop(db, zoneId, issue, { key: issue.key, replaces: issue.replaces });
+    if (loop) {
+      return `after ${loop.via}: it waits for ${issue.replaces}, which this issue replaces; leave ${loop.via} out of after`;
+    }
   }
   if (placementPaths(issue.body).length === 0) return AFTER_NEEDS_PLACEMENT;
   return null;
