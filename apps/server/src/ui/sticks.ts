@@ -226,8 +226,9 @@ export function renderSticks(s: {
       const remove =
         `<button class="danger" data-remove="${escapeHtml(removeUrl)}">Remove</button>` +
         `<div class="confirm" role="alertdialog" hidden><p>${escapeHtml(ask)}</p><button type="button" class="danger" data-confirm="${escapeHtml(removeUrl)}">Remove ${escapeHtml(st.name)}</button> <button type="button" data-keep>Keep it</button></div> <output aria-live="polite"></output>`;
-      // An upgrading stick is watched until it settles.
-      const poll = !stage.live || st.upgrade?.status === 'upgrading';
+      // An upgrading stick is watched until it settles; a waiting one until it comes back (#1079).
+      const poll =
+        !stage.live || st.upgrade?.status === 'upgrading' || st.upgrade?.status === 'waiting';
       return `<tr${poll ? ' data-poll' : ''} data-stick="${escapeHtml(st.id)}"><td>${escapeHtml(st.name)}</td><td>${status}</td><td>${escapeHtml(st.version ?? '-')}${upgradeLine(st)}</td><td>${escapeHtml(st.capabilities.join(', ') || '-')}<br><span class="muted ceiling">${escapeHtml(ceilingLine(st.egressCeiling))}</span></td><td>${runs}</td><td>${troopers}</td><td>${remove}</td></tr>`;
     })
     .join('');

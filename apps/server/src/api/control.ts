@@ -608,6 +608,7 @@ export function registerControlRoutes(app: FastifyInstance, deps: ControlDeps): 
     // Each stick's trooper counts (issue #136), version and upgrade (issue #428), for `ctl sticks`.
     scope.get('/api/control/sticks', async () => {
       const target = upgradeTarget();
+      const at = now();
       return {
         sticks: listSticks(db).map((s) => ({
           id: s.id,
@@ -619,7 +620,7 @@ export function registerControlRoutes(app: FastifyInstance, deps: ControlDeps): 
           running: liveDropsOn(db, s.id),
           lastSeenAt: s.lastSeenAt,
           version: s.version,
-          upgrade: stickUpgradeView(db, s, target),
+          upgrade: stickUpgradeView(db, s, target, at),
         })),
       };
     });
@@ -727,11 +728,14 @@ export function registerControlRoutes(app: FastifyInstance, deps: ControlDeps): 
       const skipped: { name: string; reason: string }[] = [];
       const at = now();
       for (const stick of listSticks(db)) {
+        const pending = stickUpgradeStatus(db, stick, target, at).status;
         const reason =
           upgradeRefusal(stick, target) ??
-          (stickUpgradeStatus(db, stick, target).status === 'upgrading'
+          (pending === 'upgrading'
             ? `already upgrading to v${target.version}`
-            : null);
+            : pending === 'waiting'
+              ? `upgrade to v${target.version} already requested: starts when the stick reconnects`
+              : null);
         if (reason !== null) {
           skipped.push({ name: stick.name, reason });
           continue;

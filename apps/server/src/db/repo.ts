@@ -5,6 +5,7 @@ import {
   type TrooperEvent,
 } from '@jumpmaster/protocol';
 import { type IssueComments, parseComments } from '../issue-comments.js';
+import { STICK_GONE_MS } from '../stick-gone.js';
 import { defang } from '../terminal.js';
 import type { Db } from './open.js';
 
@@ -2364,25 +2365,31 @@ export function upgradeBehind(version: string | null, target: UpgradeTarget): bo
   return mine !== null && theirs !== null && compareReleaseVersions(mine, theirs) < 0;
 }
 
+/** Not seen for longer than STICK_GONE_MS, or never seen. */
+const stickGone = (s: Pick<Stick, 'lastSeenAt'>, now: Date): boolean =>
+  s.lastSeenAt === null || now.getTime() - Date.parse(s.lastSeenAt) > STICK_GONE_MS;
+
 export type StickUpgradeStatus =
-  | { status: 'none' | 'up-to-date' | 'available' | 'needs-reinstall' | 'upgrading' }
+  | { status: 'none' | 'up-to-date' | 'available' | 'needs-reinstall' | 'upgrading' | 'waiting' }
   | { status: 'failed' | 'refused'; reason: string };
 
 /**
  * Where a stick stands against the server's release (issue #427), for the sticks page: `none`
  * without a target, else its row for the target's version, else whether it is behind and can
- * upgrade in place.
+ * upgrade in place. A pending request on a stick gone longer than STICK_GONE_MS, or never seen,
+ * is `waiting` (#1079): the upgrade only starts once the stick asks for work again.
  */
 export function stickUpgradeStatus(
   db: Db,
-  stick: Pick<Stick, 'id' | 'capabilities' | 'imagePolicy' | 'version'>,
+  stick: Pick<Stick, 'id' | 'capabilities' | 'imagePolicy' | 'version' | 'lastSeenAt'>,
   target: UpgradeTarget | null,
+  now: Date,
 ): StickUpgradeStatus {
   if (!target) return { status: 'none' };
   const row = getStickUpgrade(db, stick.id);
   const behind = upgradeBehind(stick.version, target);
   if (row && row.targetVersion === target.version && behind) {
-    if (row.state === 'pending') return { status: 'upgrading' };
+    if (row.state === 'pending') return { status: stickGone(stick, now) ? 'waiting' : 'upgrading' };
     if (row.state === 'failed' || row.state === 'refused')
       return { status: row.state, reason: row.reason ?? '' };
   }

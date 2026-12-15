@@ -8,7 +8,14 @@ export const SIGNED_POLICY_REASON = 'in-place upgrade needs the signed image pol
 
 /** A stick's upgrade as `GET /api/control/sticks` and the sticks page show it; null: no target. */
 export type StickUpgradeView = {
-  status: 'up-to-date' | 'available' | 'needs-reinstall' | 'upgrading' | 'failed' | 'refused';
+  status:
+    | 'up-to-date'
+    | 'available'
+    | 'needs-reinstall'
+    | 'upgrading'
+    | 'waiting'
+    | 'failed'
+    | 'refused';
   /** The version it is offered. */
   target: string;
   /** Why it failed, was refused, or cannot upgrade in place; else null. */
@@ -32,6 +39,9 @@ export function upgradeWords(u: NonNullable<StickUpgradeView>): string {
         : u.reason;
     case 'upgrading':
       return `upgrading to ${v}`;
+    case 'waiting':
+      // Requested, but the stick is gone (#1079): nothing happens until it asks for work again.
+      return `upgrade to ${v} requested: starts when the stick reconnects`;
     case 'failed':
     case 'refused':
       return `upgrade to ${v} ${u.status}: ${u.reason ?? 'unknown'}`;
