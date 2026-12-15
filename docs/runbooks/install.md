@@ -1351,6 +1351,32 @@ unpushed branch. An older stick on a newer server gets no implement, heal or res
 doesn't advertise `push-v1`), only review, crew and doctor drops. With Compose, the
 [Upgrade](#upgrade) restarts both together, which is fine: a drop leased in between is requeued.
 
+**When the stick can't look up the server's name.** Docker copies the host's resolver settings
+into a container when it starts, so a stick started before the host's VPN or DNS service was up
+can keep failing with `lease error: fetch failed (ENOTFOUND <host>)` while the host resolves the
+name fine. When every lease for 10 minutes has failed to look up the server's name (`ENOTFOUND`
+or `EAI_AGAIN`), the stick logs
+
+```
+cannot look up the server's name for 10 minutes (ENOTFOUND <host>): restarting to pick up the host's current DNS settings
+```
+
+and exits with status 1. Its restart policy starts it again, and Docker writes the host's current
+resolver settings at that start. It keeps its enrollment, and finds its pending pushes again as at
+any start. Any answer from the server (whatever its status) or any other failure, such as
+`ECONNREFUSED` or a timeout, starts the 10 minutes again: new resolver settings don't fix those.
+The 10 minutes count from each start, so a stick that still can't look up the name restarts at
+most once every 10 minutes. It does not restart:
+
+- while a drop runs or a push container runs (it restarts once none does, if lookups are still
+  failing); a push that is only queued doesn't hold it;
+- before its first health check has a result;
+- while an upgrade is replacing its container, or while a newly upgraded stick has yet to confirm
+  its upgrade, so the upgrade's own rollback is never disturbed;
+- outside a container, in a container whose restart policy is not `always` or `unless-stopped`
+  (the installer's and Compose's stick are `unless-stopped`), or when inspecting its own
+  container at startup failed. Restart such a stick by hand, as below.
+
 ### GitLab drops: the clone container
 
 A GitLab zone's drop clones before the agent starts, in a container of its own, so the agent's
@@ -1907,7 +1933,9 @@ named with its last-seen time, and has its own row in Home's Needs you until it 
 or removed. A stick goes quiet for one of two reasons, and its log (`docker compose logs stick`
 on its host) says which. `lease error` means it can't reach the server: `lease error: fetch
 failed (ENOTFOUND <host>)` is a DNS problem on the stick's host, and restarting the stick
-container (`docker compose restart stick`) picks up the host's current resolver. `free space <n>
+container (`docker compose restart stick`) picks up the host's current resolver. A stick in a
+container restarts itself after 10 minutes of such failures, unless something holds it
+([Sticks](#sticks)). `free space <n>
 bytes is below the floor: not leasing` means it reaches the server but has stopped asking for
 work ([Sticks](#sticks), free space below 10 GiB): free disk space on its host, and it leases again
 within about 30 seconds; restarting does not help. Remove a retired stick

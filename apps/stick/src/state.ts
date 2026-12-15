@@ -144,6 +144,28 @@ export function canUpgrade(o: {
   );
 }
 
+/** The restart policies that start a stick again after it exits with status 1. */
+const RESTARTING_POLICIES: ReadonlySet<string> = new Set(['always', 'unless-stopped']);
+
+/**
+ * Whether the stick may exit to be restarted (issue #1078): it runs in a container whose restart
+ * policy, read once at startup, is `always` or `unless-stopped`. Outside a container, under any
+ * other policy, or when the inspection fails: never.
+ */
+export async function canRestartSelf(o: {
+  containerId: string | undefined;
+  /** The container's restart policy name, by inspecting it. */
+  restartPolicy: (containerId: string) => Promise<string | undefined>;
+}): Promise<boolean> {
+  if (o.containerId === undefined) return false;
+  try {
+    const policy = await o.restartPolicy(o.containerId);
+    return policy !== undefined && RESTARTING_POLICIES.has(policy);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The latest free-space reading, in three states: `unmeasured` (the probe failed or never ran),
  * `below` the floor, or `ok`.

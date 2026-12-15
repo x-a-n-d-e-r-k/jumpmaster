@@ -152,6 +152,24 @@ export function leaseErrorText(e: unknown): string {
   return `${e.message} (${code}${typeof hostname === 'string' && hostname !== '' ? ` ${hostname}` : ''})`;
 }
 
+/** The network failures that say the server's name could not be looked up (issue #1078). */
+const LOOKUP_CODES: ReadonlySet<string> = new Set(['ENOTFOUND', 'EAI_AGAIN']);
+
+/**
+ * A lease error that failed to look up the server's name (`fetch failed` whose cause has the code
+ * `ENOTFOUND` or `EAI_AGAIN`): that code and the host, as `leaseErrorText` writes them
+ * (`ENOTFOUND server.example`). Undefined for anything else, an answer with an error status
+ * included.
+ */
+export function lookupFailure(e: unknown): string | undefined {
+  if (!(e instanceof TypeError)) return undefined;
+  const cause = (e as { cause?: unknown }).cause;
+  if (typeof cause !== 'object' || cause === null) return undefined;
+  const { code, hostname } = cause as { code?: unknown; hostname?: unknown };
+  if (typeof code !== 'string' || !LOOKUP_CODES.has(code)) return undefined;
+  return typeof hostname === 'string' && hostname !== '' ? `${code} ${hostname}` : code;
+}
+
 /**
  * Lease logging that doesn't flood: each distinct skip reason and each distinct lease error is
  * logged at most once a minute, though the stick polls every few seconds.

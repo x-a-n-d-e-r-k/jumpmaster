@@ -1,6 +1,13 @@
 import { describe, expect, test } from 'vitest';
 import { MAX_PENDING_PUSHES } from './push.js';
-import { advertisedCapabilities, canUpgrade, healthLine, leaseTerms, stickInfo } from './state.js';
+import {
+  advertisedCapabilities,
+  canRestartSelf,
+  canUpgrade,
+  healthLine,
+  leaseTerms,
+  stickInfo,
+} from './state.js';
 import { VOLUME_FREE_FLOOR_BYTES } from './volumes.js';
 
 const healthy = { selfCheck: true, freeBytes: VOLUME_FREE_FLOOR_BYTES, clone: false, ca: false };
@@ -336,5 +343,35 @@ describe('egress-ports-v1 (issue #914)', () => {
     });
     expect(caps).not.toContain('egress-v1');
     expect(caps).not.toContain('egress-ports-v1');
+  });
+});
+
+describe('whether the stick may restart itself (issue #1078)', () => {
+  const ID = 'c'.repeat(64);
+  const may = (policy: () => Promise<string | undefined>, inContainer = true) =>
+    canRestartSelf({ containerId: inContainer ? ID : undefined, restartPolicy: policy });
+
+  test('yes under always and unless-stopped', async () => {
+    await expect(may(async () => 'always')).resolves.toBe(true);
+    await expect(may(async () => 'unless-stopped')).resolves.toBe(true);
+  });
+
+  test('no under no or on-failure, outside a container, or when the inspection throws', async () => {
+    await expect(may(async () => 'no')).resolves.toBe(false);
+    await expect(may(async () => 'on-failure')).resolves.toBe(false);
+    await expect(may(async () => undefined)).resolves.toBe(false);
+    let asked = false;
+    await expect(
+      may(async () => {
+        asked = true;
+        return 'always';
+      }, false),
+    ).resolves.toBe(false);
+    expect(asked).toBe(false);
+    await expect(
+      may(async () => {
+        throw new Error('permission denied');
+      }),
+    ).resolves.toBe(false);
   });
 });
