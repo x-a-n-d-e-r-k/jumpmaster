@@ -657,6 +657,7 @@ test('v17 rebuilds drops keeping every row and column, with foreign keys intact'
     'transcript_pruned_at',
     'transcript_archive',
     'fable_reason',
+    'lost_refund',
   ];
   const all = (db: Db | Database.Database) =>
     (db.prepare('SELECT * FROM drops ORDER BY id').all() as Record<string, unknown>[]).map((r) =>
@@ -2038,7 +2039,10 @@ test('v67 adds clone_grants, empty, and leaves every other row untouched (#840)'
   );
   expect(cols).toEqual(['drop_id', 'epoch', 'seq', 'reserved_at', 'minted_at', 'revoked_at']);
   expect(db.prepare('SELECT * FROM push_tokens').all()).toEqual(pushRows);
-  expect(db.prepare('SELECT * FROM drops').all()).toEqual(dropRows);
+  // v79 adds lost_refund (0) to every drop; nothing else changes.
+  expect(db.prepare('SELECT * FROM drops').all()).toEqual(
+    (dropRows as Record<string, unknown>[]).map((r) => ({ ...r, lost_refund: 0 })),
+  );
   db.close();
 });
 
@@ -2367,5 +2371,21 @@ test('v78 adds check_restarts, keeping every work item as it was (#1082)', () =>
     db.exec(`INSERT INTO check_restarts (work_item_id, head_sha, state, created_at, updated_at)
       VALUES (1, 'h2', 'open', 't', 't')`),
   ).toThrow(/CHECK/);
+  db.close();
+});
+
+test('v79 adds lost_refund to drops: existing rows read as not refunded (#1085)', () => {
+  const f = dbAt(78, (raw) =>
+    raw.exec(`
+      INSERT INTO drop_zones VALUES ('main','o/r','main','{}');
+      INSERT INTO drops (id, drop_zone_id, work_item_id, role, state, created_at, charged_key)
+        VALUES ('d1', 'main', NULL, 'refute', 'lost', 'x', 'review');
+    `),
+  );
+  const db = openDb(f);
+  expect(maxVersion(db)).toBe(MIGRATIONS.length);
+  expect(
+    db.prepare('SELECT id, state, charged_key AS k, lost_refund AS r FROM drops').all(),
+  ).toEqual([{ id: 'd1', state: 'lost', k: 'review', r: 0 }]);
   db.close();
 });

@@ -298,6 +298,29 @@ describe('§16 drops and results', () => {
   });
 });
 
+describe('lost drops give their attempt back (#1085)', () => {
+  test('two lost reviews on one head, then a completed one: merges, never parks', async () => {
+    const h = await harness();
+    const sha = '7368613100000000000000000000000000000000';
+    await toPrOpen(h, sha);
+    for (let i = 0; i < 2; i++) {
+      await h.reconcile();
+      expect(h.queuedRoles()).toEqual(['review']);
+      await h.lease();
+      // The stick went to sleep: its lease runs out.
+      h.at(2);
+      expect(expireLeases(h.db, h.now(), usageCfg, () => 0)).toBe(1);
+      await h.reconcile();
+      expect(item(h).state).toBe('pr_open');
+    }
+    expect(await h.finishDrop('review', reviewed(approve))).toBe(204);
+    await h.reconcile();
+    await h.reconcile();
+    expect(item(h)).toMatchObject({ state: 'done', reason: 'merged' });
+    expect(h.forge.state.merges).toHaveLength(1);
+  });
+});
+
 describe('§16 closed issues', () => {
   test('landed: closed issue with the work on base is done', async () => {
     const h = await harness();

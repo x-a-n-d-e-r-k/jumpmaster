@@ -590,6 +590,17 @@ export function updateDrop(db: Db, id: string, patch: DropPatch): void {
   if (keys.length === 0) return;
   const sets = keys.map((k) => `${DROP_COLUMN[k]} = @${k}`).join(', ');
   db.prepare(`UPDATE drops SET ${sets} WHERE id = @id`).run({ ...patch, id });
+  if (patch.state !== undefined && ENDED_NOT_LOST.has(patch.state)) clearLostStreak(db, id);
+}
+
+const ENDED_NOT_LOST: ReadonlySet<string> = new Set(['succeeded', 'failed', 'cancelled']);
+
+/** A drop of the item ended other than lost: the run of lost ones (`lost` attempts) is over. */
+function clearLostStreak(db: Db, dropId: string): void {
+  db.prepare(
+    `DELETE FROM attempts WHERE key = 'lost'
+       AND work_item_id = (SELECT work_item_id FROM drops WHERE id = ?)`,
+  ).run(dropId);
 }
 
 /**
@@ -916,7 +927,9 @@ export type AttemptKey =
   | 'heal_no_change'
   | 'rate_limit'
   /** Resolves that ended in a carried verdict (a clean merge of the base), bounded by maxBaseSync. */
-  | 'base_sync';
+  | 'base_sync'
+  /** Lost drops in a row whose charge was given back (`refundLost`), bounded by MAX_LOST_REFUNDS. */
+  | 'lost';
 
 /** Every attempt key, in the order the pages and the item focus list them. */
 export const ATTEMPT_KEYS: readonly AttemptKey[] = [
@@ -929,6 +942,7 @@ export const ATTEMPT_KEYS: readonly AttemptKey[] = [
   'heal_no_change',
   'rate_limit',
   'base_sync',
+  'lost',
 ];
 
 export interface PullRequestRow {
