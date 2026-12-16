@@ -4,6 +4,7 @@ import {
   applyPendingRulings,
   listBriefings,
   raiseBriefing,
+  refuteVerdicts,
   ruleBriefing,
   syncParkBriefings,
   whyBasis,
@@ -30,7 +31,7 @@ import {
 import { reconcileZone } from '../flow/reconcile.js';
 import { zonePass } from '../flow/snapshot.js';
 import { refreshGoals } from '../goals.js';
-import { leaseNextDrop } from '../leases.js';
+import { expireLeases, leaseNextDrop } from '../leases.js';
 import { buildPayload, promptVersions } from '../payloads.js';
 import { syncDropZone } from '../sync.js';
 import { crewOn, crewWorld, GOAL, ISSUE_BODY, parsedCrew } from '../test/crew.js';
@@ -53,6 +54,7 @@ import {
   type CrewInputJson,
   crewDropsToday,
   enqueueCrew,
+  MAX_LOST_REFUTE_REFUNDS,
   nextCrewWork,
   requestCrewCycle,
   reviewDisagreement,
@@ -287,6 +289,61 @@ describe('enqueueCrew', () => {
     // The next cycle waits cycleMinutes.
     expect(nextCrewWork(w.db, noAudit(), plus(t0, 30 * MIN))).toBeNull();
     expect(nextCrewWork(w.db, w.zone, plus(t0, 64 * MIN))).toEqual({ role: 'crew-lead' });
+  });
+
+  describe('a lost refute gives its review back (#1085)', () => {
+    const zone2 = (): DropZoneConfig => ({
+      ...noAudit(),
+      crew: { ...noAudit().crew, maxRefute: 2 },
+    });
+    const exhaustedBriefings = () =>
+      listBriefings(w.db, { zoneId: 'main' }).filter((b) => b.kind === 'refute_exhausted');
+    /** Enqueues a refute, leases it to `stick` at `at`, and lets its lease run out. */
+    async function lostRefute(at: Date): Promise<string> {
+      const id = (await enqueue(at, zone2())) ?? '';
+      expect(work(id).role).toBe('refute');
+      expect(leaseNextDrop(w.db, 'stick', at, 'open')?.dropId).toBe(id);
+      expect(expireLeases(w.db, plus(at, MIN + 1))).toBe(1);
+      expect(getDrop(w.db, id)?.state).toBe('lost');
+      return id;
+    }
+
+    test('two lost refutes at maxRefute 2, then a live stick: a third refute, no briefing', async () => {
+      insertStick(w.db, { id: 'stick', name: 'stick', tokenHash: 'h', slots: 1 });
+      const issue = stagedIssue();
+      await lostRefute(t0);
+      expect(getCrewIssue(w.db, issue)?.refuteCount).toBe(0);
+      await lostRefute(plus(t0, 5 * MIN));
+      expect(getCrewIssue(w.db, issue)?.refuteCount).toBe(0);
+      const at = plus(t0, 10 * MIN);
+      const third = (await enqueue(at, zone2())) ?? '';
+      expect(work(third)).toMatchObject({ role: 'refute', crewIssueId: issue });
+      expect(leaseNextDrop(w.db, 'stick', at, 'open')?.dropId).toBe(third);
+      expect(getCrewIssue(w.db, issue)?.refuteCount).toBe(1);
+      expect(exhaustedBriefings()).toEqual([]);
+    });
+
+    test('lost refutes of one text are given back at most MAX_LOST_REFUTE_REFUNDS times', async () => {
+      insertStick(w.db, { id: 'stick', name: 'stick', tokenHash: 'h', slots: 1 });
+      const issue = stagedIssue();
+      for (let i = 0; i < MAX_LOST_REFUTE_REFUNDS; i++) {
+        await lostRefute(plus(t0, i * 5 * MIN));
+        expect(getCrewIssue(w.db, issue)?.refuteCount).toBe(0);
+      }
+      await lostRefute(plus(t0, MAX_LOST_REFUTE_REFUNDS * 5 * MIN));
+      expect(getCrewIssue(w.db, issue)?.refuteCount).toBe(1);
+    });
+
+    test("the issue's text changed before its refute was lost: the new text's count stays", async () => {
+      insertStick(w.db, { id: 'stick', name: 'stick', tokenHash: 'h', slots: 1 });
+      const issue = stagedIssue();
+      const id = (await enqueue(t0, zone2())) ?? '';
+      expect(leaseNextDrop(w.db, 'stick', t0, 'open')?.dropId).toBe(id);
+      setCrewIssue(w.db, issue, { bodySha: 'sha-2', refuteCount: 1 }, t0);
+      expireLeases(w.db, plus(t0, MIN + 1));
+      expect(getDrop(w.db, id)?.state).toBe('lost');
+      expect(getCrewIssue(w.db, issue)?.refuteCount).toBe(1);
+    });
   });
 
   test('a refute is retried until maxRefute, and again once the body changes', async () => {
@@ -1197,6 +1254,32 @@ describe('arbitration of crew issues out of refutes (#382)', () => {
     }
     expect(arbitrateDrops()).toEqual([]);
     expect(arbitrations()).toEqual([]);
+  });
+
+  test('lost refutes whose count was given back take no place in the verdict window (#1085)', async () => {
+    const zone = zone3();
+    const issue = exhausted();
+    // Two newer refutes lost and given back: not attempts, so not in the window.
+    for (const id of ['lost-1', 'lost-2']) {
+      insertDrop(
+        w.db,
+        {
+          id,
+          dropZoneId: 'main',
+          workItemId: null,
+          role: 'refute',
+          state: 'lost',
+          inputJson: JSON.stringify({ work: { role: 'refute', crewIssueId: issue }, input: '' }),
+        },
+        plus(t0, -MIN),
+      );
+      w.db.prepare('UPDATE drops SET lost_refund = 1 WHERE id = ?').run(id);
+    }
+    const c = getCrewIssue(w.db, issue);
+    if (!c) throw new Error('no issue');
+    expect(refuteVerdicts(w.db, c).flatMap((v) => v.findings)).toEqual(['fix 0', 'fix 1', 'fix 2']);
+    expect(nextCrewWork(w.db, zone, t0, true)).toMatchObject({ role: 'arbitrate' });
+    expect(exhaustedBriefings()).toEqual([]);
   });
 
   test('refute drops that all died leave no verdict: no arbitration, the briefing as today', async () => {

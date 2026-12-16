@@ -2066,13 +2066,22 @@ CREATE TABLE check_restarts (
 `;
 
 /**
- * v79 (#1084): an item may have up to three crew actions (`MAX_CREW_ACTIONS`), so `crew_retries`
+ * v79 (#1085): a lost drop gives its attempt back once. `lost_refund` is 0 until then, 1 once its
+ * charge (or a refute's count) was given back, 2 once a salvage put the charge back, and 3 when
+ * the kill switch gave the charge back on cancel.
+ */
+const V79_SQL = `
+ALTER TABLE drops ADD COLUMN lost_refund INTEGER NOT NULL DEFAULT 0;
+`;
+
+/**
+ * v80 (#1084): an item may have up to three crew actions (`MAX_CREW_ACTIONS`), so `crew_retries`
  * is rebuilt without `UNIQUE (item_id)`, with an index on it, every row and column kept. Each new
  * row records the item's park reason and PR head (`park_reason`, `head_sha`) when it was taken, so
  * the same try is never made twice; an older row has neither, and never matches. One plain copy:
  * no table references `crew_retries`, and it runs for every new database.
  */
-const V79_SQL = `
+const V80_SQL = `
 CREATE TABLE new_crew_retries (
   id           INTEGER PRIMARY KEY,
   zone_id      TEXT NOT NULL,
@@ -2181,6 +2190,7 @@ export const MIGRATIONS: Migration[] = [
   { version: 77, sql: V77_SQL },
   { version: 78, sql: V78_SQL },
   { version: 79, sql: V79_SQL },
+  { version: 80, sql: V80_SQL },
 ];
 
 /**

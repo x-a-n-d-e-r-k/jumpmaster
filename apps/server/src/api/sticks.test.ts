@@ -56,6 +56,7 @@ import { ScrubSet } from '../forge/scrub-set.js';
 import { StickFetches } from '../images/fetches.js';
 import { ImageMirror } from '../images/mirror.js';
 import { codeHash } from '../install/invite.js';
+import { engageKill } from '../leases.js';
 import { buildPayload, promptVersions } from '../payloads.js';
 import { type FakeImage, type FakeRegistry, startFakeRegistry } from '../test/fake-registry.js';
 import { fakeForge } from '../test/fakes.js';
@@ -2452,6 +2453,40 @@ describe('push container routes', () => {
     expect(getDrop(db, 'd1')).toMatchObject({ state: 'lost', finishedAt: clock.toISOString() });
     expect(workItem(db, 1).state).toBe('in_flight');
     expect(activeDropFor(db, 1)).toBeUndefined();
+  });
+
+  test('a salvage that finds nothing gives the lost drop its attempt back (#1085)', async () => {
+    const { db } = setup({ queued: false });
+    const { stickId, stickToken } = await enroll();
+    setAttempts(db, 1, 'resume', 2, null);
+    pending(db, stickId, { kind: 'salvage' });
+    updateDrop(db, 'd1', { chargedKey: 'resume' });
+    const res = await pushResult(stickToken, { status: 'nothing', reason: 'nothing ahead' });
+    expect(res.json()).toEqual({ state: 'lost' });
+    expect(getAttempts(db, 1, 'resume').count).toBe(1);
+    expect(getAttempts(db, 1, 'lost').count).toBe(1);
+  });
+
+  test('a kill-cancelled drop salvaged to nothing is not refunded a second time (#1085)', async () => {
+    let clock = t0;
+    const { db } = setup({ queued: false, now: () => clock });
+    const { stickId, stickToken } = await enroll();
+    // An earlier lost drop's refund is part of a streak the kill-cancel ends.
+    setAttempts(db, 1, 'lost', 2, null);
+    // One resume already spent, and this drop's own charge on top.
+    setAttempts(db, 1, 'resume', 2, null);
+    pending(db, stickId);
+    updateDrop(db, 'd1', { state: 'running', pushKind: null, chargedKey: 'resume' });
+    expect(engageKill(db, t0)).toEqual({ cancelled: 1 });
+    expect(getAttempts(db, 1, 'resume').count).toBe(1);
+    expect(getAttempts(db, 1, 'lost').count).toBe(0);
+    clock = plus(t0, 60_000);
+    expect((await salvage(stickToken)).json()).toEqual({ state: 'push_pending' });
+    const res = await pushResult(stickToken, { status: 'nothing', reason: 'nothing ahead' });
+    expect(res.json()).toEqual({ state: 'lost' });
+    // The kill gave the charge back already: the earlier resume stays spent.
+    expect(getAttempts(db, 1, 'resume').count).toBe(1);
+    expect(getAttempts(db, 1, 'lost').count).toBe(0);
   });
 
   test('a checkpoint with nothing new spends the resume budget', async () => {

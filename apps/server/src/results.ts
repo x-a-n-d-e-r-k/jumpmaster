@@ -36,6 +36,7 @@ import {
   chargeRateLimitRequeue,
   chargeResolveConflict,
   noteHealNoChange,
+  rechargeSalvaged,
   refundCharge,
 } from './flow/budgets.js';
 import { protectedPathHits } from './flow/guards.js';
@@ -645,6 +646,8 @@ export async function applyResult(
   const drop = getDrop(db, dropId);
   if (!drop) throw new Error(`unknown drop ${dropId}`);
   if (TERMINAL.has(drop.state)) return;
+  // A lost drop salvaged after its charge was given back: its result counts, so does its charge.
+  rechargeSalvaged(db, dropId);
   if (drop.usageApplied !== 1) applyUsage(db, deps, drop, result, now);
   await applyOutcome(db, deps, getDrop(db, dropId) as Drop, result, now);
 }

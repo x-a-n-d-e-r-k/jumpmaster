@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, test } from 'vitest';
 import type { Db } from './db/open.js';
 import {
+  ATTEMPT_KEYS,
   activeDropFor,
+  getAttempts,
   getDrop,
   getUsageState,
   insertDrop,
@@ -17,6 +19,7 @@ import {
   upsertDropZone,
   upsertWorkItem,
 } from './db/repo.js';
+import { chargeBudget, MAX_LOST_REFUNDS } from './flow/budgets.js';
 import {
   doctorMayLease,
   engageKill,
@@ -29,7 +32,8 @@ import {
   zoneRequirements,
 } from './leases.js';
 import { missingWords } from './missing-words.js';
-import { makeZone } from './test/fixtures.js';
+import { applyResult, type ResultDeps } from './results.js';
+import { makeZone, usageCfg } from './test/fixtures.js';
 import { plus, seedQueuedDrop, t0, workItem } from './test/helpers.js';
 import { setUsageOverride } from './usage.js';
 
@@ -1064,5 +1068,215 @@ describe('pending pushes', () => {
       { id: 'd1', state: 'lost', headSha: null },
       { id: 'p1', state: 'push_pending', headSha: null },
     ]);
+  });
+});
+
+describe('a lost drop gives its attempt back (#1085)', () => {
+  const MIN = 60_000;
+  const budgets = {
+    ...makeZone().budgets,
+    maxHeal: 10,
+    maxReviewRepeat: 10,
+    maxResolve: 10,
+    maxResolveTotal: 20,
+  };
+  type Key = 'review' | 'heal' | 'resolve';
+  const counters = () =>
+    Object.fromEntries(
+      ATTEMPT_KEYS.filter((k) => k !== 'lost').map((k) => [k, getAttempts(db, 1, k).count]),
+    );
+  const lostCount = () => getAttempts(db, 1, 'lost').count;
+  let n = 0;
+  /** A charged `key` drop of item 1, leased to s1 at `at`. */
+  function chargedDrop(key: Key, at: Date, fp = 'fp'): string {
+    const id = `x${++n}`;
+    const charge = chargeBudget(db, 1, key, fp, budgets);
+    if (!charge.ok) throw new Error(charge.reason);
+    insertDrop(
+      db,
+      {
+        id,
+        dropZoneId: 'main',
+        workItemId: 1,
+        role: key,
+        state: 'queued',
+        prNumber: 1,
+        headSha: 'h1',
+        chargedKey: charge.charged.join(','),
+      },
+      at,
+    );
+    expect(leaseNextDrop(db, 's1', at, 'open')?.dropId).toBe(id);
+    return id;
+  }
+  /** One drop of item 1, from charge to its end, an hour after the previous one. */
+  function runDrop(key: Key, end: 'lost' | 'succeeded' | 'failed'): string {
+    const at = plus(t0, n * 3_600_000);
+    const id = chargedDrop(key, at);
+    if (end === 'lost') expect(expireLeases(db, plus(at, MIN + 1))).toBe(1);
+    else updateDrop(db, id, { state: end, finishedAt: plus(at, MIN).toISOString() });
+    return id;
+  }
+
+  beforeEach(() => {
+    n = 0;
+    db.prepare('DELETE FROM drops').run();
+    setWorkItemState(db, 1, 'pr_open');
+  });
+
+  test.each(['review', 'heal', 'resolve'] as const)(
+    'a charged %s drop that expires leaves the counters as before its charge',
+    (key) => {
+      // Something already spent, so a refund to 0 would not pass by accident.
+      chargeBudget(db, 1, key, 'fp', budgets);
+      const before = counters();
+      runDrop(key, 'lost');
+      expect(getDrop(db, 'x1')?.state).toBe('lost');
+      expect(counters()).toEqual(before);
+      expect(lostCount()).toBe(1);
+    },
+  );
+
+  test('expiry running twice over the same lost drop refunds it once', () => {
+    const before = counters();
+    runDrop('heal', 'lost');
+    expect(counters()).toEqual(before);
+    expireLeases(db, plus(t0, 2 * MIN));
+    expireLeases(db, plus(t0, 30 * MIN));
+    expect(counters()).toEqual(before);
+    expect(lostCount()).toBe(1);
+  });
+
+  test('the sixth lost drop in a row is not refunded', () => {
+    for (let i = 0; i < MAX_LOST_REFUNDS; i++) runDrop('heal', 'lost');
+    expect(getAttempts(db, 1, 'heal').count).toBe(0);
+    expect(lostCount()).toBe(MAX_LOST_REFUNDS);
+    runDrop('heal', 'lost');
+    expect(getAttempts(db, 1, 'heal').count).toBe(1);
+    expect(lostCount()).toBe(MAX_LOST_REFUNDS);
+  });
+
+  test('lost, lost, succeeded, lost: the count of lost ones reads 1', () => {
+    runDrop('heal', 'lost');
+    runDrop('heal', 'lost');
+    expect(lostCount()).toBe(2);
+    runDrop('heal', 'succeeded');
+    expect(lostCount()).toBe(0);
+    runDrop('heal', 'lost');
+    expect(lostCount()).toBe(1);
+    expect(getAttempts(db, 1, 'heal').count).toBe(1);
+  });
+
+  test('a drop that failed is not refunded', () => {
+    runDrop('heal', 'lost');
+    runDrop('heal', 'failed');
+    expect(getAttempts(db, 1, 'heal').count).toBe(1);
+    expect(lostCount()).toBe(0);
+  });
+
+  test('a push whose retention expired is refunded', () => {
+    const before = counters();
+    const id = chargedDrop('heal', t0);
+    updateDrop(db, id, {
+      state: 'push_pending',
+      pushKind: 'final',
+      pushExpectSha: 'a'.repeat(40),
+      pushDeadline: plus(t0, 3_600_000).toISOString(),
+      resultJson: JSON.stringify({ status: 'completed', headSha: 'a'.repeat(40), gates: [] }),
+      runningAt: t0.toISOString(),
+      usageApplied: 1,
+    });
+    expect(getAttempts(db, 1, 'heal').count).toBe(1);
+    expect(expireLeases(db, plus(t0, 3_600_001))).toBe(1);
+    expect(getDrop(db, id)?.state).toBe('lost');
+    expect(counters()).toEqual(before);
+    expect(lostCount()).toBe(1);
+  });
+
+  test('a refunded lost drop salvaged and lost again is not refunded twice', () => {
+    // One heal spent before, so a second refund would show.
+    chargeBudget(db, 1, 'heal', 'fp', budgets);
+    const before = counters();
+    const id = runDrop('heal', 'lost');
+    expect(counters()).toEqual(before);
+    // Salvaged, as the salvage route leaves it, then its retention runs out.
+    const at = plus(t0, 2 * MIN);
+    updateDrop(db, id, {
+      state: 'push_pending',
+      pushKind: 'salvage',
+      pushDeadline: plus(at, 3_600_000).toISOString(),
+      resultJson: JSON.stringify({ status: 'interrupted', role: 'heal', gates: [] }),
+      runningAt: at.toISOString(),
+      usageApplied: 1,
+    });
+    expect(expireLeases(db, plus(at, 3_600_001))).toBe(1);
+    expect(getDrop(db, id)?.state).toBe('lost');
+    expect(counters()).toEqual(before);
+    expect(lostCount()).toBe(1);
+  });
+
+  test('a kill-cancelled drop resets the lost streak and is not refunded again when lost', () => {
+    chargeBudget(db, 1, 'heal', 'fp', budgets);
+    runDrop('heal', 'lost');
+    expect(lostCount()).toBe(1);
+    const before = counters();
+    const id = chargedDrop('heal', plus(t0, 5 * 3_600_000));
+    engageKill(db, plus(t0, 5 * 3_600_000 + 1));
+    expect(counters()).toEqual(before);
+    expect(lostCount()).toBe(0);
+    // Salvaged after the kill, then its retention runs out.
+    const at = plus(t0, 6 * 3_600_000);
+    updateDrop(db, id, {
+      state: 'push_pending',
+      pushKind: 'salvage',
+      pushDeadline: plus(at, 3_600_000).toISOString(),
+      resultJson: JSON.stringify({ status: 'interrupted', role: 'heal', gates: [] }),
+      runningAt: at.toISOString(),
+      usageApplied: 1,
+    });
+    releaseKill(db, at);
+    expect(expireLeases(db, plus(at, 3 * 3_600_000))).toBe(1);
+    expect(getDrop(db, id)?.state).toBe('lost');
+    expect(counters()).toEqual(before);
+    expect(lostCount()).toBe(0);
+  });
+
+  test('a salvaged drop ends with its charge in place once', async () => {
+    setWorkItemState(db, 1, 'in_flight');
+    const charge = chargeBudget(db, 1, 'resume', 'fp', budgets);
+    expect(charge.ok).toBe(true);
+    insertDrop(
+      db,
+      { id: 's', dropZoneId: 'main', workItemId: 1, role: 'implement', state: 'queued' },
+      t0,
+    );
+    updateDrop(db, 's', { chargedKey: 'resume' });
+    leaseNextDrop(db, 's1', t0, 'open');
+    heartbeat(db, 's', 's1', 1, plus(t0, 10_000));
+    expireLeases(db, plus(t0, 71_000));
+    expect(getAttempts(db, 1, 'resume').count).toBe(0);
+    // Salvaged, as the salvage route leaves it, then its push reports back.
+    updateDrop(db, 's', {
+      state: 'push_pending',
+      pushKind: 'salvage',
+      pushDeadline: plus(t0, 3_600_000).toISOString(),
+      resultJson: JSON.stringify({ status: 'interrupted', role: 'implement', gates: [] }),
+      usageApplied: 1,
+    });
+    const deps = {
+      forges: {} as ResultDeps['forges'],
+      zone: makeZone({ budgets }),
+      secrets: [],
+      usageCfg,
+    } satisfies ResultDeps;
+    const failed = { status: 'failed', role: 'implement', gates: [], reason: 'x' } as const;
+    await applyResult(db, deps, 's', failed, plus(t0, 2 * MIN));
+    expect(getDrop(db, 's')?.state).toBe('failed');
+    expect(getAttempts(db, 1, 'resume').count).toBe(1);
+    // Neither a second apply nor another expiry moves it again.
+    await applyResult(db, deps, 's', failed, plus(t0, 3 * MIN));
+    expireLeases(db, plus(t0, 5 * 3_600_000));
+    expect(getAttempts(db, 1, 'resume').count).toBe(1);
+    expect(lostCount()).toBe(0);
   });
 });

@@ -92,6 +92,7 @@ import type { ImageMirror } from '../images/mirror.js';
 import { layoutFor } from '../images/serve.js';
 import { codeHash, ENROLL_CODE, INSTALL_TOKEN } from '../install/invite.js';
 import {
+  giveBackLost,
   type HeldCandidate,
   heartbeat,
   leaseNextDrop,
@@ -1246,7 +1247,14 @@ export function registerStickRoutes(app: FastifyInstance, deps: StickRouteDeps):
       } else if (r.status === 'nothing' && drop.pushKind === 'salvage') {
         // No work to save: lost, and the item requeues as for any lost drop. Its salvage is
         // done, so it is not reclaimable again (no running_at).
-        updateDrop(db, drop.id, { state: 'lost', finishedAt: at.toISOString(), runningAt: null });
+        db.transaction(() => {
+          updateDrop(db, drop.id, {
+            state: 'lost',
+            finishedAt: at.toISOString(),
+            runningAt: null,
+          });
+          giveBackLost(db, drop.id);
+        })();
         return { state: 'lost' };
       } else if (drop.pushKind === 'final') {
         outcome = { ...stored, status: 'failed', reason: r.reason };

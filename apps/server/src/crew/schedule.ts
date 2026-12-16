@@ -730,6 +730,9 @@ export async function enqueueCrew(
         promptVersion: versions[work.role],
         image: zone.image,
         inputJson: JSON.stringify(stored),
+        // A refute records the text it reviews (`refundLostRefute`).
+        fingerprint:
+          work.role === 'refute' ? (getCrewIssue(db, work.crewIssueId)?.bodySha ?? null) : null,
         createdAt: now.toISOString(),
       });
     })();
@@ -740,4 +743,41 @@ export async function enqueueCrew(
     throw e;
   }
   return id;
+}
+
+/** Lost refutes given back for one text of an issue (`refundLostRefute`). */
+export const MAX_LOST_REFUTE_REFUNDS = 5;
+
+/**
+ * A refute drop just went `lost`: its review never happened, so it gives its issue's
+ * `refute_count` back (never below 0), in the transaction that marked it. Only while the issue's
+ * text is still the one it was reviewing, once per drop, and at most MAX_LOST_REFUTE_REFUNDS times
+ * for one text. True when given back.
+ */
+export function refundLostRefute(db: Db, dropId: string): boolean {
+  const d = db
+    .prepare(
+      `SELECT role, fingerprint AS bodySha, lost_refund AS lostRefund,
+         json_extract(input_json, '$.work.crewIssueId') AS issueId
+       FROM drops WHERE id = ?`,
+    )
+    .get(dropId) as
+    | { role: string; bodySha: string | null; lostRefund: number; issueId: number | null }
+    | undefined;
+  if (!d || d.role !== 'refute' || d.lostRefund !== 0 || d.bodySha === null) return false;
+  if (typeof d.issueId !== 'number') return false;
+  const issue = getCrewIssue(db, d.issueId);
+  if (!issue || issue.bodySha !== d.bodySha) return false;
+  const { n } = db
+    .prepare(
+      `SELECT COUNT(*) AS n FROM drops WHERE role = 'refute' AND lost_refund = 1
+         AND fingerprint = ? AND json_extract(input_json, '$.work.crewIssueId') = ?`,
+    )
+    .get(d.bodySha, d.issueId) as { n: number };
+  if (n >= MAX_LOST_REFUTE_REFUNDS) return false;
+  db.prepare('UPDATE crew_issues SET refute_count = MAX(0, refute_count - 1) WHERE id = ?').run(
+    d.issueId,
+  );
+  db.prepare('UPDATE drops SET lost_refund = 1 WHERE id = ?').run(dropId);
+  return true;
 }
