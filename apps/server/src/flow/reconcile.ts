@@ -24,6 +24,7 @@ import { flushTriageTrail } from '../crew/trail.js';
 import type { Db } from '../db/open.js';
 import {
   addBranchUpdateFailure,
+  closingCheckRestart,
   deleteFailedOutbox,
   deleteOutbox,
   ensureZoneMode,
@@ -86,6 +87,7 @@ import {
   syncSharedFailureBriefings,
 } from '../shared-failure.js';
 import { baseSyncExhausted, chargeBudget, creditBaseSync } from './budgets.js';
+import { restartChecks } from './check-restarts.js';
 import {
   type CiBacklogEntry,
   ciBacklog,
@@ -647,6 +649,8 @@ function observeDecision(db: Db, zoneId: string, s: Snapshot, a: Action, now: Da
       return note('would_merge', `sha ${a.sha}`);
     case 'update_branch':
       return note('would_update_branch', `${head} onto base ${a.baseSha}`);
+    case 'restart_checks':
+      return note('would_restart_checks', head);
     case 'park':
       return note('would_park', a.reason);
     case 'done':
@@ -796,6 +800,13 @@ export async function reconcileZone(
   for (const listed of listWorkItems(db, zone.id, 'pr_open')) {
     const item: WorkItem | undefined = getWorkItem(db, listed.id);
     if (!item) continue;
+    // A PR closed to restart its checks and not yet reopened (#1082) is not decided: it would park
+    // as `pr closed`. Its checks are unknown this pass, as with a failed read.
+    if (closingCheckRestart(db, item.id)) {
+      backlogComplete = false;
+      sharedComplete = false;
+      continue;
+    }
     const s = await buildSnapshot(db, forges, zone, item, pass, now);
     snapshots.push(s);
     // The backlog needs only the PR's checks, not their annotations (#1044): a failed
@@ -869,6 +880,11 @@ export async function reconcileZone(
         if (next.kind === 'enqueue') enqueue(db, zone, s, next, versions, now);
         break;
       }
+      case 'restart_checks':
+        if (!s.pr) break;
+        await restartChecks(db, forges, item.id, s.pr.number, a.headSha, now);
+        actions++;
+        break;
       case 'post_review':
         // Starter mode never posts (decide doesn't ask); with no reviewer there is no one to post.
         if (forges.reviewer === null) break;

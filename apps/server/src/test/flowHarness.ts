@@ -244,7 +244,7 @@ export async function harness(
       ).map((r) => r.role);
     },
     wipeDbKeepIssues() {
-      db.exec(`DELETE FROM outbox; DELETE FROM attempts; DELETE FROM branch_updates; DELETE FROM verdicts;
+      db.exec(`DELETE FROM outbox; DELETE FROM attempts; DELETE FROM branch_updates; DELETE FROM check_restarts; DELETE FROM verdicts;
         DELETE FROM pull_requests; DELETE FROM drop_events; DELETE FROM drops;
         DELETE FROM work_items; DELETE FROM usage_windows;
         UPDATE usage_state SET status = NULL, paused_until = NULL, five_hour_util = NULL,

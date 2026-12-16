@@ -2148,6 +2148,7 @@ export const OBSERVATION_ACTIONS = [
   'would_merge',
   'would_park',
   'would_post_review',
+  'would_restart_checks',
   'would_update_branch',
   'would_wait',
 ] as const;
@@ -2207,6 +2208,10 @@ const OBSERVATION_WORDS: Readonly<
   would_merge: (it) => ({ text: `merge${on(it)}`, told: false }),
   would_park: (it, d) => ({ text: `park${on(it)}${why(d)}`, told: true }),
   would_post_review: (it) => ({ text: `post the review${on(it, ' on ')}`, told: false }),
+  would_restart_checks: (it) => ({
+    text: `close and reopen the pull request${on(it, ' of ')} to start its checks`,
+    told: false,
+  }),
   would_update_branch: (it) => ({ text: `update the branch${on(it, ' of ')}`, told: false }),
   // `blocked` and `overlap` today; the detail says on what, whatever the suffix.
   would_wait: (it, d) => ({ text: `hold${on(it) || ' work'}${why(d)}`, told: true }),

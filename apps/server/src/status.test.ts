@@ -6,10 +6,12 @@ import {
   type Drop,
   insertStick,
   type OutboxRow,
+  setCheckRestartState,
   setUsageState,
   setWorkItemState,
   setZoneMode,
   stampStick,
+  startCheckRestart,
   upsertDropZone,
   upsertPullRequest,
   upsertWorkItem,
@@ -522,6 +524,74 @@ describe('a merge reservation (#287)', () => {
     expect(s.headline).toBe('PR #12 is waiting to merge after #257');
     expect(s.waitingOn).toBe('ci');
     expect(s.action?.href).toBe('https://github.com/octo/demo/pull/12');
+  });
+
+  test('after a restart of its checks, the minutes count from the reopen (#1082)', () => {
+    const s = statusOf(
+      base({
+        zones: [
+          zone({
+            items: [item({ id: 1, issueNumber: 257, state: 'pr_open', prNumber: 11 })],
+            prs: [
+              {
+                workItemId: 1,
+                number: 11,
+                headFirstSeenAt: plus(NOW, -50 * MIN).toISOString(),
+                checksRestartedAt: plus(NOW, -12 * MIN).toISOString(),
+              },
+            ],
+          }),
+        ],
+      }),
+      NOW,
+    );
+    expect(s.headline).toBe('Waiting on CI for PR #11 (12 of 45 min)');
+    expect(s.since).toBe(plus(NOW, -12 * MIN).toISOString());
+  });
+
+  test('the status read from the database carries the reopen of a restarted head (#1082)', () => {
+    const db = openDb(tmpDbFile());
+    upsertDropZone(db, { id: 'main', repo: 'octo/demo', defaultBranch: 'main', configJson: '{}' });
+    const it = upsertWorkItem(db, {
+      dropZoneId: 'main',
+      issueNumber: 3,
+      title: 't',
+      body: 'b',
+      author: 'a',
+      priority: 0,
+      isFix: false,
+      issueCreatedAt: t0.toISOString(),
+    });
+    setWorkItemState(db, it.id, 'pr_open');
+    upsertPullRequest(
+      db,
+      { workItemId: it.id, number: 4, headRef: 'agent/issue-3', headSha: 'h', state: 'open' },
+      t0,
+    );
+    const pages = { zones: true, settings: true, credentials: true };
+    const config = { dropZones: [makeZone({})], usage: usageCfg, secrets: {} } as unknown as Config;
+    const prs = () => statusInputOf({ db, config, now: NOW, pages }).zones[0]?.prs;
+    expect(prs()).toEqual([{ workItemId: it.id, number: 4, headFirstSeenAt: t0.toISOString() }]);
+    const reopened = plus(t0, 7 * MIN);
+    startCheckRestart(db, it.id, 'h', plus(t0, 6 * MIN));
+    // Still closing: no reopen to count from.
+    expect(prs()?.[0]).not.toHaveProperty('checksRestartedAt');
+    setCheckRestartState(db, it.id, 'h', 'reopened', reopened);
+    expect(prs()?.[0]).toMatchObject({ checksRestartedAt: reopened.toISOString() });
+    const at = plus(t0, 20 * MIN);
+    const read = statusInputOf({ db, config, now: at, pages }).zones[0]?.prs;
+    const shown = statusOf(
+      base({
+        zones: [
+          zone({
+            items: [item({ id: it.id, issueNumber: 3, state: 'pr_open', prNumber: 4 })],
+            ...(read ? { prs: read } : {}),
+          }),
+        ],
+      }),
+      at,
+    );
+    expect(shown.headline).toBe('Waiting on CI for PR #4 (13 of 45 min)');
   });
 
   test('behind a holder waiting on CI, the reserved-out PR is listed with whose merge it waits for', () => {

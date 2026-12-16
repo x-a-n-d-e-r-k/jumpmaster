@@ -7,12 +7,14 @@ import { describe, expect, test } from 'vitest';
 import {
   activeDropFor,
   getAttempts,
+  getCheckRestart,
   getPullRequest,
   getUsageState,
   insertOutbox,
   insertVerdict,
   listOutbox,
   setAttempts,
+  setZoneMode,
 } from '../db/repo.js';
 import { expireLeases } from '../leases.js';
 import { markPendingUnknown, opKeys } from '../outbox.js';
@@ -1076,6 +1078,170 @@ describe('§16 server-side parks', () => {
   });
 });
 
+describe('checks GitHub never started (#1082)', () => {
+  const SHA = '7368613100000000000000000000000000000000';
+  /** Approved, its review posted, on a head with none of its required checks. */
+  async function missingChecks(opts: { zone?: Parameters<typeof harness>[0] } = {}) {
+    const h = await harness({ zone: { ciRequired: true }, ...opts.zone });
+    requireCi(h);
+    await toApproved(h, SHA);
+    await h.reconcile(); // posts the review; the head is too new to restart
+    expect(count(h, 'createReview')).toBe(1);
+    expect(count(h, 'closePull')).toBe(0);
+    return h;
+  }
+  const restartCalls = (h: Harness) =>
+    h.forge.author.calls
+      .filter((c) => c.method === 'closePull' || c.method === 'reopenPull')
+      .map((c) => `${c.method} #${String(c.args[0])}`);
+
+  test('closed and reopened once with no commit added; green checks then merge on the first verdict', async () => {
+    const h = await missingChecks();
+    h.at(6);
+    await h.reconcile();
+    expect(restartCalls(h)).toEqual(['closePull #1', 'reopenPull #1']);
+    expect(h.forge.author.calls.filter((c) => c.identity !== 'author')).toEqual([]);
+    expect(h.forge.state.commits).toEqual([]);
+    expect(h.forge.state.pulls.get(1)).toMatchObject({ state: 'open', headSha: SHA });
+    for (let i = 0; i < 3; i++) {
+      h.at(10);
+      await h.reconcile();
+    }
+    expect(restartCalls(h)).toHaveLength(2);
+    expect(item(h)).toMatchObject({ state: 'pr_open' });
+    h.forge.state.checks.set(SHA, { state: 'success', names: ['ci'] });
+    await h.reconcile();
+    expect(h.forge.state.merges).toHaveLength(1);
+    expect(item(h)).toMatchObject({ state: 'done', reason: 'merged' });
+    expect(count(h, 'createReview')).toBe(1);
+    expect(h.queuedRoles()).toEqual([]);
+  });
+
+  test('still missing after the restart: parks a full deadline after the reopen; a Retry restarts once more', async () => {
+    const h = await missingChecks();
+    h.at(6);
+    await h.reconcile();
+    expect(restartCalls(h)).toHaveLength(2);
+    // The head is past its own deadline, the reopen is not.
+    h.at(h.zone.ciDeadlineMinutes - 1);
+    await h.reconcile();
+    expect(item(h).state).toBe('pr_open');
+    h.at(2);
+    await h.reconcile();
+    expect(item(h)).toMatchObject({ state: 'parked', reason: 'no CI result: missing ci' });
+    expect(restartCalls(h)).toHaveLength(2);
+    h.forge.state.setLabels(1, ['agent-ready', h.zone.retryLabel]);
+    await h.reconcile();
+    expect(restartCalls(h)).toEqual([
+      'closePull #1',
+      'reopenPull #1',
+      'closePull #1',
+      'reopenPull #1',
+    ]);
+    expect(item(h).state).toBe('pr_open');
+    await h.reconcile();
+    expect(restartCalls(h)).toHaveLength(4);
+  });
+
+  test.each(['active', 'paused', 'observe'] as const)(
+    'a reopen that throws after the close is sent again on the next pass (%s zone)',
+    async (mode) => {
+      const h = await missingChecks();
+      h.at(6);
+      h.forge.author.failNext('reopenPull', 'throw');
+      await h.reconcile();
+      expect(restartCalls(h)).toEqual(['closePull #1', 'reopenPull #1']);
+      expect(h.forge.state.pulls.get(1)?.state).toBe('closed');
+      expect(item(h).state).toBe('pr_open');
+      setZoneMode(h.db, h.zone.id, mode, h.now());
+      h.at(1);
+      await h.reconcile();
+      expect(restartCalls(h)).toEqual(['closePull #1', 'reopenPull #1', 'reopenPull #1']);
+      expect(h.forge.state.pulls.get(1)?.state).toBe('open');
+      expect(item(h).state).toBe('pr_open');
+      for (let i = 0; i < 2; i++) {
+        h.at(10);
+        await h.reconcile();
+      }
+      expect(item(h).state).toBe('pr_open');
+      expect(restartCalls(h)).toHaveLength(3);
+      expect(h.forge.state.pulls.size).toBe(1);
+      expect(count(h, 'findOrCreatePullRequest')).toBe(1);
+    },
+  );
+
+  test('a failed close still sends the reopen', async () => {
+    const h = await missingChecks();
+    h.at(6);
+    h.forge.author.failNext('closePull', '5xx');
+    await h.reconcile();
+    expect(restartCalls(h)).toEqual(['closePull #1', 'reopenPull #1']);
+    expect(getCheckRestart(h.db, 1, SHA)).toMatchObject({
+      state: 'reopened',
+      lastError: 'fake 502 in closePull',
+    });
+    expect(item(h).state).toBe('pr_open');
+  });
+
+  test('three failed reopens park the item, and no fourth is sent', async () => {
+    const h = await missingChecks();
+    h.at(6);
+    for (let i = 0; i < 3; i++) h.forge.author.failNext('reopenPull', '5xx');
+    await h.reconcile();
+    await h.reconcile();
+    expect(item(h).state).toBe('pr_open');
+    await h.reconcile();
+    expect(item(h)).toMatchObject({
+      state: 'parked',
+      reason:
+        'pull request closed to restart its checks, and reopening it failed: fake 502 in reopenPull',
+    });
+    expect(getCheckRestart(h.db, 1, SHA)).toMatchObject({ state: 'gave_up', failures: 3 });
+    for (let i = 0; i < 3; i++) await h.reconcile();
+    expect(restartCalls(h)).toEqual([
+      'closePull #1',
+      'reopenPull #1',
+      'reopenPull #1',
+      'reopenPull #1',
+    ]);
+  });
+
+  test('a pull request a person closed parks as pr closed and is never reopened', async () => {
+    const h = await missingChecks();
+    h.at(6);
+    h.forge.state.close(1);
+    await h.reconcile();
+    await h.reconcile();
+    expect(item(h)).toMatchObject({ state: 'parked', reason: 'pr closed' });
+    expect(restartCalls(h)).toEqual([]);
+  });
+
+  test('a pull request found merged while its row is closing: no write, and the item is done', async () => {
+    const h = await missingChecks();
+    h.at(6);
+    h.forge.author.failNext('reopenPull', 'throw');
+    await h.reconcile();
+    expect(getCheckRestart(h.db, 1, SHA)?.state).toBe('closing');
+    h.forge.state.markMerged(1);
+    const before = restartCalls(h).length;
+    await h.reconcile();
+    expect(restartCalls(h)).toHaveLength(before);
+    expect(count(h, 'merge')).toBe(0);
+    expect(getCheckRestart(h.db, 1, SHA)?.state).toBe('reopened');
+    expect(item(h)).toMatchObject({ state: 'done', reason: 'merged' });
+  });
+
+  test('a zone with no required checks never closes a pull request', async () => {
+    const h = await harness();
+    await toPrOpen(h, SHA);
+    for (let i = 0; i < 4; i++) {
+      h.at(20);
+      await h.reconcile();
+    }
+    expect(restartCalls(h)).toEqual([]);
+  });
+});
+
 describe('§16 CI and forge data', () => {
   test('CI lag: green checks without a required check wait; the deadline park names the missing check', async () => {
     const h = await harness({ zone: { ciRequired: true } });
@@ -1091,6 +1257,11 @@ describe('§16 CI and forge data', () => {
     expect(count(h, 'merge')).toBe(0);
     h.at(h.zone.ciDeadlineMinutes + 5);
     await h.reconcile();
+    // No required check ever started: the PR is closed and reopened first (#1082).
+    expect(count(h, 'reopenPull')).toBe(1);
+    expect(item(h).state).toBe('pr_open');
+    h.at(h.zone.ciDeadlineMinutes + 1);
+    await h.reconcile();
     expect(item(h)).toMatchObject({ state: 'parked', reason: 'no CI result: missing ci' });
   });
 
@@ -1104,6 +1275,10 @@ describe('§16 CI and forge data', () => {
     });
     h.at(h.zone.ciDeadlineMinutes + 5);
     await h.reconcile();
+    await h.reconcile();
+    // No required check ever started: the PR is closed and reopened first (#1082).
+    expect(count(h, 'reopenPull')).toBe(1);
+    h.at(h.zone.ciDeadlineMinutes + 1);
     await h.reconcile();
     expect(item(h).reason).toMatch(/^no CI result/);
   });

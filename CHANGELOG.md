@@ -4,6 +4,14 @@
 
 ### Fixed
 
+- A GitHub pull request whose required checks never started (GitHub created no workflow run when
+  it opened) no longer just waits out the CI deadline and parks. Five minutes after its head was
+  first seen with none of the required checks present, in any state, the server closes and
+  reopens it once, adding no commit, so GitHub sends `reopened` and starts them; the CI deadline
+  then counts from the reopen, and so do the status line's minutes. A close and reopen cut short
+  by a stop is finished at the start of the next pass, in an active, paused or observing project,
+  and three failed reopens park the item. Each Retry allows one more restart. Observe mode records
+  `would_restart_checks`; GitLab merge requests are unchanged (#1082).
 - An approval or a gate allowance is no longer carried to a head an agent wrote (a resolve drop,
   a heal, any other push) when that head moves an approved line, for example the same `+` line
   into another function. Only GitHub's own signed update-branch merge of the approved head and

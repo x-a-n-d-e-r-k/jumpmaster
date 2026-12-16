@@ -43,6 +43,7 @@ import {
 import { log } from '../log.js';
 import { decidedResendDue, type ForgePair, type OpResult, opKeys } from '../outbox.js';
 import { EXIT_CODE_ONLY } from '../shared-failure.js';
+import { checkRestartOf } from './check-restarts.js';
 import {
   type CarryFacts,
   type CodeScanning,
@@ -1001,5 +1002,11 @@ export async function buildSnapshot(
     carry,
     mergeReservedBy,
     updateConflict,
+    checkRestart: checkRestartOf(db, item.id, headSha),
+    canRestartChecks: canRestartChecks(forges),
   };
 }
+
+/** Whether the zone's forge can close and reopen a PR to restart its checks (#1082). */
+export const canRestartChecks = (forges: ForgePair): boolean =>
+  typeof forges.author.closePull === 'function' && typeof forges.author.reopenPull === 'function';

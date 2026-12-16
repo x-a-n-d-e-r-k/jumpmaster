@@ -6,6 +6,8 @@ import {
   getWorkItem,
   insertDrop,
   reclaimableDropFor,
+  setCheckRestartState,
+  startCheckRestart,
   updateDrop,
   type VerdictRow,
   type WorkItem,
@@ -25,6 +27,7 @@ import { t0 } from '../test/helpers.js';
 import { fingerprint } from './budgets.js';
 import { ciBacklog } from './ci-backlog.js';
 import {
+  CHECKS_MISSING_MS,
   decide as decideOf,
   gateParkAllowable,
   HOLD_REASON,
@@ -1653,6 +1656,130 @@ describe('baseSync on_turn (#1007): a PR is brought up to date only on its turn 
                 if (current.kind === 'merge') seen++;
               }
     expect(seen).toBeGreaterThan(0);
+  });
+});
+
+describe('restart_checks (#1082): checks GitHub never started', () => {
+  const at = (ms: number): string => new Date(now.getTime() - ms).toISOString();
+  /** Reviewed and posted, the head's required checks all absent, on a forge that can restart. */
+  const missing = (over: Partial<Snapshot> = {}): Snapshot =>
+    mergeable({
+      checks: none,
+      requiredChecks: ['lint', 'test'],
+      canRestartChecks: true,
+      checkRestart: null,
+      ...over,
+    });
+
+  test('at exactly 5 minutes it waits on CI; one millisecond later it restarts', () => {
+    expect(decide(missing({ headFirstSeenAt: at(CHECKS_MISSING_MS) }))).toEqual({
+      kind: 'wait',
+      on: 'ci',
+    });
+    expect(decide(missing({ headFirstSeenAt: at(CHECKS_MISSING_MS + 1) }))).toEqual({
+      kind: 'restart_checks',
+      headSha: 's',
+    });
+  });
+
+  test('one of two required checks present and queued: no restart, and today’s park reason', () => {
+    const checks: ChecksFacts = { state: 'pending', names: ['lint'], failed: [], queued: ['lint'] };
+    expect(decide(missing({ checks, headFirstSeenAt: minutesAgo(10) }))).toEqual({
+      kind: 'wait',
+      on: 'ci',
+    });
+    expect(decide(missing({ checks, headFirstSeenAt: minutesAgo(46) }))).toEqual({
+      kind: 'park',
+      reason: 'no CI result: missing test',
+    });
+  });
+
+  test('only unrelated checks present, every required one missing: restart', () => {
+    const checks: ChecksFacts = { state: 'success', names: ['cla'], failed: [] };
+    expect(decide(missing({ checks, headFirstSeenAt: minutesAgo(6) }))).toEqual({
+      kind: 'restart_checks',
+      headSha: 's',
+    });
+  });
+
+  test('after a reopen it waits a full deadline from the reopen, then parks with today’s reason', () => {
+    const reopenedAt = (m: number) => ({ state: 'reopened' as const, reopenedAt: minutesAgo(m) });
+    const long = { headFirstSeenAt: minutesAgo(600) };
+    expect(decide(missing({ ...long, checkRestart: reopenedAt(45) }))).toEqual({
+      kind: 'wait',
+      on: 'ci',
+    });
+    expect(decide(missing({ ...long, checkRestart: reopenedAt(46) }))).toEqual({
+      kind: 'park',
+      reason: 'no CI result: missing lint, test',
+    });
+    // A head first seen after the reopen counts from the head.
+    expect(
+      decide(missing({ headFirstSeenAt: minutesAgo(46), checkRestart: reopenedAt(600) })),
+    ).toEqual({ kind: 'park', reason: 'no CI result: missing lint, test' });
+  });
+
+  test('a head given up on is not restarted again; one still closing is not decided', () => {
+    const long = { headFirstSeenAt: minutesAgo(600) };
+    expect(
+      decide(missing({ ...long, checkRestart: { state: 'gave_up', reopenedAt: null } })),
+    ).toEqual({ kind: 'park', reason: 'no CI result: missing lint, test' });
+    expect(
+      decide(
+        missing({
+          ...long,
+          pr: { ...pr('s'), state: 'closed' },
+          checkRestart: { state: 'closing', reopenedAt: null },
+        }),
+      ),
+    ).toEqual({ kind: 'wait', on: 'forge' });
+  });
+
+  test('a row for an earlier head does not stop a restart on this one', async () => {
+    const w = zoneWorld();
+    const id = w.prItem(1, 'new');
+    w.f.state.checks.delete('new');
+    // The earlier head was restarted, and given up on: neither is this head's row.
+    startCheckRestart(w.db, id, 'old', now);
+    setCheckRestartState(w.db, id, 'old', 'reopened', now);
+    startCheckRestart(w.db, id, 'older', now);
+    setCheckRestartState(w.db, id, 'older', 'gave_up', now);
+    const item = getWorkItem(w.db, id);
+    if (!item) throw new Error('no item');
+    const pass = await zonePass(w.forges, w.zone, 'main');
+    const s = await buildSnapshot(w.db, w.forges, w.zone, item, pass, now);
+    const posted = { verdictsOnHead: [approve('new')], reviewOp: { state: 'done' as const } };
+    expect(s.canRestartChecks).toBe(true);
+    expect(s.checkRestart).toBeNull();
+    expect(decideOf({ ...s, ...posted, headFirstSeenAt: minutesAgo(6) })).toEqual({
+      kind: 'restart_checks',
+      headSha: 'new',
+    });
+    // This head's own row stops it.
+    startCheckRestart(w.db, id, 'new', now);
+    setCheckRestartState(w.db, id, 'new', 'reopened', now);
+    const again = await buildSnapshot(w.db, w.forges, w.zone, item, pass, now);
+    expect(again.checkRestart).toEqual({ state: 'reopened', reopenedAt: now.toISOString() });
+    expect(decideOf({ ...again, ...posted, headFirstSeenAt: minutesAgo(6) })).toEqual({
+      kind: 'wait',
+      on: 'ci',
+    });
+  });
+
+  test('no required checks, or a forge without the methods: never restart', () => {
+    for (const headFirstSeenAt of [minutesAgo(6), minutesAgo(30), minutesAgo(46)]) {
+      for (const s of [
+        missing({ headFirstSeenAt, requiredChecks: [] }),
+        missing({ headFirstSeenAt, requiredChecks: [], zone: { ...z, ciRequired: false } }),
+        missing({ headFirstSeenAt, canRestartChecks: false }),
+        missing({ headFirstSeenAt, canRestartChecks: undefined }),
+      ])
+        expect(decide(s).kind).not.toBe('restart_checks');
+    }
+    // A GitLab merge request is never closed to restart its pipeline.
+    expect('closePull' in GitLabForge.prototype || 'reopenPull' in GitLabForge.prototype).toBe(
+      false,
+    );
   });
 });
 
