@@ -2036,7 +2036,7 @@ describe('the crew retries a failed implementation once on its own diagnosis (#3
     expect(openBriefing(h)?.why).toContain('The crew already retried this once');
   });
 
-  test('CLAIM = PROOF: a direct second insert for the item is refused by the schema', async () => {
+  test("the schema takes a second row for the item: the caps are the server's (#1084)", async () => {
     const h = await parked();
     const b = openBriefing(h);
     const row = {
@@ -2049,8 +2049,9 @@ describe('the crew retries a failed implementation once on its own diagnosis (#3
       createdAt: h.now(),
     };
     insertCrewRetry(h.db, row);
-    expect(() => insertCrewRetry(h.db, { ...row, dropId: 'd2' })).toThrow(/UNIQUE/);
-    expect(rows(h)).toBe(1);
+    insertCrewRetry(h.db, { ...row, dropId: 'd2' });
+    expect(rows(h)).toBe(2);
+    expect(getCrewRetry(h.db, 1)?.dropId).toBe('d2');
   });
 
   test('needs_command, leave_parked, retry with no instruction, setting off: the diagnosis is shown, nothing retries', async () => {
@@ -2207,7 +2208,7 @@ describe('the crew retries a failed implementation once on its own diagnosis (#3
       expect(crewMayRetry(h.db, h.zone, 1)).toBe(false);
     });
 
-    test('false for an item with a PR, a heal as newest drop, or not parked', async () => {
+    test('an open PR or a heal as newest drop allows a pr action (#1084); not parked allows none', async () => {
       const h = await parked();
       upsertPullRequest(
         h.db,
@@ -2220,7 +2221,7 @@ describe('the crew retries a failed implementation once on its own diagnosis (#3
         } as never,
         h.now(),
       );
-      expect(crewMayRetry(h.db, h.zone, 1)).toBe(false);
+      expect(crewParkKind(h.db, h.zone, 1)).toBe('pr');
 
       const heal = await parked();
       heal.db
@@ -2229,18 +2230,18 @@ describe('the crew retries a failed implementation once on its own diagnosis (#3
              ORDER BY created_at DESC, rowid DESC LIMIT 1)`,
         )
         .run();
-      expect(crewMayRetry(heal.db, heal.zone, 1)).toBe(false);
+      expect(crewParkKind(heal.db, heal.zone, 1)).toBe('implement');
 
       const prNumber = await parked();
       prNumber.db.prepare('UPDATE work_items SET pr_number = 9 WHERE id = 1').run();
-      expect(crewMayRetry(prNumber.db, prNumber.zone, 1)).toBe(false);
+      expect(crewParkKind(prNumber.db, prNumber.zone, 1)).toBe('pr');
 
       const ready = await parked();
       setWorkItemState(ready.db, 1, 'ready', undefined, ready.now());
       expect(crewMayRetry(ready.db, ready.zone, 1)).toBe(false);
     });
 
-    test('false for a budget, rate-limit, completed-without-head or no-changes park (newest implement not failed)', async () => {
+    test('true for a blocked, no-changes or budget park with no PR, whatever the newest implement did (#1084)', async () => {
       const results: [string, DropResult][] = [
         ['blocked', { status: 'blocked', reason: 'blocked', gates: [] }],
         ['no_changes', { status: 'no_changes', gates: [] }],
@@ -2260,7 +2261,7 @@ describe('the crew retries a failed implementation once on its own diagnosis (#3
         await h.reconcile();
         if (item(h)?.state !== 'parked') continue;
         checked.push(name);
-        expect(crewMayRetry(h.db, h.zone, 1), name).toBe(false);
+        expect(crewParkKind(h.db, h.zone, 1), name).toBe('implement');
       }
       expect(checked).toContain('blocked');
     });
@@ -2306,7 +2307,8 @@ describe('the crew acts once on a parked PR on its own diagnosis (#420)', () => 
     | 'heal blocked (review)'
     | 'heal failed a gate (CI)'
     | 'heal failed a gate (review)'
-    | 'heal failed a gate (human)';
+    | 'heal failed a gate (human)'
+    | 'resolve failed a gate';
 
   const item = (h: Harness) => listWorkItems(h.db, 'main').find((i) => i.id === 1);
   const briefings = (h: Harness) =>
@@ -2513,6 +2515,25 @@ describe('the crew acts once on a parked PR on its own diagnosis (#420)', () => 
         }
         expect(item(h)?.reason).toBe('no_changes');
         break;
+      case 'resolve failed a gate':
+        // Main moved on: a resolve is queued, and its test gate fails (#1084).
+        h = await plain();
+        await toPrOpen(h, headN(1));
+        h.forge.state.compares.set(`main...${headN(1)}`, {
+          aheadBy: 1,
+          behindBy: 2,
+          baseSha: 'base1',
+          mergeBaseSha: 'base0',
+        });
+        for (let n = 0; n < 5 && !h.queuedRoles().includes('resolve'); n++) await h.reconcile();
+        expect(h.queuedRoles()).toEqual(['resolve']);
+        await h.finishDrop('resolve', {
+          status: 'failed',
+          reason: GATE_FAILED,
+          gates: [{ ...gateOk, exitCode: 1 }],
+        });
+        expect(item(h)).toMatchObject({ state: 'parked', reason: GATE_FAILED });
+        break;
       case 'review disagreement':
         // The arbiter off, so the diagnose runs as it does for any park the arbiter does not take.
         h = await arbiterHarness({ zone: { crew: { ...crewOn, arbiter: false } } });
@@ -2526,6 +2547,7 @@ describe('the crew acts once on a parked PR on its own diagnosis (#420)', () => 
     return h;
   }
 
+  /** Parks with an open PR the crew may act on: since #1084, any not in `commandsPark`. */
   const ACCEPTED: Park[] = [
     'budget exhausted: resolve',
     'budget exhausted: base-sync',
@@ -2534,19 +2556,18 @@ describe('the crew acts once on a parked PR on its own diagnosis (#420)', () => 
     'heal blocked (CI)',
     'heal failed a gate (CI)',
     'heal failed a gate (review)',
-    'heal failed a gate (human)',
+    'heal made no changes (review)',
+    'heal blocked (review)',
   ];
   const REFUSED: Park[] = [
     'human hold',
     'hand-opened conflict',
-    'no_changes',
     'review disagreement',
-    'heal made no changes (review)',
-    'heal blocked (review)',
+    'heal failed a gate (human)',
   ];
 
   describe('crewMayRetry', () => {
-    test.each([...ACCEPTED, 'gate script changed' as Park])(
+    test.each([...ACCEPTED, 'gate script changed', 'no_changes'] as Park[])(
       'accepts %s with an open PR',
       async (park) => {
         const h = await parkedOn(park);
@@ -2637,27 +2658,28 @@ describe('the crew acts once on a parked PR on its own diagnosis (#420)', () => 
   });
 
   describe('a heal that failed a gate without pushing (#675)', () => {
-    const FAILED_GATE: [Park, string][] = [
-      ['heal failed a gate (CI)', 'ci'],
-      ['heal failed a gate (review)', 'review'],
-      ['heal failed a gate (human)', 'human'],
+    const FAILED_GATE: [Park, string, 'pr' | null][] = [
+      ['heal failed a gate (CI)', 'ci', 'pr'],
+      ['heal failed a gate (review)', 'review', 'pr'],
+      // A person's change request is theirs (#1084).
+      ['heal failed a gate (human)', 'human', null],
     ];
 
-    test.each(FAILED_GATE)('%s on an unchanged head → pr', async (park, source) => {
+    test.each(FAILED_GATE)('%s on an unchanged head → %s', async (park, source, kind) => {
       const h = await parkedOn(park);
       expect(lastHealFeedback(h.db, 1)?.source).toBe(source);
       expect(getPullRequest(h.db, 1)?.headSha).toBe(headN(1));
-      expect(crewParkKind(h.db, h.zone, 1)).toBe('pr');
+      expect(crewParkKind(h.db, h.zone, 1)).toBe(kind);
     });
 
-    test('the PR head moved since the heal started → null', async () => {
+    test('the PR head moved since the heal started → still pr (#1084)', async () => {
       const h = await parkedOn('heal failed a gate (review)');
       const pr = getPullRequest(h.db, 1);
       upsertPullRequest(h.db, { ...(pr as never), headSha: headN(2) }, h.now());
-      expect(crewParkKind(h.db, h.zone, 1)).toBeNull();
+      expect(crewParkKind(h.db, h.zone, 1)).toBe('pr');
     });
 
-    test('a crew retry already recorded → null', async () => {
+    test('a crew retry recorded and not yet applied → null', async () => {
       const h = await parkedOn('heal failed a gate (review)');
       insertCrewRetry(h.db, {
         zoneId: 'main',
@@ -2677,15 +2699,15 @@ describe('the crew acts once on a parked PR on its own diagnosis (#420)', () => 
       expect(crewParkKind(h.db, h.zone, 1)).toBeNull();
     });
 
-    test.each(['review', 'human'] as const)(
-      'a %s heal failed on "claude exit 1" → null',
-      async (source) => {
-        const h = await plain();
-        await (source === 'review' ? toReviewHeal(h) : toHumanHeal(h));
-        await healFailsGate(h, 'claude exit 1');
-        expect(crewParkKind(h.db, h.zone, 1)).toBeNull();
-      },
-    );
+    test.each([
+      ['review', 'pr'],
+      ['human', null],
+    ] as const)('a %s heal failed on "claude exit 1" → %s (#1084)', async (source, kind) => {
+      const h = await plain();
+      await (source === 'review' ? toReviewHeal(h) : toHumanHeal(h));
+      await healFailsGate(h, 'claude exit 1');
+      expect(crewParkKind(h.db, h.zone, 1)).toBe(kind);
+    });
 
     test('the PR closed → null', async () => {
       const h = await parkedOn('heal failed a gate (review)');
@@ -2736,7 +2758,7 @@ describe('the crew acts once on a parked PR on its own diagnosis (#420)', () => 
       for (let n = 0; n < 5 && !h.queuedRoles().includes('heal'); n++) await h.reconcile();
       expect(h.queuedRoles()).toEqual(['heal']);
       expect(openBriefing(h)).toBeUndefined();
-      // The heal fails its gate again: the item parks, and the crew may not retry it a second time.
+      // The heal fails its gate again on the same head: the same try is never made twice.
       await healFailsGate(h);
       expect(crewParkKind(h.db, h.zone, 1)).toBeNull();
       expect(rows(h)).toBe(1);
@@ -2786,7 +2808,7 @@ describe('the crew acts once on a parked PR on its own diagnosis (#420)', () => 
       noRulings(h);
     });
 
-    test('a retried head that still changes the gate script parks again and briefs the owner, with no second row', async () => {
+    test('a retried head that still changes the gate script parks again; a second removal is allowed on the new head (#1084)', async () => {
       const h = await parkedOn('gate script changed');
       await diagnose(h, completed(diag({ gateChange: 'remove' })));
       await h.reconcile();
@@ -2799,12 +2821,11 @@ describe('the crew acts once on a parked PR on its own diagnosis (#420)', () => 
       expect(item(h)?.reason).toMatch(/^gate script changed: /);
       await h.reconcile();
       expect(openBriefing(h)).toBeDefined();
-      expect(crewMayRetry(h.db, h.zone, 1)).toBe(false);
-      if (h.queuedRoles().includes('diagnose')) {
-        await diagnose(h, completed(diag({ gateChange: 'remove' })));
-      }
+      expect(crewParkKind(h.db, h.zone, 1)).toBe('gate');
+      expect(h.queuedRoles()).toEqual(['diagnose']);
+      // Without gateChange: remove the owner still decides.
+      await diagnose(h, completed(diag()));
       expect(rows(h)).toBe(1);
-      await h.reconcile();
       expect(item(h)?.state).toBe('parked');
       expect(openBriefing(h)).toBeDefined();
       noRulings(h);
@@ -2838,8 +2859,259 @@ describe('the crew acts once on a parked PR on its own diagnosis (#420)', () => 
     expect(rows(h)).toBe(1);
     expect(getCrewRetry(h.db, 1)).toMatchObject({ dropId: secondId, kind: 'rerun' });
     const second = listEvents(h.db, first.dropId).map((e) => String(e.data.message));
-    expect(second).toContain('crew retry not recorded: the item has one already');
+    expect(second).toContain('crew action not recorded: the item has one waiting already');
     noRulings(h);
+  });
+
+  describe('the crew acts on most parks, up to three times per item (#1084)', () => {
+    const off = (h: Harness): DropZoneConfig => ({
+      ...h.zone,
+      crew: { ...h.zone.crew, autoRetry: false },
+    });
+    const rdeps = (h: Harness, zone: DropZoneConfig = h.zone): ResultDeps => ({
+      forges: h.forges,
+      zone,
+      secrets: [],
+      usageCfg,
+    });
+    /** Leases the queued diagnose, runs `before`, then applies `out` as its result. */
+    async function diagnoseAs(
+      h: Harness,
+      out: Record<string, unknown>,
+      before?: () => void,
+      zone: DropZoneConfig = h.zone,
+    ): Promise<string> {
+      const { dropId, payload } = await h.lease();
+      expect(payload.role).toBe('diagnose');
+      before?.();
+      await applyCrewResult(
+        h.db,
+        rdeps(h, zone),
+        getDrop(h.db, dropId) as Drop,
+        completed(out),
+        h.now(),
+      );
+      return dropId;
+    }
+    const notes = (h: Harness, dropId: string) =>
+      listEvents(h.db, dropId).map((e) => String(e.data.message));
+    /**
+     * The newest crew action was applied (retried); then the item parks again on `reason` at
+     * `head`, and a pass raises its briefing and queues its diagnose.
+     */
+    async function parksAgain(h: Harness, reason: string, head: string): Promise<void> {
+      const row = getCrewRetry(h.db, 1);
+      if (row?.appliedAt === null) {
+        h.db
+          .prepare(`UPDATE crew_retries SET applied_at = ?, outcome = 'retried' WHERE id = ?`)
+          .run(h.now().toISOString(), row.id);
+      }
+      h.forge.state.setHead(prNumber(h), head);
+      const pr = getPullRequest(h.db, 1);
+      upsertPullRequest(h.db, { ...(pr as never), headSha: head }, h.now());
+      setWorkItemState(h.db, 1, 'parked', reason, h.now());
+      h.at(1);
+      await h.reconcile();
+      expect(item(h)).toMatchObject({ state: 'parked', reason });
+      expect(openBriefing(h)).toBeDefined();
+      expect(h.queuedRoles()).toEqual(['diagnose']);
+    }
+
+    test("a resolve that failed a gate is retried on the crew's own retry, its instruction carried, Command not asked", async () => {
+      const h = await parkedOn('resolve failed a gate');
+      const raised = openBriefing(h);
+      await diagnose(h, completed(diag()));
+      expect(rows(h)).toBe(1);
+      expect(getCrewRetry(h.db, 1)).toMatchObject({
+        kind: 'retry',
+        instruction: INSTRUCTION,
+        parkReason: GATE_FAILED,
+        headSha: headN(1),
+        appliedAt: null,
+      });
+      expect(briefings(h).find((b) => b.id === raised?.id)?.state).toBe('withdrawn');
+      await h.reconcile();
+      expect(getCrewRetry(h.db, 1)).toMatchObject({ outcome: 'retried' });
+      expect(item(h)?.state).toBe('pr_open');
+      expect(openBriefing(h)).toBeUndefined();
+      expect(h.queuedRoles()).toEqual(['resolve']);
+      const { payload } = await h.lease();
+      const prompt = payload.role === 'resolve' ? (payload.prompt ?? '') : '';
+      expect(prompt).toContain(`What the next attempt must do differently: ${INSTRUCTION}`);
+      noRulings(h);
+    });
+
+    /** Each park that stays Command's: the park it starts from, and what makes it Command's. */
+    const EXCEPTIONS: [string, Park, ((h: Harness) => void)?][] = [
+      ["a person's hold", 'human hold'],
+      [
+        'a standing human block',
+        'budget exhausted: resolve',
+        (h) => reason(h, 'human block stands'),
+      ],
+      ["the newest heal answered a person's change request", 'heal failed a gate (human)'],
+      ['a hand-opened PR on the agent branch', 'hand-opened conflict'],
+      [
+        'a closed PR',
+        'budget exhausted: resolve',
+        (h) => {
+          const pr = getPullRequest(h.db, 1);
+          upsertPullRequest(h.db, { ...(pr as never), state: 'closed' }, h.now());
+        },
+      ],
+      ['a closed issue', 'budget exhausted: resolve', (h) => reason(h, 'issue closed')],
+      [
+        'a deleted agent branch',
+        'budget exhausted: resolve',
+        (h) => reason(h, 'agent branch deleted'),
+      ],
+      [
+        'unsafe branch protection',
+        'budget exhausted: resolve',
+        (h) => reason(h, 'unsafe branch protection: main allows force pushes'),
+      ],
+      [
+        'a forge read denied',
+        'budget exhausted: resolve',
+        (h) => reason(h, 'forge read denied: checks'),
+      ],
+      [
+        'a protected path',
+        'budget exhausted: resolve',
+        (h) => reason(h, 'protected path: .github/workflows/ci.yml'),
+      ],
+      [
+        'a gate tool change',
+        'budget exhausted: resolve',
+        (h) => reason(h, 'gate tool changed: package-lock.json vitest'),
+      ],
+      ['a gate script change, not removed', 'gate script changed'],
+      ["a heal budget spent on an automated review's findings", 'review disagreement'],
+    ];
+    function reason(h: Harness, r: string): void {
+      h.db.prepare('UPDATE work_items SET reason = ? WHERE id = 1').run(r);
+    }
+
+    test.each(EXCEPTIONS)(
+      '%s: no action is recorded and the briefing stays open',
+      async (_, park, make) => {
+        const h = await parkedOn(park);
+        const raised = openBriefing(h);
+        await diagnoseAs(h, diag(), () => make?.(h));
+        expect(rows(h)).toBe(0);
+        expect(openBriefing(h)).toMatchObject({ id: raised?.id, diagnosis: DIAGNOSIS });
+        // No other action either; a gate script change only its removal (tested above).
+        expect(crewParkKind(h.db, h.zone, 1)).toBe(park === 'gate script changed' ? 'gate' : null);
+        noRulings(h);
+      },
+    );
+
+    test('three actions at three different heads are recorded; a fourth is not, and Command is briefed', async () => {
+      const h = await parkedOn('budget exhausted: resolve');
+      await diagnose(h, completed(diag()));
+      for (const n of [2, 3]) {
+        await parksAgain(h, 'budget exhausted: resolve', headN(n));
+        await diagnose(h, completed(diag()));
+        expect(rows(h)).toBe(n);
+        expect(getCrewRetry(h.db, 1)?.headSha).toBe(headN(n));
+      }
+      await parksAgain(h, 'budget exhausted: resolve', headN(4));
+      const raised = openBriefing(h);
+      const dropId = await diagnoseAs(h, diag({ diagnosis: 'A fourth try.' }));
+      expect(rows(h)).toBe(3);
+      expect(notes(h, dropId)).toContain('crew action not recorded: the item had 3 already');
+      expect(openBriefing(h)).toMatchObject({ id: raised?.id, diagnosis: 'A fourth try.' });
+      expect(crewMayRetry(h.db, h.zone, 1)).toBe(false);
+      noRulings(h);
+    });
+
+    test('a second action with the same reason and head is refused; the same reason at a new head is accepted', async () => {
+      const h = await parkedOn('budget exhausted: resolve');
+      await diagnose(h, completed(diag()));
+      await parksAgain(h, 'budget exhausted: resolve', headN(1));
+      const raised = openBriefing(h);
+      const dropId = await diagnoseAs(h, diag({ diagnosis: 'Same again.' }));
+      expect(rows(h)).toBe(1);
+      expect(notes(h, dropId)).toContain(
+        'crew action not recorded: an earlier one answered the same park on the same head',
+      );
+      expect(openBriefing(h)).toMatchObject({ id: raised?.id, diagnosis: 'Same again.' });
+
+      const next = await parkedOn('budget exhausted: resolve');
+      await diagnose(next, completed(diag()));
+      await parksAgain(next, 'budget exhausted: resolve', headN(2));
+      await diagnose(next, completed(diag()));
+      expect(
+        (next.db.prepare('SELECT COUNT(*) AS n FROM crew_retries').get() as { n: number }).n,
+      ).toBe(2);
+      expect(getCrewRetry(next.db, 1)).toMatchObject({ headSha: headN(2), appliedAt: null });
+    });
+
+    test('two diagnose results for one item in a row: one action while the first is unapplied', async () => {
+      const h = await parkedOn('resolve failed a gate');
+      const first = await h.lease();
+      expect(first.payload.role).toBe('diagnose');
+      const secondId = 'second-diagnose';
+      const cols = (h.db.prepare('PRAGMA table_info(drops)').all() as { name: string }[])
+        .map((c) => c.name)
+        .filter((c) => c !== 'id');
+      h.db
+        .prepare(
+          `INSERT INTO drops (id, ${cols.join(', ')})
+           SELECT ?, ${cols.map((c) => (c === 'state' ? `'lost'` : c)).join(', ')}
+           FROM drops WHERE id = ?`,
+        )
+        .run(secondId, first.dropId);
+      const d = (id: string) => getDrop(h.db, id) as Drop;
+      // A rerun leaves the briefing open, so the second result reaches the cap.
+      await applyCrewResult(h.db, rdeps(h), d(first.dropId), completed(rerun()), h.now());
+      // A different head would be a new try: the unapplied first still holds it back.
+      upsertPullRequest(
+        h.db,
+        { ...(getPullRequest(h.db, 1) as never), headSha: headN(2) },
+        h.now(),
+      );
+      await applyCrewResult(h.db, rdeps(h), d(secondId), completed(diag()), h.now());
+      expect(rows(h)).toBe(1);
+      expect(getCrewRetry(h.db, 1)?.dropId).toBe(first.dropId);
+      expect(notes(h, secondId)).toContain(
+        'crew action not recorded: the item has one waiting already',
+      );
+    });
+
+    test('budget exhausted: base-sync with a retry and no instruction is retried; gate test failed with none is not', async () => {
+      const h = await parkedOn('budget exhausted: base-sync');
+      await diagnose(h, completed(diag({ instruction: undefined })));
+      expect(getCrewRetry(h.db, 1)).toMatchObject({ kind: 'retry', instruction: '' });
+      expect(openBriefing(h)).toBeUndefined();
+      await h.reconcile();
+      expect(getCrewRetry(h.db, 1)).toMatchObject({ outcome: 'retried' });
+      expect(item(h)?.state).toBe('pr_open');
+
+      const gate = await parkedOn('resolve failed a gate');
+      const raised = openBriefing(gate);
+      await diagnose(gate, completed(diag({ instruction: undefined })));
+      expect(
+        (gate.db.prepare('SELECT COUNT(*) AS n FROM crew_retries').get() as { n: number }).n,
+      ).toBe(0);
+      expect(openBriefing(gate)).toMatchObject({ id: raised?.id, diagnosis: DIAGNOSIS });
+      await gate.reconcile();
+      expect(item(gate)?.state).toBe('parked');
+    });
+
+    test('crew.autoRetry off: nothing is recorded', async () => {
+      for (const park of ['resolve failed a gate', 'budget exhausted: base-sync'] as Park[]) {
+        const h = await parkedOn(park);
+        for (const out of [diag(), diag({ instruction: undefined }), rerun()]) {
+          await diagnoseAs(h, out, undefined, off(h));
+          expect(rows(h), park).toBe(0);
+          expect(openBriefing(h), park).toBeDefined();
+          h.db.prepare(`UPDATE briefings SET diagnose_attempts = 0`).run();
+          await h.reconcile();
+        }
+        expect(crewMayRetry(h.db, off(h), 1)).toBe(false);
+      }
+    });
   });
 
   describe('rerun_checks, against GitHub faked by nock', () => {

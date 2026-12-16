@@ -743,8 +743,8 @@ const WORDS: Words[] = [
   ),
   z_(
     'crew.autoRetry',
-    'Let the crew retry failed work once',
-    "When an implementation fails and the crew's diagnosis says another try with a specific fix would work, the crew retries it once without asking you. Turned off, every such case is put to you, as before.",
+    'Let the crew retry parked work, up to three times per item',
+    "When work parks and the crew's diagnosis says another try would work, the crew retries it without asking you, up to three times per item and never the same try twice. Holds, closed or hand-opened pull requests, protected paths, gate changes, repository settings and review disagreements stay yours. Turned off, every such case is put to you, as before.",
     'bool',
   ),
   z_(

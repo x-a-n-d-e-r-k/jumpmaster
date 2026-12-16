@@ -2074,6 +2074,42 @@ const V79_SQL = `
 ALTER TABLE drops ADD COLUMN lost_refund INTEGER NOT NULL DEFAULT 0;
 `;
 
+/**
+ * v80 (#1084): an item may have up to three crew actions (`MAX_CREW_ACTIONS`), so `crew_retries`
+ * is rebuilt without `UNIQUE (item_id)`, with an index on it, every row and column kept. Each new
+ * row records the item's park reason and PR head (`park_reason`, `head_sha`) when it was taken, so
+ * the same try is never made twice; an older row has neither, and never matches. One plain copy:
+ * no table references `crew_retries`, and it runs for every new database.
+ */
+const V80_SQL = `
+CREATE TABLE new_crew_retries (
+  id           INTEGER PRIMARY KEY,
+  zone_id      TEXT NOT NULL,
+  item_id      INTEGER NOT NULL REFERENCES work_items(id),
+  briefing_id  INTEGER NOT NULL REFERENCES briefings(id),
+  drop_id      TEXT NOT NULL,
+  diagnosis    TEXT NOT NULL,
+  instruction  TEXT NOT NULL,
+  created_at   TEXT NOT NULL,
+  applied_at   TEXT,
+  outcome      TEXT CHECK (outcome IN ('retried', 'skipped')),
+  kind         TEXT NOT NULL DEFAULT 'retry' CHECK (kind IN ('retry', 'rerun')),
+  checks       TEXT,
+  rerun_at     TEXT,
+  reason       TEXT,
+  park_reason  TEXT,
+  head_sha     TEXT
+);
+INSERT INTO new_crew_retries (id, zone_id, item_id, briefing_id, drop_id, diagnosis, instruction,
+  created_at, applied_at, outcome, kind, checks, rerun_at, reason)
+SELECT id, zone_id, item_id, briefing_id, drop_id, diagnosis, instruction, created_at, applied_at,
+  outcome, kind, checks, rerun_at, reason
+FROM crew_retries;
+DROP TABLE crew_retries;
+ALTER TABLE new_crew_retries RENAME TO crew_retries;
+CREATE INDEX crew_retries_item ON crew_retries(item_id);
+`;
+
 export const MIGRATIONS: Migration[] = [
   { version: 1, sql: M0_SCHEMA_SQL },
   { version: 2, sql: V2_SQL },
@@ -2154,6 +2190,7 @@ export const MIGRATIONS: Migration[] = [
   { version: 77, sql: V77_SQL },
   { version: 78, sql: V78_SQL },
   { version: 79, sql: V79_SQL },
+  { version: 80, sql: V80_SQL },
 ];
 
 /**
