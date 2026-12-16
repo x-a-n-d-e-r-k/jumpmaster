@@ -1318,10 +1318,12 @@ describe('checks never started on a behind head (#1086)', () => {
     expect(item(h)).toMatchObject({ state: 'done', reason: 'merged' });
     expect(h.forge.state.merges).toEqual([expect.objectContaining({ sha: updated })]);
     // The approval was carried, not reviewed again: no review drop, and it is posted on the new head.
-    expect(listDrops(h.db, { workItemId: 1, limit: 100 }).map((d) => d.role)).toEqual([
-      'implement',
-      'review',
-    ]);
+    // Sorted: both drops share a created_at on the fake clock, so the list order is not fixed.
+    expect(
+      listDrops(h.db, { workItemId: 1, limit: 100 })
+        .map((d) => d.role)
+        .sort(),
+    ).toEqual(['implement', 'review']);
     expect(verdictsForHead(h.db, 1, updated)).toMatchObject([{ decision: 'approve' }]);
     expect(count(h, 'createReview')).toBe(2);
     expect(restarts(h)).toBe(1);
