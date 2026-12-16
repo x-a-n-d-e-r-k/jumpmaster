@@ -1193,6 +1193,54 @@ describe('a lost drop gives its attempt back (#1085)', () => {
     expect(lostCount()).toBe(1);
   });
 
+  test('a refunded lost drop salvaged and lost again is not refunded twice', () => {
+    // One heal spent before, so a second refund would show.
+    chargeBudget(db, 1, 'heal', 'fp', budgets);
+    const before = counters();
+    const id = runDrop('heal', 'lost');
+    expect(counters()).toEqual(before);
+    // Salvaged, as the salvage route leaves it, then its retention runs out.
+    const at = plus(t0, 2 * MIN);
+    updateDrop(db, id, {
+      state: 'push_pending',
+      pushKind: 'salvage',
+      pushDeadline: plus(at, 3_600_000).toISOString(),
+      resultJson: JSON.stringify({ status: 'interrupted', role: 'heal', gates: [] }),
+      runningAt: at.toISOString(),
+      usageApplied: 1,
+    });
+    expect(expireLeases(db, plus(at, 3_600_001))).toBe(1);
+    expect(getDrop(db, id)?.state).toBe('lost');
+    expect(counters()).toEqual(before);
+    expect(lostCount()).toBe(1);
+  });
+
+  test('a kill-cancelled drop resets the lost streak and is not refunded again when lost', () => {
+    chargeBudget(db, 1, 'heal', 'fp', budgets);
+    runDrop('heal', 'lost');
+    expect(lostCount()).toBe(1);
+    const before = counters();
+    const id = chargedDrop('heal', plus(t0, 5 * 3_600_000));
+    engageKill(db, plus(t0, 5 * 3_600_000 + 1));
+    expect(counters()).toEqual(before);
+    expect(lostCount()).toBe(0);
+    // Salvaged after the kill, then its retention runs out.
+    const at = plus(t0, 6 * 3_600_000);
+    updateDrop(db, id, {
+      state: 'push_pending',
+      pushKind: 'salvage',
+      pushDeadline: plus(at, 3_600_000).toISOString(),
+      resultJson: JSON.stringify({ status: 'interrupted', role: 'heal', gates: [] }),
+      runningAt: at.toISOString(),
+      usageApplied: 1,
+    });
+    releaseKill(db, at);
+    expect(expireLeases(db, plus(at, 3 * 3_600_000))).toBe(1);
+    expect(getDrop(db, id)?.state).toBe('lost');
+    expect(counters()).toEqual(before);
+    expect(lostCount()).toBe(0);
+  });
+
   test('a salvaged drop ends with its charge in place once', async () => {
     setWorkItemState(db, 1, 'in_flight');
     const charge = chargeBudget(db, 1, 'resume', 'fp', budgets);

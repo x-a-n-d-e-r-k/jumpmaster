@@ -4,6 +4,7 @@ import {
   applyPendingRulings,
   listBriefings,
   raiseBriefing,
+  refuteVerdicts,
   ruleBriefing,
   syncParkBriefings,
   whyBasis,
@@ -53,6 +54,7 @@ import {
   type CrewInputJson,
   crewDropsToday,
   enqueueCrew,
+  MAX_LOST_REFUTE_REFUNDS,
   nextCrewWork,
   requestCrewCycle,
   reviewDisagreement,
@@ -319,6 +321,17 @@ describe('enqueueCrew', () => {
       expect(leaseNextDrop(w.db, 'stick', at, 'open')?.dropId).toBe(third);
       expect(getCrewIssue(w.db, issue)?.refuteCount).toBe(1);
       expect(exhaustedBriefings()).toEqual([]);
+    });
+
+    test('lost refutes of one text are given back at most MAX_LOST_REFUTE_REFUNDS times', async () => {
+      insertStick(w.db, { id: 'stick', name: 'stick', tokenHash: 'h', slots: 1 });
+      const issue = stagedIssue();
+      for (let i = 0; i < MAX_LOST_REFUTE_REFUNDS; i++) {
+        await lostRefute(plus(t0, i * 5 * MIN));
+        expect(getCrewIssue(w.db, issue)?.refuteCount).toBe(0);
+      }
+      await lostRefute(plus(t0, MAX_LOST_REFUTE_REFUNDS * 5 * MIN));
+      expect(getCrewIssue(w.db, issue)?.refuteCount).toBe(1);
     });
 
     test("the issue's text changed before its refute was lost: the new text's count stays", async () => {
@@ -1241,6 +1254,32 @@ describe('arbitration of crew issues out of refutes (#382)', () => {
     }
     expect(arbitrateDrops()).toEqual([]);
     expect(arbitrations()).toEqual([]);
+  });
+
+  test('lost refutes whose count was given back take no place in the verdict window (#1085)', async () => {
+    const zone = zone3();
+    const issue = exhausted();
+    // Two newer refutes lost and given back: not attempts, so not in the window.
+    for (const id of ['lost-1', 'lost-2']) {
+      insertDrop(
+        w.db,
+        {
+          id,
+          dropZoneId: 'main',
+          workItemId: null,
+          role: 'refute',
+          state: 'lost',
+          inputJson: JSON.stringify({ work: { role: 'refute', crewIssueId: issue }, input: '' }),
+        },
+        plus(t0, -MIN),
+      );
+      w.db.prepare('UPDATE drops SET lost_refund = 1 WHERE id = ?').run(id);
+    }
+    const c = getCrewIssue(w.db, issue);
+    if (!c) throw new Error('no issue');
+    expect(refuteVerdicts(w.db, c).flatMap((v) => v.findings)).toEqual(['fix 0', 'fix 1', 'fix 2']);
+    expect(nextCrewWork(w.db, zone, t0, true)).toMatchObject({ role: 'arbitrate' });
+    expect(exhaustedBriefings()).toEqual([]);
   });
 
   test('refute drops that all died leave no verdict: no arbitration, the briefing as today', async () => {

@@ -596,7 +596,7 @@ export function updateDrop(db: Db, id: string, patch: DropPatch): void {
 const ENDED_NOT_LOST: ReadonlySet<string> = new Set(['succeeded', 'failed', 'cancelled']);
 
 /** A drop of the item ended other than lost: the run of lost ones (`lost` attempts) is over. */
-function clearLostStreak(db: Db, dropId: string): void {
+export function clearLostStreak(db: Db, dropId: string): void {
   db.prepare(
     `DELETE FROM attempts WHERE key = 'lost'
        AND work_item_id = (SELECT work_item_id FROM drops WHERE id = ?)`,

@@ -12,6 +12,7 @@ import type { Db } from './db/open.js';
 import {
   ACTIVE_STATES_SQL,
   appendEvents,
+  clearLostStreak,
   type Drop,
   getDrop,
   getUsageState,
@@ -27,7 +28,7 @@ import {
   updateDrop,
 } from './db/repo.js';
 import { egressFor } from './egress-for.js';
-import { refundCharge, refundLost } from './flow/budgets.js';
+import { KILL_REFUNDED, markLostRefund, refundCharge, refundLost } from './flow/budgets.js';
 import { forgeKind } from './forge/kind.js';
 import { CEILING_MISSING, CEILING_MODE } from './missing-words.js';
 import {
@@ -330,8 +331,14 @@ export function engageKill(db: Db, now: Date): { cancelled: number } {
       .all(iso(now)) as { id: string; itemId: number | null; chargedKey: string | null }[];
     const probe = getUsageState(db).probeDropId;
     for (const d of active) {
-      // Only item drops are charged against a work item's budget.
-      if (d.itemId !== null) refundCharge(db, d.itemId, d.chargedKey);
+      // Only item drops are charged against a work item's budget. Its charge is given back here,
+      // so a later salvage that goes lost does not give it back again (`refundLost`); and the
+      // drop ended other than lost, so the item's run of lost drops is over.
+      if (d.itemId !== null) {
+        refundCharge(db, d.itemId, d.chargedKey);
+        markLostRefund(db, d.id, KILL_REFUNDED);
+        clearLostStreak(db, d.id);
+      }
       if (d.id === probe) setUsageState(db, { probeDropId: null }, now);
     }
     return { cancelled: active.length };

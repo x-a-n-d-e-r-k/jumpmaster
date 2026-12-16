@@ -140,7 +140,14 @@ const lostRow = (db: Db, dropId: string): LostRow | undefined =>
     )
     .get(dropId) as LostRow | undefined;
 
-export const markLostRefund = (db: Db, dropId: string, value: 1 | 2): void => {
+/** `drops.lost_refund` of a drop whose charge the kill switch gave back (`engageKill`). */
+export const KILL_REFUNDED = 3;
+
+export const markLostRefund = (
+  db: Db,
+  dropId: string,
+  value: 1 | 2 | typeof KILL_REFUNDED,
+): void => {
   db.prepare('UPDATE drops SET lost_refund = ? WHERE id = ?').run(value, dropId);
 };
 
@@ -162,13 +169,17 @@ export function refundLost(db: Db, dropId: string): boolean {
 
 /**
  * A lost drop that was refunded and is now salvaged: its result is applied, so its charge is put
- * back (+1 on each key), and it costs what any run costs. Call in the transaction applying it.
+ * back (+1 on each key), and it costs what any run costs. Atomic on its own.
  */
 export function rechargeSalvaged(db: Db, dropId: string): void {
-  const d = lostRow(db, dropId);
-  if (!d || d.lostRefund !== 1) return;
-  if (d.itemId !== null && d.chargedKey) {
-    for (const key of d.chargedKey.split(',') as AttemptKey[]) bump(db, d.itemId, key);
-  }
-  markLostRefund(db, dropId, 2);
+  // Its own transaction (nested as a savepoint when called in one), so the bumps and the mark
+  // commit together and a retry never charges twice.
+  db.transaction(() => {
+    const d = lostRow(db, dropId);
+    if (!d || d.lostRefund !== 1) return;
+    if (d.itemId !== null && d.chargedKey) {
+      for (const key of d.chargedKey.split(',') as AttemptKey[]) bump(db, d.itemId, key);
+    }
+    markLostRefund(db, dropId, 2);
+  })();
 }

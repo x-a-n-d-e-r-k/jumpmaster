@@ -2067,7 +2067,8 @@ CREATE TABLE check_restarts (
 
 /**
  * v79 (#1085): a lost drop gives its attempt back once. `lost_refund` is 0 until then, 1 once its
- * charge (or a refute's count) was given back, and 2 once a salvage put the charge back.
+ * charge (or a refute's count) was given back, 2 once a salvage put the charge back, and 3 when
+ * the kill switch gave the charge back on cancel.
  */
 const V79_SQL = `
 ALTER TABLE drops ADD COLUMN lost_refund INTEGER NOT NULL DEFAULT 0;

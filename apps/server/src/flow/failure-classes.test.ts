@@ -24,6 +24,7 @@ import { usageCfg } from '../test/fixtures.js';
 import { type Harness, harness, toApproved, toPrOpen } from '../test/flowHarness.js';
 import { workItem } from '../test/helpers.js';
 import { dispatchGate } from '../usage.js';
+import { MAX_LOST_REFUNDS } from './budgets.js';
 import { HOLD_REASON, OVERRIDE_HINT } from './decide.js';
 
 const gateOk: GateResult = {
@@ -318,6 +319,27 @@ describe('lost drops give their attempt back (#1085)', () => {
     await h.reconcile();
     expect(item(h)).toMatchObject({ state: 'done', reason: 'merged' });
     expect(h.forge.state.merges).toHaveLength(1);
+  });
+
+  test('after MAX_LOST_REFUNDS lost reviews in a row, further ones are charged and the item parks', async () => {
+    const h = await harness();
+    const sha = '7368613100000000000000000000000000000000';
+    await toPrOpen(h, sha);
+    let lost = 0;
+    while (item(h).state === 'pr_open' && lost < 20) {
+      await h.reconcile();
+      if (item(h).state !== 'pr_open') break;
+      expect(h.queuedRoles()).toEqual(['review']);
+      await h.lease();
+      h.at(2);
+      expect(expireLeases(h.db, h.now(), usageCfg, () => 0)).toBe(1);
+      lost++;
+      await h.reconcile();
+    }
+    expect(item(h)).toMatchObject({ state: 'parked', reason: 'budget exhausted: review' });
+    // The first five were given back; the review limit was spent by the ones after.
+    expect(lost).toBeGreaterThan(MAX_LOST_REFUNDS);
+    expect(getAttempts(h.db, item(h).id, 'lost').count).toBe(MAX_LOST_REFUNDS);
   });
 });
 
