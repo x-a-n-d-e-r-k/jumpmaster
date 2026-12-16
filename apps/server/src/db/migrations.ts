@@ -2065,6 +2065,15 @@ CREATE TABLE check_restarts (
 );
 `;
 
+/**
+ * v79 (#1085): a lost drop gives its attempt back once. `lost_refund` is 0 until then, 1 once its
+ * charge (or a refute's count) was given back, 2 once a salvage put the charge back, and 3 when
+ * the kill switch gave the charge back on cancel.
+ */
+const V79_SQL = `
+ALTER TABLE drops ADD COLUMN lost_refund INTEGER NOT NULL DEFAULT 0;
+`;
+
 export const MIGRATIONS: Migration[] = [
   { version: 1, sql: M0_SCHEMA_SQL },
   { version: 2, sql: V2_SQL },
@@ -2144,6 +2153,7 @@ export const MIGRATIONS: Migration[] = [
   { version: 76, sql: V76_SQL, foreignKeysOff: true },
   { version: 77, sql: V77_SQL },
   { version: 78, sql: V78_SQL },
+  { version: 79, sql: V79_SQL },
 ];
 
 /**

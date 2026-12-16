@@ -1377,7 +1377,8 @@ export type RefuteVerdictLine = { id: string; at: string; decision: string; find
 /**
  * The stored verdicts of the issue's current refute attempts, oldest first: the latest
  * `refuteCount` refute drops that returned a decision. A drop that died without one is not a
- * verdict.
+ * verdict. A lost refute whose count was given back (`lost_refund = 1`) is not one of the
+ * attempts, so it takes no place in the window.
  */
 export function refuteVerdicts(db: Db, issue: CrewIssue): RefuteVerdictLine[] {
   const rows = db
@@ -1385,6 +1386,7 @@ export function refuteVerdicts(db: Db, issue: CrewIssue): RefuteVerdictLine[] {
       `SELECT id, created_at AS createdAt, finished_at AS finishedAt, result_json AS resultJson
          FROM drops WHERE drop_zone_id = ? AND role = 'refute'
            AND json_extract(input_json, '$.work.crewIssueId') = ?
+           AND lost_refund <> 1
          ORDER BY created_at DESC, rowid DESC LIMIT ?`,
     )
     .all(issue.zoneId, issue.id, Math.max(issue.refuteCount, 1)) as {
