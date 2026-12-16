@@ -478,11 +478,34 @@ function restartDue(s: Snapshot): boolean {
   return (
     s.canRestartChecks === true &&
     !s.checkRestart &&
-    s.requiredChecks.length > 0 &&
-    s.requiredChecks.every((n) => !s.checks.names.includes(n)) &&
+    allRequiredMissing(s) &&
     s.now.getTime() - Date.parse(s.headFirstSeenAt) > CHECKS_MISSING_MS
   );
 }
+
+/**
+ * Step 25¾ (#1086): every required check is still absent, and the head is behind its base. GitHub
+ * runs no `pull_request` workflow on a PR that conflicts with its base, so a restart starts
+ * nothing; merging the base in starts the checks on the new head, or records the conflict that a
+ * resolve drop then fixes. Due `CHECKS_MISSING_MS` after this head's reopen, or, on a forge with
+ * no restart or once the restart gave up, twice that after the head was first seen.
+ */
+function missingChecksSyncDue(s: Snapshot, compare: CompareFacts): boolean {
+  if (compare.behindBy <= 0 || !allRequiredMissing(s)) return false;
+  const now = s.now.getTime();
+  const restart = s.checkRestart;
+  if (restart?.state === 'reopened' && restart.reopenedAt !== null) {
+    return now - Date.parse(restart.reopenedAt) > CHECKS_MISSING_MS;
+  }
+  if (s.canRestartChecks !== true || restart?.state === 'gave_up') {
+    return now - Date.parse(s.headFirstSeenAt) > 2 * CHECKS_MISSING_MS;
+  }
+  return false;
+}
+
+/** The zone requires checks, and none of them is on the head in any state. */
+const allRequiredMissing = (s: Snapshot): boolean =>
+  s.requiredChecks.length > 0 && s.requiredChecks.every((n) => !s.checks.names.includes(n));
 
 /** The PR lifecycle state machine: first matching rule wins. Pure; reads no clock but `s.now`. */
 export function decide(s: Snapshot): Action {
@@ -656,6 +679,10 @@ export function decide(s: Snapshot): Action {
   // 25½ (#1082): GitHub started none of the required checks on this head. Closing and reopening
   // the PR sends `reopened`, which starts them; once per head, and only on a forge that can.
   if (restartDue(s)) return { kind: 'restart_checks', headSha: head };
+  // 25¾ (#1086): still none after the restart on a behind head, most often a conflict with the
+  // base. Charged to the base-sync limit, in either `baseSync` mode; nothing merges, so another
+  // item's merge reservation does not hold it.
+  if (missingChecksSyncDue(s, compare)) return syncBase(s, head, compare);
   // 26: counted from the reopen when this head's checks were restarted.
   if (pastDeadline(s, ciClockStart(s.headFirstSeenAt, s.checkRestart))) {
     if (s.checks.state === 'none' && s.requiredChecks.length === 0) {

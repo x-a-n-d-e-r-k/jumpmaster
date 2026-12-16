@@ -174,10 +174,20 @@ Start from the M0 config. The zone gains these fields (defaults shown):
   healed and waits on CI on its current head as any other; an approved, green one behind the
   holder waits `waiting to merge after #<issue>`. With `always` every PR is updated as soon as it
   falls behind, as before. In either mode a head behind its base never merges.
+- One exception to `on_turn`: a behind PR on which none of the required checks has appeared is
+  brought up to date whether or not it is next to merge, because GitHub runs no `pull_request`
+  workflow on a PR that conflicts with its base. This happens 5 minutes after the server's
+  restart (close and reopen) of that head, or, on a forge with no restart (GitLab) or once the
+  restart gave up, 10 minutes after the head was first seen. If the base merges cleanly the new
+  head starts the checks; if not, the conflict is recorded and a resolve drop runs. It spends
+  `base_sync` like any other update (`budget exhausted: base-sync` once spent), and another
+  item's merge reservation does not hold it back. A head that is up to date, or has any required
+  check present, is never updated by this rule.
 - Set `ciRequired: false` for a repository with no CI. The ruleset then needs no
   required checks. With `ciRequired: true`, only checks the ruleset names count: an
   unrelated green check (a CLA bot, a labeler) never stands in for CI, and an item with no
-  named required check waits, then parks `no CI result`.
+  named required check waits, then parks `no CI result` (a behind one is first brought up to
+  date, as above).
 - `mergeReservationMinutes` (an integer from 0 to 240, default 30) gives the zone's oldest
   approved PR a merge reservation. A PR is a candidate while the newest verdict on its current
   head is an approve (a carried one counts) made no more than that many minutes ago; the holder
@@ -523,7 +533,7 @@ JM_GITHUB_REVIEWER_TOKEN JM_GITHUB_READ_TOKEN JM_JOIN_TOKEN JM_OPERATOR_TOKEN`.
 |---|---|
 | Server exits: `JM_GITHUB_REVIEWER_TOKEN must differ from JM_GITHUB_AUTHOR_TOKEN` | Create the reviewer PAT from the second bot account. |
 | Items park `unsafe branch protection: …` | Fix the ruleset as the reason says (section 2); the next pass un-parks them. |
-| Items park `no CI result: missing <check>` | The ruleset requires a check that never reported on the head. Check the workflow runs on pull requests. On GitHub, when none of the required checks had started 5 minutes after the head was first seen, the server already closed and reopened the pull request once to make GitHub start them, and waited a full `ciDeadlineMinutes` from the reopen. The retry label allows one more restart. |
+| Items park `no CI result: missing <check>` | The ruleset requires a check that never reported on the head. Check the workflow runs on pull requests. On GitHub, when none of the required checks had started 5 minutes after the head was first seen, the server already closed and reopened the pull request once to make GitHub start them, and waited a full `ciDeadlineMinutes` from the reopen. A head behind its base was also brought up to date (or sent to a resolve drop on a conflict) 5 minutes after the reopen, or 10 minutes after the head was first seen on a forge with no restart, so this park means the head was up to date with its base, or the update could not run (`budget exhausted: base-sync` parks instead). The retry label allows one more restart. |
 | Items park `pull request closed to restart its checks, and reopening it failed: …` | The server closed the pull request to restart its checks, and three reopens failed. Reopen it by hand (or fix the author token's Pull requests: write), then add the retry label. |
 | Items park `unsupported rule: merge_queue` (or `required_deployments`) | The server merges through the API, which a merge queue or required deployment never allows. Remove that rule from the ruleset for the agent's base branch. |
 | Items park `merge rejected: …` | GitHub refused the merge on an unchanged head, often because of an unresolved conversation or a dismissed approval. Clear the cause; the server retries the merge about an hour after the refusal, or at once if you add the retry label. |

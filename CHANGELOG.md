@@ -4,6 +4,15 @@
 
 ### Fixed
 
+- A pull request that still has none of its required checks five minutes after its checks were
+  restarted, and is behind its base, is now brought up to date instead of waiting out the CI
+  deadline. GitHub runs no workflow on a pull request that conflicts with its base, so a restart
+  starts nothing: the base merge either starts the checks on the new head (its approval carried
+  as for any base merge) or records the conflict, and a resolve drop runs, about ten minutes after
+  the pull request opened. It counts against the base-sync limit, applies under both `baseSync`
+  modes, and is not held back by another item's merge reservation. On GitLab, or once a restart
+  gave up, it applies ten minutes after the head was first seen. A head that is up to date, or
+  has any required check present, waits and parks as before (#1086).
 - A GitHub pull request whose required checks never started (GitHub created no workflow run when
   it opened) no longer just waits out the CI deadline and parks. Five minutes after its head was
   first seen with none of the required checks present, in any state, the server closes and
