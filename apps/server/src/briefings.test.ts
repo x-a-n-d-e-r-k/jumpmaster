@@ -233,6 +233,46 @@ describe('parked briefings and the crew retry (#396)', () => {
       ['Leave parked', 'none'],
     ]);
   });
+
+  test('after one crew retry the words say once; after two, 2 times, quoting the newest (#1084)', () => {
+    const { w, id, rowId } = retried('first diagnosis', 'first fix');
+    const issue = getWorkItem(w.db, id)?.issueNumber;
+    /** The item runs again, then parks again and is briefed. */
+    const parksAgain = (at: number) => {
+      setWorkItemState(w.db, id, 'in_flight', undefined, plus(t0, at * MIN));
+      syncParkBriefings(w.db, w.zone, plus(t0, at * MIN));
+      setWorkItemState(w.db, id, 'parked', 'gate test failed', plus(t0, (at + 1) * MIN));
+      syncParkBriefings(w.db, w.zone, plus(t0, (at + 1) * MIN));
+      return open(w)[0];
+    };
+    expect(claimCrewRetryApply(w.db, rowId, new Date('2026-03-04T05:06:07.000Z'))).toBe(true);
+    settleCrewRetry(w.db, rowId, 'retried');
+    const once = parksAgain(2);
+    expect(once?.decision).toBe(
+      `Issue #${issue} is parked again after the crew retried it once. Retry it, close it as done, or leave it?`,
+    );
+    expect(once?.why).toMatch(/^The crew already retried this once on 2026-03-04\. /);
+
+    const second = insertCrewRetry(w.db, {
+      zoneId: 'main',
+      itemId: id,
+      briefingId: once?.id ?? -1,
+      dropId: 'diag2',
+      diagnosis: 'second diagnosis',
+      instruction: 'second fix',
+      createdAt: plus(t0, 4 * MIN),
+    });
+    w.db.prepare(`UPDATE briefings SET state = 'withdrawn' WHERE id = ?`).run(once?.id ?? -1);
+    expect(claimCrewRetryApply(w.db, second, new Date('2026-03-05T05:06:07.000Z'))).toBe(true);
+    settleCrewRetry(w.db, second, 'retried');
+    const twice = parksAgain(5);
+    expect(twice?.decision).toBe(
+      `Issue #${issue} is parked again after the crew retried it 2 times. Retry it, close it as done, or leave it?`,
+    );
+    expect(twice?.why).toBe(
+      'The crew already retried this 2 times, most recently on 2026-03-05. Its diagnosis: second diagnosis. It told the next attempt: second fix\n\ngate test failed',
+    );
+  });
 });
 
 describe("dismissing a zone's briefings", () => {

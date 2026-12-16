@@ -14,6 +14,7 @@ import {
   getCrewRetry,
   issueArbitrationSubject,
   listCrewIssues,
+  listCrewRetries,
   setCrewIssue,
   type UnfinishedIssue,
   unfinishedList,
@@ -1220,11 +1221,22 @@ function crewRetriedWhy(db: Db, itemId: number): string | undefined {
   const full = redact(r.diagnosis, secrets);
   const diagnosis =
     full.length > MAX_CREW_RETRY_DIAGNOSIS ? `${full.slice(0, MAX_CREW_RETRY_DIAGNOSIS)}…` : full;
+  const day = r.appliedAt.slice(0, 10);
+  const n = crewRetriedCount(db, itemId);
+  const when = n > 1 ? `${n} times, most recently on ${day}` : `once on ${day}`;
   if (r.kind === 'rerun') {
-    return `The crew already re-ran ${checks} and retried this once on ${r.appliedAt.slice(0, 10)}. Its diagnosis: ${diagnosis}.`;
+    return `The crew already re-ran ${checks} and retried this ${when}. Its diagnosis: ${diagnosis}.`;
   }
-  return `The crew already retried this once on ${r.appliedAt.slice(0, 10)}. Its diagnosis: ${diagnosis}. It told the next attempt: ${redact(r.instruction, secrets)}`;
+  return `The crew already retried this ${when}. Its diagnosis: ${diagnosis}. It told the next attempt: ${redact(r.instruction, secrets)}`;
 }
+
+/** How many of the item's crew actions retried it (#1084). */
+function crewRetriedCount(db: Db, itemId: number): number {
+  return listCrewRetries(db, itemId).filter((r) => r.outcome === 'retried').length;
+}
+
+/** "once", or "N times", for a parked-again decision. */
+const timesWord = (n: number): string => (n > 1 ? `${n} times` : 'once');
 
 /** What every non-gate parked briefing asks Command. */
 const PARK_QUESTION = 'Retry it, close it as done, or leave it?';
@@ -1286,7 +1298,7 @@ function parkBriefing(db: Db, zoneId: string, item: WorkItem): NewBriefing {
   if (crewRetried !== undefined) {
     // A refused re-run did not retry the item: it is parked as it was.
     if (getCrewRetry(db, item.id)?.outcome === 'retried') {
-      decision = `Issue #${item.issueNumber} is parked again after the crew retried it once. ${PARK_QUESTION}`;
+      decision = `Issue #${item.issueNumber} is parked again after the crew retried it ${timesWord(crewRetriedCount(db, item.id))}. ${PARK_QUESTION}`;
     }
     why = `${crewRetried}\n\n${why}`;
   }

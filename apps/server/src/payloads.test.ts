@@ -1260,6 +1260,40 @@ describe("the crew's retry in the previous attempt section (#396)", () => {
     expect(prompt('d2')).not.toContain('The crew diagnosed this failure');
   });
 
+  test("with two crew actions, a resolve drop created after the second carries the second's instruction only (#1084)", () => {
+    const { db, prompt } = world();
+    const id = insertCrewRetry(db, {
+      zoneId: 'main',
+      itemId: 1,
+      briefingId: 1,
+      dropId: 'diag',
+      diagnosis: 'The resolve ran out of budget.',
+      instruction: 'Keep both keys in config.ts.',
+      createdAt: plus(t0, -MIN / 2),
+      parkReason: 'budget exhausted: resolve',
+      headSha: 'h1',
+    });
+    expect(claimCrewRetryApply(db, id, plus(t0, -MIN / 4))).toBe(true);
+    settleCrewRetry(db, id, 'retried');
+    updateDrop(db, 'd1', { state: 'succeeded' });
+    insertDrop(db, {
+      id: 'r1',
+      dropZoneId: 'main',
+      workItemId: 1,
+      role: 'resolve',
+      state: 'queued',
+      prNumber: 5,
+      headSha: 'h1',
+      createdAt: plus(t0, 5 * MIN).toISOString(),
+    });
+    const p = prompt('r1');
+    expect(p).toContain(
+      'Its diagnosis: The resolve ran out of budget.. What the next attempt must do differently: Keep both keys in config.ts.',
+    );
+    expect(p).not.toContain('Whole fake tokens in test files.');
+    expect(p).not.toContain('Build fake tokens from parts');
+  });
+
   test('a skipped crew retry, or a drop queued before the apply, carries nothing of it', () => {
     const { db, prompt } = world();
     db.prepare(`UPDATE crew_retries SET outcome = 'skipped'`).run();

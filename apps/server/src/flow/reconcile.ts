@@ -140,7 +140,9 @@ const hasLivePr = (db: Db, itemId: number): boolean => {
 const parkReason = (db: Db, itemId: number, reason: string, now: Date): void =>
   setWorkItemState(db, itemId, 'parked', reason, now);
 
-const handOpened = (n: number): string => `hand-opened PR on agent branch: #${n}`;
+/** The park reason of an item whose agent branch has a PR a person opened by hand. */
+export const HAND_OPENED_PREFIX = 'hand-opened PR on agent branch: ';
+const handOpened = (n: number): string => `${HAND_OPENED_PREFIX}#${n}`;
 
 /** Step 2: adopt open agent PRs (an author login, same repo, marker or listing) for lost items. */
 async function adopt(

@@ -26,7 +26,9 @@ import {
 } from '../db/repo.js';
 import { ranOnFable } from '../fable.js';
 import { chargeBudget, fingerprint } from '../flow/budgets.js';
-import type { Feedback } from '../flow/decide.js';
+import { DENIED_PREFIX, type Feedback, HOLD_REASON } from '../flow/decide.js';
+import { isMalformedReason } from '../flow/malformed.js';
+import { HAND_OPENED_PREFIX } from '../flow/reconcile.js';
 import { log as serverLog } from '../log.js';
 import type { ForgePair } from '../outbox.js';
 import { type CrewInputJson, promptVersions } from '../payloads.js';
@@ -65,6 +67,7 @@ import {
   insertCrewRetry,
   insertDoneClaim,
   itemArbitrationSubject,
+  listCrewRetries,
   listUnappliedCrewRetries,
   markCrewRerun,
   releaseArbitrationApply,
@@ -476,8 +479,6 @@ export async function applyArbitrations(
 const isUniqueViolation = (e: unknown): boolean =>
   e instanceof Error && 'code' in e && String(e.code).startsWith('SQLITE_CONSTRAINT');
 
-/** The park reasons of an item with an open PR the crew may act on (#420), besides heals. */
-const PR_PARK_REASONS = new Set(['budget exhausted: resolve', 'budget exhausted: base-sync']);
 /** The park of a heal that changed nothing on findings it had already seen. */
 export const HEAL_NO_CHANGES = 'heal made no changes for the same findings';
 /**
@@ -487,79 +488,116 @@ export const HEAL_NO_CHANGES = 'heal made no changes for the same findings';
  */
 export const isHealNoChanges = (reason: string): boolean =>
   reason === HEAL_NO_CHANGES || reason.startsWith(HEAL_CI_ONLY_PREFIX);
-/** The reason of a heal that failed a gate, and so did not push (`roles/heal.ts` in the trooper). */
-const HEAL_GATE_FAILED = /^gate .+ failed$/;
 /** The gate-script guard's park reason opens with this (`flow/guards.ts`, `decide`). */
 export const GATE_SCRIPT_PARK = 'gate script changed: ';
 
+/** The most crew actions (retries and reruns) one work item may have, ever (#1084). */
+export const MAX_CREW_ACTIONS = 3;
+
 /**
- * Which crew action a parked item allows: `implement` for a failed first implementation with no
- * pull request (#396); `pr` for an item with an open PR parked on a resolve or base-sync budget,
- * by a heal on CI feedback that changed nothing or stopped blocked (#420), or by a heal on any
- * feedback that failed a gate and pushed nothing (#675); `gate` for a
- * gate-script park, which the crew may only retry to remove the change.
+ * Which crew action a parked item allows: `implement` for an item with no pull request (#396),
+ * `pr` for one with an open pull request (#420), and `gate` for a gate-script park, which the
+ * crew may only retry to remove the change.
  */
 export type CrewParkKind = 'implement' | 'pr' | 'gate';
 
+/** What `commandsPark` reads of a parked item: server-recorded facts only. */
+type ParkFacts = {
+  reason: string;
+  pr: { state: string } | undefined;
+  /** The source of the item's newest heal's stored feedback, if it has a heal. */
+  healSource: string | undefined;
+};
+
 /**
- * The crew action the item allows, if any: `crew.autoRetry` on, the item parked in the zone, no
- * crew action ever recorded for it, and a park the crew may act on (`CrewParkKind`). Read from
- * server-recorded rows only, never from an agent's report. A heal park counts only when the newest
- * heal's stored feedback came from CI (a review's findings are the arbiter's, a person's are
- * theirs), or when that heal failed a gate and the PR head is still the one it started from:
- * nothing was pushed, so there is nothing to arbitrate. A human hold, a hand-opened conflict, a `no_changes` implement, credits, the heal budget
- * (a review disagreement) or any other reason allows none.
+ * Whether a park stays Command's whatever the crew recommends (#1084). Every exception is here,
+ * each with why; any other park, an unknown reason included, the crew may act on.
  */
-export function crewParkKind(db: Db, zone: DropZoneConfig, itemId: number): CrewParkKind | null {
-  return getCrewRetry(db, itemId) === undefined ? parkKind(db, zone, itemId) : null;
+function commandsPark({ reason, pr, healSource }: ParkFacts): boolean {
+  return [
+    // A person's hold: they asked for the item to wait.
+    reason === HOLD_REASON,
+    // A person's change request stands on the head: theirs to lift.
+    reason === 'human block stands',
+    // The newest heal answered a person's change request: whether it did is theirs to judge.
+    healSource === 'human',
+    // A person opened a pull request on the agent branch by hand: theirs to sort out.
+    reason.startsWith(HAND_OPENED_PREFIX),
+    // A closed (or merged) pull request: someone closed it, and a retry would open another.
+    (pr !== undefined && pr.state !== 'open') || reason === 'pr closed',
+    // A closed issue: someone closed it.
+    reason === 'issue closed',
+    // A deleted agent branch: someone deleted it.
+    reason === 'agent branch deleted',
+    // The repository's settings: only the owner can change them.
+    reason.startsWith('unsafe branch protection: '),
+    reason.startsWith(DENIED_PREFIX),
+    // A protected path is the owner's, never an agent's.
+    reason.startsWith('protected path: '),
+    // A gate tool change is the owner's to allow. A gate-script change is the `gate` kind: the
+    // crew may only retry it to take the change out (`applyDiagnose`).
+    reason.startsWith('gate tool changed: '),
+    // A heal budget spent on an automated review's findings is a review disagreement: the
+    // arbiter's to rule on, or Command's.
+    reason === HEAL_EXHAUSTED && healSource === 'review',
+  ].some(Boolean);
 }
 
-/** `crewParkKind` before the one-per-item cap, which the schema enforces when it is recorded. */
-function parkKind(db: Db, zone: DropZoneConfig, itemId: number): CrewParkKind | null {
+/**
+ * The park reasons a retry may answer with no instruction (#1084): a limit spent, a check or a
+ * post that never came, a run that broke. Nothing in the change has to differ the next time.
+ */
+export function isRoutinePark(reason: string): boolean {
+  return (
+    reason.startsWith('budget exhausted: ') ||
+    reason.startsWith('no CI result') ||
+    reason.startsWith('review post failed: ') ||
+    reason === 'rate limit: requeue refused' ||
+    isMalformedReason(reason)
+  );
+}
+
+/** A parked item the crew may act on: the action's kind, and the park and head it answers. */
+type CrewPark = { kind: CrewParkKind; reason: string; headSha: string | null };
+
+/** `crewParkKind` before the per-item caps (`crewActionRefusal`). */
+function parkOf(db: Db, zone: DropZoneConfig, itemId: number): CrewPark | null {
   if (!zone.crew.autoRetry) return null;
   const item = getWorkItem(db, itemId);
   if (!item || item.dropZoneId !== zone.id || item.state !== 'parked') return null;
   const pr = getPullRequest(db, itemId);
-  const newest = db
-    .prepare(
-      `SELECT role, state, head_sha AS headSha, result_json AS resultJson FROM drops
-       WHERE work_item_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`,
-    )
-    .get(itemId) as
-    | { role: string; state: string; headSha: string | null; resultJson: string | null }
-    | undefined;
-  if (item.prNumber === null && pr === undefined) {
-    return newest?.role === 'implement' && newest.state === 'failed' ? 'implement' : null;
-  }
-  if (pr?.state !== 'open' || !pr.headSha) return null;
   const reason = item.reason ?? '';
-  if (PR_PARK_REASONS.has(reason)) return 'pr';
-  if (reason.startsWith(GATE_SCRIPT_PARK)) return 'gate';
-  const ciHeal = lastHealFeedback(db, itemId)?.source === 'ci';
-  if (isHealNoChanges(reason)) return ciHeal ? 'pr' : null;
-  if (newest?.role !== 'heal') return null;
-  let result: { status?: unknown; reason?: unknown } = {};
-  try {
-    result = (JSON.parse(newest.resultJson ?? '{}') ?? {}) as typeof result;
-  } catch {
-    return null;
+  const healSource = lastHealFeedback(db, itemId)?.source;
+  if (commandsPark({ reason, pr, healSource })) return null;
+  const headSha = pr?.headSha ?? null;
+  if (item.prNumber === null && pr === undefined) return { kind: 'implement', reason, headSha };
+  const kind = reason.startsWith(GATE_SCRIPT_PARK) ? 'gate' : 'pr';
+  return { kind, reason, headSha };
+}
+
+/**
+ * Why the item may not have another crew action, if it may not (#1084): one is recorded and not
+ * yet applied, it had `MAX_CREW_ACTIONS` already, or an earlier one answered the same park on the
+ * same head (both null with no PR; a row from before #1084 has no park and never matches).
+ */
+function crewActionRefusal(db: Db, itemId: number, park: CrewPark): string | undefined {
+  const rows = listCrewRetries(db, itemId);
+  if (rows.some((r) => r.appliedAt === null)) return 'the item has one waiting already';
+  if (rows.length >= MAX_CREW_ACTIONS) return `the item had ${MAX_CREW_ACTIONS} already`;
+  if (rows.some((r) => r.parkReason === park.reason && r.headSha === park.headSha)) {
+    return 'an earlier one answered the same park on the same head';
   }
-  // A heal that failed a gate pushed nothing when the head is still the one it started from:
-  // a retry starts from the same head, whoever's feedback it answered (#675).
-  if (
-    newest.state === 'failed' &&
-    typeof result.reason === 'string' &&
-    HEAL_GATE_FAILED.test(result.reason) &&
-    reason === result.reason &&
-    newest.headSha !== null &&
-    newest.headSha === pr.headSha
-  ) {
-    return 'pr';
-  }
-  if (!ciHeal) return null;
-  const parkedFor = typeof result.reason === 'string' ? result.reason : 'blocked';
-  if (result.status === 'blocked' && reason === parkedFor) return 'pr';
-  return null;
+  return undefined;
+}
+
+/**
+ * The crew action the item allows, if any: `crew.autoRetry` on, the item parked in the zone, a
+ * park that is not Command's (`commandsPark`), and another action allowed (`crewActionRefusal`).
+ * Read from server-recorded rows only, never from an agent's report.
+ */
+export function crewParkKind(db: Db, zone: DropZoneConfig, itemId: number): CrewParkKind | null {
+  const park = parkOf(db, zone, itemId);
+  return park && crewActionRefusal(db, itemId, park) === undefined ? park.kind : null;
 }
 
 /** Whether the crew may act on the parked item on its own diagnosis (`crewParkKind`). */
@@ -591,17 +629,18 @@ function rerunStaleDiagnose(db: Db, work: DiagnoseWork, result: DropResult): voi
 /**
  * Records a diagnosis on the parked briefing it was asked for, beside the server's why, if that
  * briefing is still open and its why is still the one diagnosed (`basis`). The diagnosis is always
- * kept, as the record of what the crew saw. On an item the crew may act on (`crewParkKind`), it
- * also records the crew's one action, in this transaction; `applyCrewRetries` acts on it next
- * active pass (it reads the forge):
- * - a `retry` with an instruction withdraws the briefing. On a gate-change park it is taken only
- *   with `gateChange: 'remove'`: the crew never allows a gate change, only takes it out.
+ * kept, as the record of what the crew saw. On an item the crew may act on (`parkOf`), it also
+ * records a crew action, in this transaction, unless `crewActionRefusal` refuses it;
+ * `applyCrewRetries` acts on it next active pass (it reads the forge):
+ * - a `retry` withdraws the briefing. It needs an instruction unless the park is routine
+ *   (`isRoutinePark`). On a gate-change park it is taken only with `gateChange: 'remove'`: the
+ *   crew never allows a gate change, only takes it out.
  * - a `rerun_checks` on an item with an open PR (not a gate park) leaves the briefing open: it is
  *   withdrawn once the item is retried, and says why if the forge refused.
- * A second action for the item is refused by the schema, and leaves the diagnosis only. An
- * `already_done` records a `verifying` claim with the briefing's basis (#536), on any parked item:
- * nothing is written to the forge until the trail pass has verified its evidence. Returns
- * why it was discarded, if it was, or what the crew does.
+ * A refused action leaves the diagnosis only, and the briefing open. An `already_done` records a
+ * `verifying` claim with the briefing's basis (#536), on any parked item: nothing is written to
+ * the forge until the trail pass has verified its evidence. Returns why it was discarded, if it
+ * was, or what the crew does.
  */
 function applyDiagnose(
   db: Db,
@@ -636,24 +675,32 @@ function applyDiagnose(
   };
   let record: () => void;
   let note: string;
+  let park: CrewPark | null;
   if (out.recommendation === 'retry') {
     const instruction = out.instruction?.trim() ?? '';
-    if (instruction === '') return undefined;
-    const kind = parkKind(db, deps.zone, work.itemId);
-    if (kind === null) return undefined;
-    if (kind === 'gate' && out.gateChange !== 'remove') {
+    park = parkOf(db, deps.zone, work.itemId);
+    if (park === null) return undefined;
+    if (instruction === '' && !isRoutinePark(park.reason)) return undefined;
+    if (park.kind === 'gate' && out.gateChange !== 'remove') {
       return 'crew retry not recorded: a gate-change park is retried only to remove the change';
     }
+    const at = { parkReason: park.reason, headSha: park.headSha };
     record = () => {
-      insertCrewRetry(db, { ...base, instruction: out.instruction ?? instruction });
+      insertCrewRetry(db, {
+        ...base,
+        ...at,
+        instruction: instruction === '' ? '' : (out.instruction ?? ''),
+      });
       withdrawBriefing(db, deps.zone.id, `item:${work.itemId}`, now);
     };
     note = 'the crew retries the item on this diagnosis';
   } else if (out.recommendation === 'rerun_checks') {
     const checks = [...new Set((out.checks ?? []).map((c) => c.trim()).filter((c) => c !== ''))];
     if (checks.length === 0) return undefined;
-    if (parkKind(db, deps.zone, work.itemId) !== 'pr') return undefined;
-    record = () => insertCrewRetry(db, { ...base, kind: 'rerun', instruction: '', checks });
+    park = parkOf(db, deps.zone, work.itemId);
+    if (park?.kind !== 'pr') return undefined;
+    const at = { parkReason: park.reason, headSha: park.headSha };
+    record = () => insertCrewRetry(db, { ...base, ...at, kind: 'rerun', instruction: '', checks });
     note = `the crew re-runs ${checks.join(', ')} on this diagnosis`;
   } else if (out.recommendation === 'already_done') {
     const evidence = {
@@ -684,14 +731,15 @@ function applyDiagnose(
   } else {
     return undefined;
   }
-  try {
-    db.transaction(record)();
-  } catch (e) {
-    // Another result recorded the item's one crew action first: the diagnosis stands alone.
-    if (isUniqueViolation(e)) return 'crew retry not recorded: the item has one already';
-    throw e;
-  }
-  return note;
+  const checked = park;
+  // The caps are read and the row written in one transaction: of two results that race, the
+  // second finds the first's row unapplied (D3). A refused action leaves the diagnosis alone.
+  const refused = db.transaction(() => {
+    const why = crewActionRefusal(db, work.itemId, checked);
+    if (why === undefined) record();
+    return why;
+  })();
+  return refused === undefined ? note : `crew action not recorded: ${refused}`;
 }
 
 /** The forge's refusal of a re-run, in plain words for the briefing (never its raw answer). */

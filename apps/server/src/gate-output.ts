@@ -109,7 +109,11 @@ const bodyOf = (f: LastFailure): string => {
 export type CrewRetryNote = { diagnosis: string; instruction: string };
 
 const crewRetryText = (r: CrewRetryNote): string =>
-  `The crew diagnosed this failure and retried the item once. Its diagnosis: ${r.diagnosis}. What the next attempt must do differently: ${r.instruction}`;
+  `The crew diagnosed this failure and retried the item once. Its diagnosis: ${r.diagnosis}.` +
+  // A routine park's retry may carry no instruction (#1084).
+  (r.instruction.trim() === ''
+    ? ''
+    : ` What the next attempt must do differently: ${r.instruction}`);
 
 /**
  * A failure in words, redacted (the given secrets and token shapes), not yet neutralised or

@@ -2369,3 +2369,89 @@ test('v78 adds check_restarts, keeping every work item as it was (#1082)', () =>
   ).toThrow(/CHECK/);
   db.close();
 });
+
+test('v79 lets an item have several crew actions, every crew_retries row kept (#1084)', () => {
+  const f = dbAt(78, (raw) =>
+    raw.exec(`
+      INSERT INTO drop_zones VALUES ('main','o/r','main','{}');
+      INSERT INTO work_items (id, drop_zone_id, issue_number, title, body, author, issue_created_at,
+          state, reason, updated_at)
+        VALUES (1, 'main', 1, 't', 'b', 'a', 'x', 'parked', 'gate test failed', 'x'),
+               (2, 'main', 2, 't2', 'b2', 'a', 'y', 'pr_open', NULL, 'y');
+      INSERT INTO briefings (id, zone_id, kind, subject, decision, why, options_json, source,
+          state, created_at, updated_at)
+        VALUES (1, 'main', 'parked', 'item:1', 'd', 'w', '[]', 'server', 'withdrawn', 't', 't'),
+               (2, 'main', 'parked', 'item:2', 'd', 'w', '[]', 'server', 'withdrawn', 't', 't');
+      INSERT INTO crew_retries (id, zone_id, item_id, briefing_id, drop_id, diagnosis, instruction,
+          created_at, applied_at, outcome, kind, checks, rerun_at, reason)
+        VALUES (1, 'main', 1, 1, 'd1', 'diag', 'do it', 't1', 'a1', 'retried', 'retry', NULL, NULL,
+                NULL),
+               (2, 'main', 2, 2, 'd2', 'flaky', '', 't2', 'a2', 'skipped', 'rerun', '["ci"]', NULL,
+                'refused');
+    `),
+  );
+  const db = openDb(f);
+  expect(maxVersion(db)).toBe(MIGRATIONS.length);
+  expect(
+    db
+      .prepare(
+        `SELECT id, zone_id AS z, item_id AS i, briefing_id AS b, drop_id AS d, diagnosis,
+           instruction, created_at AS c, applied_at AS a, outcome, kind, checks, rerun_at AS r,
+           reason, park_reason AS p, head_sha AS h FROM crew_retries ORDER BY id`,
+      )
+      .all(),
+  ).toEqual([
+    {
+      id: 1,
+      z: 'main',
+      i: 1,
+      b: 1,
+      d: 'd1',
+      diagnosis: 'diag',
+      instruction: 'do it',
+      c: 't1',
+      a: 'a1',
+      outcome: 'retried',
+      kind: 'retry',
+      checks: null,
+      r: null,
+      reason: null,
+      p: null,
+      h: null,
+    },
+    {
+      id: 2,
+      z: 'main',
+      i: 2,
+      b: 2,
+      d: 'd2',
+      diagnosis: 'flaky',
+      instruction: '',
+      c: 't2',
+      a: 'a2',
+      outcome: 'skipped',
+      kind: 'rerun',
+      checks: '["ci"]',
+      r: null,
+      reason: 'refused',
+      p: null,
+      h: null,
+    },
+  ]);
+  db.exec(`INSERT INTO crew_retries (zone_id, item_id, briefing_id, drop_id, diagnosis, instruction,
+      created_at, park_reason, head_sha)
+    VALUES ('main', 1, 1, 'd3', 'again', 'x', 't3', 'gate test failed', NULL)`);
+  expect(db.prepare('SELECT COUNT(*) AS n FROM crew_retries WHERE item_id = 1').get()).toEqual({
+    n: 2,
+  });
+  expect(
+    db
+      .prepare(`SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'crew_retries'`)
+      .all(),
+  ).toContainEqual({ name: 'crew_retries_item' });
+  expect(() =>
+    db.exec(`INSERT INTO crew_retries (zone_id, item_id, briefing_id, drop_id, diagnosis,
+        instruction, created_at, kind) VALUES ('main', 1, 1, 'd4', 'x', 'x', 't', 'other')`),
+  ).toThrow(/CHECK/);
+  db.close();
+});

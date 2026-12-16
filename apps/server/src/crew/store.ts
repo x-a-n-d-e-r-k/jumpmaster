@@ -749,14 +749,14 @@ export function settleAudit(
 export type CrewRetryOutcome = 'retried' | 'skipped';
 
 /**
- * The crew's one action on a parked item (#396, #420): a `retry` on its own diagnosis, or a
- * `rerun` of failed checks it judged flaky, then a retry.
+ * A crew action on a parked item (#396, #420): a `retry` on its own diagnosis, or a `rerun` of
+ * failed checks it judged flaky, then a retry.
  */
 export type CrewActionKind = 'retry' | 'rerun';
 
 /**
- * The crew's one action on a parked work item on its own diagnosis (#396, #420): recorded with the
- * diagnose result, applied by the next active pass.
+ * A crew action on a parked work item on its own diagnosis (#396, #420; up to `MAX_CREW_ACTIONS`
+ * per item, #1084): recorded with the diagnose result, applied by the next active pass.
  */
 export type CrewRetry = {
   id: number;
@@ -778,16 +778,27 @@ export type CrewRetry = {
   outcome: CrewRetryOutcome | null;
   /** Why a skipped action did nothing, in plain words. */
   reason: string | null;
+  /** The item's park reason when the action was recorded; null on a row from before #1084. */
+  parkReason: string | null;
+  /** The item's PR head when the action was recorded; null with no PR, or before #1084. */
+  headSha: string | null;
 };
 
 export type NewCrewRetry = Pick<
   CrewRetry,
   'zoneId' | 'itemId' | 'briefingId' | 'dropId' | 'diagnosis' | 'instruction'
-> & { createdAt: Date; kind?: CrewActionKind; checks?: string[] };
+> & {
+  createdAt: Date;
+  kind?: CrewActionKind;
+  checks?: string[];
+  parkReason?: string | null;
+  headSha?: string | null;
+};
 
 const RETRY_COLS = `id, zone_id AS zoneId, item_id AS itemId, briefing_id AS briefingId,
   drop_id AS dropId, kind, diagnosis, instruction, checks, created_at AS createdAt,
-  applied_at AS appliedAt, rerun_at AS rerunAt, outcome, reason`;
+  applied_at AS appliedAt, rerun_at AS rerunAt, outcome, reason, park_reason AS parkReason,
+  head_sha AS headSha`;
 
 type CrewRetryRow = Omit<CrewRetry, 'checks'> & { checks: string | null };
 
@@ -803,14 +814,15 @@ const fromRow = (r: CrewRetryRow): CrewRetry => {
 };
 
 /**
- * Records a crew action; throws a UNIQUE violation if the item has one already: one crew action
- * (retry or rerun) per work item, ever, by the schema.
+ * Records a crew action. The caps (`MAX_CREW_ACTIONS`, one unapplied, never the same try twice)
+ * are `crewActionRefusal`'s in `crew/results.ts`, checked in the same transaction.
  */
 export function insertCrewRetry(db: Db, r: NewCrewRetry): number {
   const res = db
     .prepare(
       `INSERT INTO crew_retries (zone_id, item_id, briefing_id, drop_id, kind, diagnosis,
-         instruction, checks, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         instruction, checks, created_at, park_reason, head_sha)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       r.zoneId,
@@ -822,16 +834,27 @@ export function insertCrewRetry(db: Db, r: NewCrewRetry): number {
       r.instruction,
       r.checks ? JSON.stringify(r.checks) : null,
       r.createdAt.toISOString(),
+      r.parkReason ?? null,
+      r.headSha ?? null,
     );
   return Number(res.lastInsertRowid);
 }
 
-/** The work item's crew action, if it ever had one. */
+/** The work item's newest crew action, if it ever had one. */
 export function getCrewRetry(db: Db, itemId: number): CrewRetry | undefined {
-  const r = db.prepare(`SELECT ${RETRY_COLS} FROM crew_retries WHERE item_id = ?`).get(itemId) as
-    | CrewRetryRow
-    | undefined;
+  const r = db
+    .prepare(`SELECT ${RETRY_COLS} FROM crew_retries WHERE item_id = ? ORDER BY id DESC LIMIT 1`)
+    .get(itemId) as CrewRetryRow | undefined;
   return r && fromRow(r);
+}
+
+/** Every crew action of the work item, oldest first. */
+export function listCrewRetries(db: Db, itemId: number): CrewRetry[] {
+  return (
+    db
+      .prepare(`SELECT ${RETRY_COLS} FROM crew_retries WHERE item_id = ? ORDER BY id`)
+      .all(itemId) as CrewRetryRow[]
+  ).map(fromRow);
 }
 
 /** The zone's crew actions not yet applied, oldest first. */
