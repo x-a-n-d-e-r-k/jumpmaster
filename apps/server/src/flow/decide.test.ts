@@ -1864,6 +1864,25 @@ describe('checks never started on a behind head (#1086): bring it up to date', (
     expect(decide(gaveUp(2 * CHECKS_MISSING_MS + 1))).toEqual(update);
   });
 
+  test('a reopened restart with no reopen time recorded: never a sync, however old the head', () => {
+    const unknown = restarted(0, {
+      checkRestart: { state: 'reopened', reopenedAt: null },
+      headFirstSeenAt: at(3 * CHECKS_MISSING_MS),
+    });
+    expect(decide(unknown)).toEqual({ kind: 'wait', on: 'ci' });
+  });
+
+  test('a zone that names no required check: a behind on_turn head is never synced by this rule', () => {
+    const noneRequired = restarted(0, {
+      zone: { ...onTurn, ciRequired: true },
+      requiredChecks: [],
+      canRestartChecks: false,
+      checkRestart: null,
+      headFirstSeenAt: at(2 * CHECKS_MISSING_MS + 1),
+    });
+    expect(decide(noneRequired)).toEqual({ kind: 'wait', on: 'ci' });
+  });
+
   test('a forge that can restart but has not yet: the restart comes first, never a sync', () => {
     expect(
       decide(restarted(0, { checkRestart: null, headFirstSeenAt: at(3 * CHECKS_MISSING_MS) })),
