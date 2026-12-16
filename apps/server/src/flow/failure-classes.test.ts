@@ -12,9 +12,11 @@ import {
   getUsageState,
   insertOutbox,
   insertVerdict,
+  listDrops,
   listOutbox,
   setAttempts,
   setZoneMode,
+  verdictsForHead,
 } from '../db/repo.js';
 import { expireLeases } from '../leases.js';
 import { markPendingUnknown, opKeys } from '../outbox.js';
@@ -1239,6 +1241,104 @@ describe('checks GitHub never started (#1082)', () => {
       await h.reconcile();
     }
     expect(restartCalls(h)).toEqual([]);
+  });
+});
+
+describe('checks never started on a behind head (#1086)', () => {
+  const SHA = '7368613100000000000000000000000000000000';
+  const RESOLVED = '7368613200000000000000000000000000000000';
+  /** Approved and posted under `on_turn`, behind its base, none of its required checks started. */
+  async function behindNoChecks() {
+    const h = await harness({ zone: { ciRequired: true, baseSync: 'on_turn' }, pusher: true });
+    requireCi(h);
+    h.forge.state.compares.set(`main...${SHA}`, {
+      aheadBy: 1,
+      behindBy: 1,
+      baseSha: 'b2',
+      mergeBaseSha: 'base0',
+    });
+    await toApproved(h, SHA);
+    await h.reconcile(); // posts the review; the head is too new to restart
+    expect(count(h, 'createReview')).toBe(1);
+    return h;
+  }
+  const restarts = (h: Harness) => count(h, 'closePull');
+  /** Passes a minute apart until `stop` holds or `max` passes ran; the item must never park. */
+  async function run(h: Harness, max: number, stop: () => boolean) {
+    for (let i = 0; i < max && !stop(); i++) {
+      h.at(1);
+      await h.reconcile();
+      expect(item(h).state).not.toBe('parked');
+    }
+  }
+
+  test('a conflict: one restart, one refused update, one resolve drop; the resolved head merges', async () => {
+    const h = await behindNoChecks();
+    const opened = h.now().getTime(); // the clock has not moved since the PR opened
+    h.forge.state.updateConflicts.add(1);
+    await run(h, 30, () => h.queuedRoles().includes('resolve'));
+    expect(h.queuedRoles()).toEqual(['resolve']);
+    expect(restarts(h)).toBe(1);
+    expect(h.forge.state.branchUpdates).toHaveLength(1);
+    expect(h.now().getTime() - opened).toBeLessThanOrEqual(12 * 60_000);
+    h.forge.state.updateConflicts.delete(1);
+    h.forge.state.checks.set(RESOLVED, { state: 'success', names: ['ci'] });
+    await h.finishDrop('resolve', {
+      status: 'completed',
+      headSha: RESOLVED,
+      mergeOutcome: 'clean',
+      gates: [gateOk],
+    });
+    for (let i = 0; i < 10 && item(h).state !== 'done'; i++) {
+      if (h.queuedRoles().includes('review')) await h.finishDrop('review', reviewed(approve));
+      await h.reconcile();
+      expect(item(h).state).not.toBe('parked');
+    }
+    expect(item(h)).toMatchObject({ state: 'done', reason: 'merged' });
+    expect(h.forge.state.merges).toEqual([expect.objectContaining({ sha: RESOLVED })]);
+    expect(restarts(h)).toBe(1);
+    expect(h.forge.state.branchUpdates).toHaveLength(1);
+  });
+
+  test('clean but behind: one restart, one update, no resolve; the approval is carried and it merges', async () => {
+    const h = await behindNoChecks();
+    const updated = `${SHA}+base`;
+    h.forge.state.checks.set(updated, { state: 'success', names: ['ci'] });
+    // Merging the base in leaves the PR's own change as it was: the approval carries.
+    for (const head of [SHA, updated]) {
+      h.forge.state.digests.set(`main...${head}`, { digest: 'the change', complete: true });
+    }
+    await run(h, 30, () => h.forge.state.branchUpdates.length > 0);
+    expect(restarts(h)).toBe(1);
+    expect(h.forge.state.branchUpdates).toHaveLength(1);
+    for (let i = 0; i < 10 && item(h).state !== 'done'; i++) {
+      await h.reconcile();
+      expect(item(h).state).not.toBe('parked');
+    }
+    expect(item(h)).toMatchObject({ state: 'done', reason: 'merged' });
+    expect(h.forge.state.merges).toEqual([expect.objectContaining({ sha: updated })]);
+    // The approval was carried, not reviewed again: no review drop, and it is posted on the new head.
+    expect(listDrops(h.db, { workItemId: 1, limit: 100 }).map((d) => d.role)).toEqual([
+      'implement',
+      'review',
+    ]);
+    expect(verdictsForHead(h.db, 1, updated)).toMatchObject([{ decision: 'approve' }]);
+    expect(count(h, 'createReview')).toBe(2);
+    expect(restarts(h)).toBe(1);
+    expect(h.forge.state.branchUpdates).toHaveLength(1);
+  });
+
+  test('the base-sync limit spent: parks with budget exhausted: base-sync, no update sent', async () => {
+    const h = await behindNoChecks();
+    setAttempts(h.db, 1, 'base_sync', h.zone.budgets.maxBaseSync, 'spent');
+    for (let i = 0; i < 30 && item(h).state !== 'parked'; i++) {
+      h.at(1);
+      await h.reconcile();
+    }
+    expect(item(h)).toMatchObject({ state: 'parked', reason: 'budget exhausted: base-sync' });
+    expect(restarts(h)).toBe(1);
+    expect(h.forge.state.branchUpdates).toEqual([]);
+    expect(count(h, 'updateBranch')).toBe(0);
   });
 });
 

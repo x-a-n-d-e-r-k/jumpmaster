@@ -1581,7 +1581,8 @@ describe('baseSync on_turn (#1007): a PR is brought up to date only on its turn 
   });
 
   test('E: behind, approved, CI pending: waits for CI without an update, then parks at the deadline', () => {
-    const s = ready(onTurn, { checks: pending });
+    // The required checks are running: with none of them present, #1086 brings it up to date.
+    const s = ready(onTurn, { checks: { ...pending, names: ok.names } });
     expect(decideOf(s)).toEqual({ kind: 'wait', on: 'ci' });
     expect(decideOf({ ...s, headFirstSeenAt: minutesAgo(46) })).toMatchObject({ kind: 'park' });
     expect(decideOf({ ...s, zone: always })).toEqual(update);
@@ -1780,6 +1781,93 @@ describe('restart_checks (#1082): checks GitHub never started', () => {
     expect('closePull' in GitLabForge.prototype || 'reopenPull' in GitLabForge.prototype).toBe(
       false,
     );
+  });
+});
+
+describe('checks never started on a behind head (#1086): bring it up to date', () => {
+  const at = (ms: number): string => new Date(now.getTime() - ms).toISOString();
+  const onTurn: DropZoneConfig = { ...z, baseSync: 'on_turn' };
+  const behind = cmp({ behindBy: 1, baseSha: 'b2' });
+  const update = { kind: 'update_branch', headSha: 's', baseSha: 'b2' };
+  const reopened = (ms: number) => ({ state: 'reopened' as const, reopenedAt: at(ms) });
+  /** Reviewed and posted, every required check absent, restarted `ms` ago, behind by 1. */
+  const restarted = (ms: number, over: Partial<Snapshot> = {}): Snapshot =>
+    mergeable({
+      zone: onTurn,
+      checks: none,
+      requiredChecks: ['lint', 'test'],
+      canRestartChecks: true,
+      headFirstSeenAt: at(ms + 6 * 60_000),
+      checkRestart: reopened(ms),
+      compare: behind,
+      ...over,
+    });
+
+  test('the reopen exactly CHECKS_MISSING_MS ago waits; one millisecond later the base is merged in', () => {
+    expect(decide(restarted(CHECKS_MISSING_MS))).toEqual({ kind: 'wait', on: 'ci' });
+    expect(decide(restarted(CHECKS_MISSING_MS + 1))).toEqual(update);
+  });
+
+  test('with a recorded update conflict for this head and base: a resolve drop', () => {
+    expect(decide(restarted(CHECKS_MISSING_MS + 1, { updateConflict: true }))).toEqual({
+      kind: 'enqueue',
+      role: 'resolve',
+      fingerprint: fingerprint(['s', 'b2']),
+    });
+  });
+
+  test('a head not behind its base waits, then parks at the deadline with today’s reason', () => {
+    const upToDate = { compare: cmp({ behindBy: 0, baseSha: 'b2' }) };
+    expect(decide(restarted(CHECKS_MISSING_MS + 1, upToDate))).toEqual({ kind: 'wait', on: 'ci' });
+    expect(decide(restarted(46 * 60_000, upToDate))).toEqual({
+      kind: 'park',
+      reason: 'no CI result: missing lint, test',
+    });
+  });
+
+  test('one of two required checks present and queued: never a sync', () => {
+    const checks: ChecksFacts = { state: 'pending', names: ['lint'], failed: [], queued: ['lint'] };
+    for (const ms of [CHECKS_MISSING_MS + 1, 20 * 60_000, 44 * 60_000]) {
+      expect(decide(restarted(ms, { checks }))).toEqual({ kind: 'wait', on: 'ci' });
+    }
+    expect(decide(restarted(46 * 60_000, { checks }))).toEqual({
+      kind: 'park',
+      reason: 'no CI result: missing test',
+    });
+  });
+
+  test('under on_turn and always, and with another item holding the merge reservation', () => {
+    const reserved = { mergeReservedBy: { itemId: 2, issueNumber: 8, since: minutesAgo(30) } };
+    for (const zone of [onTurn, { ...z, baseSync: 'always' as const }]) {
+      expect(decide(restarted(CHECKS_MISSING_MS + 1, { zone }))).toEqual(update);
+      expect(decide(restarted(CHECKS_MISSING_MS + 1, { zone, ...reserved }))).toEqual(update);
+    }
+    // Under on_turn it is the restart's wait, not the reservation, that holds it back.
+    expect(decide(restarted(CHECKS_MISSING_MS, reserved))).toEqual({ kind: 'wait', on: 'ci' });
+  });
+
+  test('no restart on the forge: waits up to twice CHECKS_MISSING_MS from the head, then syncs', () => {
+    const gitlab = (ms: number) =>
+      restarted(0, { canRestartChecks: false, checkRestart: null, headFirstSeenAt: at(ms) });
+    expect(decide(gitlab(CHECKS_MISSING_MS + 1))).toEqual({ kind: 'wait', on: 'ci' });
+    expect(decide(gitlab(2 * CHECKS_MISSING_MS))).toEqual({ kind: 'wait', on: 'ci' });
+    expect(decide(gitlab(2 * CHECKS_MISSING_MS + 1))).toEqual(update);
+  });
+
+  test('a restart that gave up: syncs once the head is twice CHECKS_MISSING_MS old', () => {
+    const gaveUp = (ms: number) =>
+      restarted(0, {
+        checkRestart: { state: 'gave_up', reopenedAt: null },
+        headFirstSeenAt: at(ms),
+      });
+    expect(decide(gaveUp(2 * CHECKS_MISSING_MS))).toEqual({ kind: 'wait', on: 'ci' });
+    expect(decide(gaveUp(2 * CHECKS_MISSING_MS + 1))).toEqual(update);
+  });
+
+  test('a forge that can restart but has not yet: the restart comes first, never a sync', () => {
+    expect(
+      decide(restarted(0, { checkRestart: null, headFirstSeenAt: at(3 * CHECKS_MISSING_MS) })),
+    ).toEqual({ kind: 'restart_checks', headSha: 's' });
   });
 });
 
