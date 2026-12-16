@@ -1,5 +1,5 @@
 import type { DropZoneConfig } from '../config.js';
-import type { Drop, VerdictRow, WorkItem } from '../db/repo.js';
+import type { CheckRestartState, Drop, VerdictRow, WorkItem } from '../db/repo.js';
 import {
   type ChangeDigest,
   type CheckAnnotation,
@@ -137,7 +137,27 @@ export interface Snapshot {
    * when none.
    */
   sharedFailure?: SharedFailureHold | null;
+  /**
+   * This head's check restart (#1082): its state, and when the reopen succeeded (`reopened` only).
+   * Absent or null when the head has none.
+   */
+  checkRestart?: CheckRestart | null;
+  /** The forge can close and reopen the PR (`Forge.closePull` and `reopenPull`); absent: false. */
+  canRestartChecks?: boolean;
 }
+
+/** A head's restart of its checks, as `decide` reads it (#1082). */
+export type CheckRestart = { state: CheckRestartState; reopenedAt: string | null };
+
+/**
+ * How long a head may show none of its required checks before its PR is closed and reopened to
+ * make GitHub start them (#1082): runs normally appear within seconds of a PR opening.
+ */
+export const CHECKS_MISSING_MS = 5 * 60_000;
+
+/** Why an item parks once its PR, closed to restart its checks, could not be reopened. */
+export const restartGaveUpReason = (error: string): string =>
+  `pull request closed to restart its checks, and reopening it failed: ${error}`;
 
 /** A shared CI failure holding an item's CI heal: its check, and the PRs failing it. */
 export type SharedFailureHold = { check: string; prs: number };
@@ -281,6 +301,8 @@ export type Action =
   | { kind: 'merge'; sha: string }
   /** Ask the forge to merge base `baseSha` into head `headSha` (no drop, no model). */
   | { kind: 'update_branch'; headSha: string; baseSha: string }
+  /** Close and reopen the PR so GitHub starts the checks it never started on `headSha` (#1082). */
+  | { kind: 'restart_checks'; headSha: string }
   | { kind: 'done'; reason: string }
   | { kind: 'park'; reason: string }
   | { kind: 'none' };
@@ -433,6 +455,35 @@ function readyButBehind(s: Snapshot): boolean {
   );
 }
 
+/**
+ * The CI deadline's start (#1082): the later of when the head was first seen and when its PR was
+ * reopened to restart its checks.
+ */
+export function ciClockStart(
+  headFirstSeenAt: string,
+  restart: CheckRestart | null | undefined,
+): string {
+  const reopened = restart?.state === 'reopened' ? restart.reopenedAt : null;
+  return reopened !== null && Date.parse(reopened) > Date.parse(headFirstSeenAt)
+    ? reopened
+    : headFirstSeenAt;
+}
+
+/**
+ * Step 25½ (#1082): every required check is absent from the head (none started, in any state),
+ * `CHECKS_MISSING_MS` after the head was first seen, the head has no restart yet, and the forge
+ * can close and reopen the PR.
+ */
+function restartDue(s: Snapshot): boolean {
+  return (
+    s.canRestartChecks === true &&
+    !s.checkRestart &&
+    s.requiredChecks.length > 0 &&
+    s.requiredChecks.every((n) => !s.checks.names.includes(n)) &&
+    s.now.getTime() - Date.parse(s.headFirstSeenAt) > CHECKS_MISSING_MS
+  );
+}
+
 /** The PR lifecycle state machine: first matching rule wins. Pure; reads no clock but `s.now`. */
 export function decide(s: Snapshot): Action {
   // 1: an active drop, or a lost one its stick may still salvage (`holdingDropFor`, Ruling 10).
@@ -448,6 +499,8 @@ export function decide(s: Snapshot): Action {
   const pr = s.pr;
   // 3
   if (pr.merged || s.mergeOp?.state === 'done') return { kind: 'done', reason: 'merged' };
+  // A PR Jumpmaster closed to restart its checks is not decided until it is reopened (#1082).
+  if (s.checkRestart?.state === 'closing') return { kind: 'wait', on: 'forge' };
   // 4
   if (pr.state === 'closed') return { kind: 'park', reason: 'pr closed' };
   // 5: GitHub lag, not an orphan.
@@ -600,8 +653,11 @@ export function decide(s: Snapshot): Action {
       return { kind: 'update_branch', headSha: head, baseSha: compare.baseSha };
     return { kind: 'merge', sha: head };
   }
-  // 26
-  if (pastDeadline(s, s.headFirstSeenAt)) {
+  // 25½ (#1082): GitHub started none of the required checks on this head. Closing and reopening
+  // the PR sends `reopened`, which starts them; once per head, and only on a forge that can.
+  if (restartDue(s)) return { kind: 'restart_checks', headSha: head };
+  // 26: counted from the reopen when this head's checks were restarted.
+  if (pastDeadline(s, ciClockStart(s.headFirstSeenAt, s.checkRestart))) {
     if (s.checks.state === 'none' && s.requiredChecks.length === 0) {
       return { kind: 'park', reason: 'no pipeline' };
     }

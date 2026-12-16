@@ -659,6 +659,16 @@ function forgeFor(
       if (!job) throw forgeError(404, `no job ${id}`);
       return structuredClone(job);
     },
+    closePull: async (n) => {
+      const p = mustPull(state, n);
+      if (p.merged) throw forgeError(422, 'Pull request is merged');
+      p.state = 'closed';
+    },
+    reopenPull: async (n) => {
+      const p = mustPull(state, n);
+      if (p.merged) throw forgeError(422, 'Pull request is merged');
+      p.state = 'open';
+    },
     rerunFailedChecks: async (n, headSha, names) => {
       state.reruns.push({ number: n, headSha, names: [...names], identity });
       return { runIds: names.map((_, i) => i + 1), running: false };

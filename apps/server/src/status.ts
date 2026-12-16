@@ -21,7 +21,8 @@ import {
 import type { Pages } from './doctor/actions.js';
 import { type DoctorCheck, doctorDropWait, goneSticks, liveSticks } from './doctor/checks.js';
 import { latestDoctorRun } from './doctor/run.js';
-import { isReservationReason } from './flow/decide.js';
+import { checkRestartOf } from './flow/check-restarts.js';
+import { ciClockStart, isReservationReason } from './flow/decide.js';
 import { type BudgetRow, budgetSnapshot, hhmmUtc } from './forge/github-budget.js';
 import { listGoalChanges } from './goal-change.js';
 import { missingFor, zoneRequirements } from './leases.js';
@@ -121,7 +122,13 @@ export type StatusZone = {
   /** Gate results each running drop has reported so far, by drop id. */
   gateEvents?: Record<string, number>;
   /** Open PRs and when their head was first seen (the CI deadline's anchor). */
-  prs?: { workItemId: number; number: number; headFirstSeenAt: string }[];
+  prs?: {
+    workItemId: number;
+    number: number;
+    headFirstSeenAt: string;
+    /** When the PR was reopened to restart its head's checks (#1082): the deadline counts from it. */
+    checksRestartedAt?: string;
+  }[];
   /** Why the zone's queued doctor drop has not started (doctorDropWait). */
   doctorWait?: string;
   /** Set when no live stick can run the zone's drops: what they lack (the lease route's check). */
@@ -477,7 +484,12 @@ export function statusOf(input: StatusInput, now: Date): Status {
   const ci = open[0];
   if (ci) {
     const { z, p } = ci;
-    const m = Math.floor((now.getTime() - Date.parse(p.headFirstSeenAt)) / 60_000);
+    // The CI deadline's own start: the reopen, after a restart of the head's checks (#1082).
+    const ciSince = ciClockStart(
+      p.headFirstSeenAt,
+      p.checksRestartedAt ? { state: 'reopened', reopenedAt: p.checksRestartedAt } : null,
+    );
+    const m = Math.floor((now.getTime() - Date.parse(ciSince)) / 60_000);
     const reason = reservedReason(z, p.workItemId);
     const reserved = reason !== null;
     // Every other PR waiting on a reservation is listed, so each says whose merge it waits for.
@@ -502,7 +514,7 @@ export function statusOf(input: StatusInput, now: Date): Status {
         ? 'An older approved PR is waiting on CI and holds the next merge; this one merges after it, or once that reservation lapses.'
         : 'After the deadline the item parks with the reason CI gave, or that it gave none.',
       waitingOn: 'ci',
-      since: p.headFirstSeenAt,
+      since: ciSince,
       ...(z.repo
         ? {
             action: {
@@ -893,9 +905,16 @@ export function statusInputOf(o: {
         .filter((i) => i.state === 'pr_open')
         .flatMap((i) => {
           const pr = getPullRequest(db, i.id);
-          return pr
-            ? [{ workItemId: i.id, number: pr.number, headFirstSeenAt: pr.headFirstSeenAt }]
-            : [];
+          if (!pr) return [];
+          const restartedAt = checkRestartOf(db, i.id, pr.headSha)?.reopenedAt ?? null;
+          return [
+            {
+              workItemId: i.id,
+              number: pr.number,
+              headFirstSeenAt: pr.headFirstSeenAt,
+              ...(restartedAt ? { checksRestartedAt: restartedAt } : {}),
+            },
+          ];
         });
       const doctorQueued = drops.some((d) => d.role === 'doctor' && d.state === 'queued');
       const need = zoneRequirements(zone, config);

@@ -1630,6 +1630,24 @@ describe('GitHubForge issue writes', () => {
     ]);
   });
 
+  test('closePull and reopenPull send their state and check the answer (#1082)', async () => {
+    const f = new GitHubForge('o', 'r', 'tok');
+    nock(api).patch('/repos/o/r/pulls/7', { state: 'closed' }).reply(200, { state: 'closed' });
+    await f.closePull(7);
+    nock(api).patch('/repos/o/r/pulls/7', { state: 'open' }).reply(200, { state: 'open' });
+    await f.reopenPull(7);
+    // An answer showing the other state is a failure, either way.
+    nock(api).patch('/repos/o/r/pulls/7', { state: 'closed' }).reply(200, { state: 'open' });
+    await expect(f.closePull(7)).rejects.toThrow(/#7 is open, not closed/);
+    nock(api).patch('/repos/o/r/pulls/7', { state: 'open' }).reply(200, { state: 'closed' });
+    await expect(f.reopenPull(7)).rejects.toThrow(/#7 is closed, not open/);
+    // An error status rejects.
+    nock(api).patch('/repos/o/r/pulls/7', { state: 'open' }).reply(422, { message: 'merged' });
+    await expect(f.reopenPull(7)).rejects.toThrow();
+    nock(api).patch('/repos/o/r/pulls/7', { state: 'closed' }).reply(403, { message: 'forbidden' });
+    await expect(f.closePull(7)).rejects.toThrow();
+  });
+
   test('createIssue, updateIssue and getIssue map the API', async () => {
     const f = new GitHubForge('o', 'r', 'tok');
     nock(api)

@@ -1185,6 +1185,119 @@ export function updatedBasesFrom(db: Db, itemId: number, headSha: string): strin
   return rows.map((r) => r.baseSha);
 }
 
+// ---- check restarts (#1082) --------------------------------------------------------------------
+
+/**
+ * A pull request closed and reopened to make GitHub start the checks it never started for a head:
+ * `closing` from before the close until the reopen succeeds, then `reopened`; `gave_up` after
+ * `failures` reopens failed.
+ */
+export type CheckRestartState = 'closing' | 'reopened' | 'gave_up';
+export type CheckRestartRow = {
+  workItemId: number;
+  headSha: string;
+  state: CheckRestartState;
+  failures: number;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+const CHECK_RESTART_COLS = `work_item_id AS workItemId, head_sha AS headSha, state, failures,
+  last_error AS lastError, created_at AS createdAt, updated_at AS updatedAt`;
+
+export function getCheckRestart(
+  db: Db,
+  itemId: number,
+  headSha: string,
+): CheckRestartRow | undefined {
+  return db
+    .prepare(
+      `SELECT ${CHECK_RESTART_COLS} FROM check_restarts WHERE work_item_id = ? AND head_sha = ?`,
+    )
+    .get(itemId, headSha) as CheckRestartRow | undefined;
+}
+
+/** The item's restart still `closing` (any head), if one is. */
+export function closingCheckRestart(db: Db, itemId: number): CheckRestartRow | undefined {
+  return db
+    .prepare(
+      `SELECT ${CHECK_RESTART_COLS} FROM check_restarts
+       WHERE work_item_id = ? AND state = 'closing' ORDER BY created_at LIMIT 1`,
+    )
+    .get(itemId) as CheckRestartRow | undefined;
+}
+
+/** Every `closing` restart of the zone's items, oldest first. */
+export function listClosingCheckRestarts(db: Db, zoneId: string): CheckRestartRow[] {
+  return db
+    .prepare(
+      `SELECT ${CHECK_RESTART_COLS} FROM check_restarts
+       WHERE state = 'closing' AND work_item_id IN (SELECT id FROM work_items WHERE drop_zone_id = ?)
+       ORDER BY created_at, work_item_id`,
+    )
+    .all(zoneId) as CheckRestartRow[];
+}
+
+/** Records a restart of `headSha` as `closing`; false when the head already has a row. */
+export function startCheckRestart(db: Db, itemId: number, headSha: string, now: Date): boolean {
+  const at = now.toISOString();
+  const r = db
+    .prepare(
+      `INSERT INTO check_restarts (work_item_id, head_sha, state, failures, created_at, updated_at)
+       VALUES (?, ?, 'closing', 0, ?, ?) ON CONFLICT DO NOTHING`,
+    )
+    .run(itemId, headSha, at, at);
+  return r.changes === 1;
+}
+
+export function setCheckRestartState(
+  db: Db,
+  itemId: number,
+  headSha: string,
+  state: CheckRestartState,
+  now: Date,
+): void {
+  db.prepare(
+    'UPDATE check_restarts SET state = ?, updated_at = ? WHERE work_item_id = ? AND head_sha = ?',
+  ).run(state, now.toISOString(), itemId, headSha);
+}
+
+/** Counts one failed reopen of a `closing` restart; returns the failures so far. */
+export function addCheckRestartFailure(
+  db: Db,
+  itemId: number,
+  headSha: string,
+  error: string,
+  now: Date,
+): number {
+  db.prepare(
+    `UPDATE check_restarts SET failures = failures + 1, last_error = ?, updated_at = ?
+     WHERE work_item_id = ? AND head_sha = ?`,
+  ).run(error, now.toISOString(), itemId, headSha);
+  return getCheckRestart(db, itemId, headSha)?.failures ?? 0;
+}
+
+/** Records the last error of a restart's close (a failed close is not counted). */
+export function setCheckRestartError(
+  db: Db,
+  itemId: number,
+  headSha: string,
+  error: string,
+  now: Date,
+): void {
+  db.prepare(
+    'UPDATE check_restarts SET last_error = ?, updated_at = ? WHERE work_item_id = ? AND head_sha = ?',
+  ).run(error, now.toISOString(), itemId, headSha);
+}
+
+/** A Retry allows one more restart: the item's settled rows go, a `closing` one stays. */
+export function deleteSettledCheckRestarts(db: Db, itemId: number): void {
+  db.prepare("DELETE FROM check_restarts WHERE work_item_id = ? AND state != 'closing'").run(
+    itemId,
+  );
+}
+
 /** Deletes an op's row (a failed branch update, so a later pass sends it again). */
 export function deleteOutbox(db: Db, opKey: string): void {
   db.prepare('DELETE FROM outbox WHERE op_key = ?').run(opKey);

@@ -223,6 +223,31 @@ describe('observe mode', () => {
     expect(writes(h)).toEqual([]);
   });
 
+  test('observe records would_restart_checks and closes no pull request (#1082)', async () => {
+    const h = await harness({ zone: { ciRequired: true } });
+    for (const id of ['author', 'reviewer'] as const) {
+      const r = h.forge.state.rules[id];
+      if (r.kind === 'ok') r.rules.requiredChecks = ['ci'];
+    }
+    await toPrOpen(h, '7368613100000000000000000000000000000000');
+    await h.reconcile();
+    await h.finishDrop('review', approved);
+    await h.reconcile(); // the review is posted in active mode
+    setZoneMode(h.db, h.zone.id, 'observe', h.now());
+    h.at(6);
+    const before = writes(h).length;
+    await h.reconcile();
+    await h.reconcile();
+    expect(seen(h)).toContain('would_restart_checks');
+    const restarts = [...h.forge.author.calls, ...h.forge.reviewer.calls].filter(
+      (c) => c.method === 'closePull' || c.method === 'reopenPull',
+    );
+    expect(restarts).toEqual([]);
+    expect(writes(h).length).toBe(before);
+    expect(h.forge.state.pulls.get(1)?.state).toBe('open');
+    expect(getWorkItem(h.db, 1)?.state).toBe('pr_open');
+  });
+
   test('observe makes no forge write across post, merge, park and done', async () => {
     const h = await reviewedThenObserving();
     const before = writes(h).length;

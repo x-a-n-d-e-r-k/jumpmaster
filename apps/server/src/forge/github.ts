@@ -502,6 +502,13 @@ export interface Forge {
    */
   actionsJob?(jobId: number): Promise<ActionsJobFacts>;
   /**
+   * GitHub only, writes (#1082): close or reopen pull request `number`
+   * (`PATCH …/pulls/{pull_number}` with `state`), so GitHub sends `reopened` and starts the
+   * checks it never started. Each rejects unless the answer shows the state asked for.
+   */
+  closePull?(number: number): Promise<void>;
+  reopenPull?(number: number): Promise<void>;
+  /**
    * A write (#420): re-runs the failed jobs (`POST …/actions/runs/{run_id}/rerun-failed-jobs`) of
    * each GitHub Actions workflow run on `headSha`, PR `prNumber`'s head, that has a failed job
    * named in `names`; once per run. Returns the runs it re-ran. A matching run whose `status` is not
@@ -1629,6 +1636,26 @@ export class GitHubForge implements Forge {
       );
     }
     return jobs;
+  }
+
+  async closePull(number: number): Promise<void> {
+    await this.setPullState(number, 'closed');
+  }
+
+  async reopenPull(number: number): Promise<void> {
+    await this.setPullState(number, 'open');
+  }
+
+  private async setPullState(number: number, state: 'open' | 'closed'): Promise<void> {
+    const { data } = await this.octokit.rest.pulls.update({
+      owner: this.owner,
+      repo: this.repo,
+      pull_number: number,
+      state,
+    });
+    if (data.state !== state) {
+      throw new Error(`pull request #${number} is ${String(data.state)}, not ${state}`);
+    }
   }
 
   async actionsJob(jobId: number): Promise<ActionsJobFacts> {

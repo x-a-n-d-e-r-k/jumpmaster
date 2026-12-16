@@ -2047,6 +2047,24 @@ const V77_SQL = `
 ALTER TABLE briefings ADD COLUMN issue_key TEXT;
 `;
 
+/**
+ * v78 (#1082): GitHub sometimes starts no workflow run for a new pull request. `check_restarts`
+ * records, per item and head, Jumpmaster closing and reopening the PR to start its checks:
+ * `closing` until the reopen succeeds (`reopened`), or `gave_up` after three failed reopens.
+ */
+const V78_SQL = `
+CREATE TABLE check_restarts (
+  work_item_id INTEGER NOT NULL REFERENCES work_items(id),
+  head_sha     TEXT NOT NULL,
+  state        TEXT NOT NULL CHECK (state IN ('closing','reopened','gave_up')),
+  failures     INTEGER NOT NULL DEFAULT 0,
+  last_error   TEXT,
+  created_at   TEXT NOT NULL,
+  updated_at   TEXT NOT NULL,
+  PRIMARY KEY (work_item_id, head_sha)
+);
+`;
+
 export const MIGRATIONS: Migration[] = [
   { version: 1, sql: M0_SCHEMA_SQL },
   { version: 2, sql: V2_SQL },
@@ -2125,6 +2143,7 @@ export const MIGRATIONS: Migration[] = [
   { version: 75, sql: V75_SQL },
   { version: 76, sql: V76_SQL, foreignKeysOff: true },
   { version: 77, sql: V77_SQL },
+  { version: 78, sql: V78_SQL },
 ];
 
 /**

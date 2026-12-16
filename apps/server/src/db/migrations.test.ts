@@ -2337,3 +2337,35 @@ test('v77 adds a nullable issue_key to briefings, keeping every briefing and rul
   ).toEqual([{ b: 1, note: 'n', via: 'session', l: 'Yes' }]);
   db.close();
 });
+
+test('v78 adds check_restarts, keeping every work item as it was (#1082)', () => {
+  const f = dbAt(77, (raw) =>
+    raw.exec(`
+      INSERT INTO drop_zones VALUES ('main','o/r','main','{}');
+      INSERT INTO work_items (id, drop_zone_id, issue_number, title, body, author, issue_created_at,
+          state, reason, updated_at)
+        VALUES (1, 'main', 1, 't', 'b', 'a', 'x', 'pr_open', NULL, 'x'),
+               (2, 'main', 2, 't2', 'b2', 'a', 'y', 'parked', 'no CI result: missing ci', 'y');
+    `),
+  );
+  const db = openDb(f);
+  expect(maxVersion(db)).toBe(MIGRATIONS.length);
+  expect(
+    db.prepare('SELECT id, issue_number AS n, state, reason FROM work_items ORDER BY id').all(),
+  ).toEqual([
+    { id: 1, n: 1, state: 'pr_open', reason: null },
+    { id: 2, n: 2, state: 'parked', reason: 'no CI result: missing ci' },
+  ]);
+  expect(db.prepare('SELECT * FROM check_restarts').all()).toEqual([]);
+  db.exec(`INSERT INTO check_restarts (work_item_id, head_sha, state, created_at, updated_at)
+    VALUES (1, 'h', 'closing', 't', 't')`);
+  expect(db.prepare('SELECT failures, last_error AS e FROM check_restarts').get()).toEqual({
+    failures: 0,
+    e: null,
+  });
+  expect(() =>
+    db.exec(`INSERT INTO check_restarts (work_item_id, head_sha, state, created_at, updated_at)
+      VALUES (1, 'h2', 'open', 't', 't')`),
+  ).toThrow(/CHECK/);
+  db.close();
+});

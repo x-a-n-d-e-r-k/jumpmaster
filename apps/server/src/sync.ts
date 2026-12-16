@@ -14,6 +14,7 @@ import type { Db } from './db/open.js';
 import {
   clearRequestChangesOnHead,
   deleteFailedOutbox,
+  deleteSettledCheckRestarts,
   getGateAllowance,
   getParkMark,
   getPullRequest,
@@ -30,6 +31,7 @@ import {
   upsertWorkItem,
   type WorkItem,
 } from './db/repo.js';
+import { finishCheckRestarts } from './flow/check-restarts.js';
 import { DENIED_PREFIX, decide, GATE_PARK_PREFIXES, HOLD_REASON } from './flow/decide.js';
 import {
   buildSnapshot,
@@ -153,6 +155,9 @@ export async function syncDropZone(
   now: Date,
 ): Promise<SyncResult> {
   const forge = forges.author;
+  // First, in every mode (#1082): a PR Jumpmaster closed to restart its checks is reopened before
+  // anything reads the zone's open PRs.
+  await finishCheckRestarts(db, forges, zone.id, now);
   const defaultBranch = await forge.getDefaultBranch();
   const issues = await forge.listReadyIssues(zone.readyLabel);
 
@@ -510,6 +515,8 @@ export async function retryParkedItem(
   }
   resetAttempts(db, item.id);
   deleteFailedOutbox(db, item.id);
+  // Each Retry allows one more restart of the head's checks (#1082); one half done stays.
+  deleteSettledCheckRestarts(db, item.id);
   setRetryLabelSeen(db, item.id, true);
   // A stored request-changes on the head would re-heal the same findings; the owner may have
   // waived a criterion in the issue, so the head is reviewed afresh against the new body.
