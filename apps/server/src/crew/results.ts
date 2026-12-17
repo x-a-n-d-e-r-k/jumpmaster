@@ -75,6 +75,8 @@ import {
   listCrewRetries,
   listUnappliedCrewRetries,
   markCrewRerun,
+  normTitle,
+  OPEN_STATES,
   releaseArbitrationApply,
   releaseCrewRetryApply,
   setCrewIssue,
@@ -657,6 +659,116 @@ function applyDiagnose(
   out: CrewOutput['diagnose'],
   now: Date,
 ): string | undefined {
+  let recorded = false;
+  const note = applyDiagnosis(db, deps, drop, work, out, now, () => {
+    recorded = true;
+  });
+  // Only beside a diagnosis that was recorded; whatever it comes to, the item's own course stands.
+  const cause = recorded ? fileCauseIssue(db, deps.zone, drop, work, out, now) : undefined;
+  const notes = [cause, note].filter((n) => n !== undefined);
+  return notes.length === 0 ? undefined : notes.join('; ');
+}
+
+/** The line a cause issue's body ends with (#1089); it counts toward the 12000-character limit. */
+export const foundWhileDiagnosing = (n: number, same: readonly number[]): string =>
+  `Found while diagnosing #${n}; same cause as ${same.map((x) => `#${x}`).join(', ')}.`;
+
+const CAUSE_LINE = /^Found while diagnosing #\d+; same cause as #\d+(?:, #\d+)*\.$/;
+
+/**
+ * Files a diagnosis's `causeIssue` (#1089) as a staged crew issue through `applyCrewActions`,
+ * under objective `cause:<n>` (n the parked item's issue number), so it is reviewed like any crew
+ * issue before work starts. Refused, with the reason returned for the drop's log, unless
+ * `crew.autoRetry` is on, every number it cites was in the `Recent parks in this zone` section
+ * sent with this drop, no open crew issue of the zone has its normalised title, and no open
+ * `cause:` issue names any of its numbers in its last line, the item it was found on included. A
+ * refusal never touches the diagnosis or what happens to the item. The reasons never echo the
+ * issue's text.
+ */
+function fileCauseIssue(
+  db: Db,
+  zone: DropZoneConfig,
+  drop: Drop,
+  work: DiagnoseWork,
+  out: CrewOutput['diagnose'],
+  now: Date,
+): string | undefined {
+  const cause = out.causeIssue;
+  if (!cause) return undefined;
+  const refused = (reason: string) => `cause issue refused: ${reason}`;
+  if (!zone.crew.autoRetry) return refused('crew.autoRetry is off');
+  const item = getWorkItem(db, work.itemId);
+  if (!item || item.dropZoneId !== zone.id) return refused('the item is not known');
+  const shown = new Set(work.recentParks ?? []);
+  const same = [...new Set(cause.sameCauseAs)];
+  const unseen = same.filter((x) => !shown.has(x));
+  if (unseen.length > 0) {
+    const list = unseen.map((x) => `#${x}`).join(', ');
+    return refused(`${list} ${unseen.length === 1 ? 'was' : 'were'} not in the recent parks shown`);
+  }
+  // Open: in an open crew state, or promoted with its work not done (`unfinishedObjectiveIssues`).
+  const open = `(c.state IN (${OPEN_STATES.map(() => '?').join(', ')}) OR (c.state = 'promoted'
+    AND NOT EXISTS (SELECT 1 FROM work_items w WHERE w.drop_zone_id = c.zone_id
+      AND w.issue_number = c.number AND w.state = 'done')))`;
+  const titleOpen = db
+    .prepare(
+      `SELECT 1 FROM crew_issues c WHERE c.zone_id = ? AND c.title_norm = ? AND ${open} LIMIT 1`,
+    )
+    .get(zone.id, normTitle(cause.title), ...OPEN_STATES);
+  if (titleOpen) return refused('an open crew issue has the same title');
+  const named = new Set(
+    (
+      db
+        .prepare(
+          `SELECT c.body FROM crew_issues c WHERE c.zone_id = ? AND c.objective LIKE 'cause:%'
+             AND ${open}`,
+        )
+        .all(zone.id, ...OPEN_STATES) as { body: string }[]
+    ).flatMap((r) => {
+      const m = CAUSE_LINE.exec(r.body.trimEnd().split('\n').at(-1) ?? '');
+      // Every number the line names: the item it was found on as well as its same-cause list.
+      return m ? [...m[0].matchAll(/#(\d+)/g)].map((x) => Number(x[1])) : [];
+    }),
+  );
+  const taken = same.filter((x) => named.has(x));
+  if (taken.length > 0) {
+    return refused(`an open cause issue already names ${taken.map((x) => `#${x}`).join(', ')}`);
+  }
+  const n = item.issueNumber;
+  const body = `${cause.body.trim()}\n\n${foundWhileDiagnosing(n, same)}`;
+  if (body.length > MAX_ISSUE_BODY) {
+    return refused(`the body is over ${MAX_ISSUE_BODY} characters with its line`);
+  }
+  const objective = `cause:${n}`;
+  const { count } = db
+    .prepare('SELECT COUNT(*) AS count FROM crew_issues WHERE zone_id = ? AND objective = ?')
+    .get(zone.id, objective) as { count: number };
+  const report = applyCrewActions(
+    db,
+    zone,
+    { fileIssues: [{ key: `cause-${n}-${count + 1}`, objective, title: cause.title, body }] },
+    { kind: 'drop', dropId: drop.id },
+    now,
+    { objective, allOrNothing: true },
+  );
+  if (report.refused.length > 0 || report.filed[0] === undefined) {
+    // The reasons without the key: they never echo the issue's text.
+    const reasons = report.refused.map((r) => r.slice(r.indexOf(': ') + 2));
+    return refused(reasons.join('; ') || 'nothing was filed');
+  }
+  return `cause issue filed under ${objective}`;
+}
+
+/** `applyDiagnose` but the cause issue: `onRecorded` is called once the diagnosis is recorded. */
+function applyDiagnosis(
+  db: Db,
+  deps: Pick<ResultDeps, 'zone'>,
+  drop: Drop,
+  work: DiagnoseWork,
+  out: CrewOutput['diagnose'],
+  now: Date,
+  onRecorded: () => void,
+): string | undefined {
   const row = db
     .prepare(`SELECT why FROM briefings WHERE id = ? AND state = 'open'`)
     .get(work.briefingId) as { why: string } | undefined;
@@ -672,6 +784,7 @@ function applyDiagnose(
     { diagnosis: out.diagnosis, basis, recommendation: `${out.recommendation}: ${out.detail}` },
     now,
   );
+  onRecorded();
   const base = {
     zoneId: deps.zone.id,
     itemId: work.itemId,

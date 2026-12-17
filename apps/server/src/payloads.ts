@@ -641,6 +641,11 @@ export type CrewInputJson = {
         itemId: number;
         /** `whyBasis` of the briefing's why when asked; absent on drops queued before v12. */
         basis?: string;
+        /**
+         * The issue numbers its `Recent parks in this zone` section listed (#1089): all a
+         * `causeIssue` may cite. Absent on drops queued before it: no `causeIssue` is accepted.
+         */
+        recentParks?: number[];
       }
     | {
         role: 'refute';
