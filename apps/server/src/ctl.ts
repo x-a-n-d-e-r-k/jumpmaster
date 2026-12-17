@@ -11,6 +11,8 @@ import {
   writeSync,
 } from 'node:fs';
 import { basename, join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { Writable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import { PRESETS } from '@jumpmaster/protocol';
 import { type ControlMethod, CTL_VERBS, PAGES, routeFor, SWITCHES } from './api/manifest.js';
@@ -319,6 +321,14 @@ function secretPath(name: string): string {
   return `/api/control/secrets/${encodeURIComponent(name)}`;
 }
 
+/** The mint route of `gitlab-project-token/<zone>` (issue #1105), or undefined for any other name. */
+function mintPath(name: string): string | undefined {
+  const m = /^gitlab-project-token\/([^/]+)$/.exec(name);
+  return m
+    ? `/api/control/secrets/gitlab-project-token/${encodeURIComponent(m[1] ?? '')}/mint`
+    : undefined;
+}
+
 /** Whether `ctl secrets set` sends `name` to the GitLab token route (issue #776). */
 const isGitlabPatName = (name: string) => /^gitlab-pat\/[^/]+\/[^/]+$/.test(name);
 
@@ -348,6 +358,8 @@ function secretsRequest(args: string[]): Raw | null {
   if (verb === 'copy-to-vault' && rest.length === 0)
     return { path: `${at}/copy-to-vault`, body: {} };
   if (verb === 'set') return { path: secretSetPath(name), method: 'PUT' };
+  const mint = verb === 'mint' && rest.length === 0 ? mintPath(name) : undefined;
+  if (mint) return { path: mint, method: 'POST' };
   return null;
 }
 
@@ -1275,6 +1287,7 @@ async function runSecrets(
   if (verb === 'test' && rest.length === 0)
     return show(await call('POST', secretTestPath(name), {}));
   if (verb === 'remove' && rest.length === 0) return show(await call('DELETE', secretPath(name)));
+  if (verb === 'mint') return runMint(name, rest, call, show, err, readStdin);
   if (verb !== 'set') return usage();
   let file: string | undefined;
   let created: string | undefined;
@@ -1315,6 +1328,35 @@ async function runSecrets(
 }
 
 /**
+ * `ctl secrets mint gitlab-project-token/<zone>` (issue #1105): the bootstrap token from stdin (a
+ * hidden prompt on a terminal), never from argv. The answer names roles, fingerprints and token
+ * ids only, never a token.
+ */
+async function runMint(
+  name: string,
+  rest: string[],
+  call: Call,
+  show: (res: Response) => Promise<number>,
+  err: (line: string) => void,
+  readStdin: () => Promise<string>,
+): Promise<number> {
+  const path = mintPath(name);
+  if (!path || rest.length > 0) {
+    err(
+      `ctl secrets mint takes gitlab-project-token/<zone> only, and the bootstrap token from stdin, never from argv. ${SECRETS_USAGE}`,
+    );
+    return 2;
+  }
+  if (process.stdin.isTTY) err('Paste the bootstrap token (it is not shown), then press Enter:');
+  const bootstrap = (await readStdin()).split('\n')[0]?.replace(/\r$/, '') ?? '';
+  if (!bootstrap) {
+    err(`ctl secrets mint reads the bootstrap token from stdin. ${SECRETS_USAGE}`);
+    return 2;
+  }
+  return show(await call('POST', path, { bootstrap }));
+}
+
+/**
  * The generated files of the fails (a ruleset, CODEOWNERS) written into `dir`, each by its base
  * name only, so a name can never place a file elsewhere. They hold no secret (the doctor redacts
  * them before they are stored).
@@ -1338,8 +1380,12 @@ function writeArtifacts(
   return written;
 }
 
-/** The first line of stdin, without its line ending (`ctl passphrase set`). */
+/**
+ * The first line of stdin, without its line ending (`ctl passphrase set`, `ctl secrets set` and
+ * `mint`). On a terminal the typing is not echoed.
+ */
 async function readStdinLine(): Promise<string> {
+  if (process.stdin.isTTY) return readHiddenLine();
   const chunks: Buffer[] = [];
   for await (const chunk of process.stdin) {
     const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
@@ -1347,6 +1393,21 @@ async function readStdinLine(): Promise<string> {
     if (b.includes(10)) break;
   }
   return Buffer.concat(chunks).toString('utf8');
+}
+
+/** One line typed at the terminal, echoed nowhere; empty on Ctrl-C or Ctrl-D. */
+function readHiddenLine(): Promise<string> {
+  const muted = new Writable({ write: (_chunk, _enc, cb) => cb() });
+  const rl = createInterface({ input: process.stdin, output: muted, terminal: true });
+  return new Promise((resolve) => {
+    let line = '';
+    rl.once('line', (l) => {
+      line = l;
+      rl.close();
+    });
+    rl.once('SIGINT', () => rl.close());
+    rl.once('close', () => resolve(line));
+  });
 }
 
 /** The operator token from the environment or its file; null (said on `err`) when absent. */
