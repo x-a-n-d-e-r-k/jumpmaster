@@ -409,6 +409,9 @@ export const triageBodySha = (body: string): string =>
  */
 export const TRIAGE_WITHDRAWN = 'withdrawn';
 
+/** The next `recorded_seq` (#1098): above every request's, so the last text recorded holds the highest. */
+const NEXT_RECORDED_SEQ = 'SELECT COALESCE(MAX(recorded_seq), 0) + 1 FROM triage_requests';
+
 /**
  * Records a request for an issue's current text, once per body (`UNIQUE(zone, number, sha)`):
  * the same body again records nothing, unless its request was withdrawn untouched, which is
@@ -449,7 +452,7 @@ export function recordTriageRequest(
       // The same text, never triaged: the withdrawn row is sent again with the issue's current facts.
       db.prepare(
         `UPDATE triage_requests SET state = 'open', reason = NULL, title = ?, author = ?,
-           gate_reasons = ?, updated_at = ? WHERE id = ?`,
+           gate_reasons = ?, updated_at = ?, recorded_seq = (${NEXT_RECORDED_SEQ}) WHERE id = ?`,
       ).run(
         issue.title,
         issue.author,
@@ -462,7 +465,8 @@ export function recordTriageRequest(
     const r = db
       .prepare(
         `INSERT INTO triage_requests (zone_id, issue_number, title, body, body_sha, author, state,
-           gate_reasons, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)`,
+           gate_reasons, created_at, updated_at, recorded_seq)
+           VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, (${NEXT_RECORDED_SEQ}))`,
       )
       .run(
         zoneId,
@@ -490,7 +494,10 @@ export function getTriageRequest(db: Db, id: number): TriageRequest | undefined 
  * Command's `Try again` on a failed triage request's briefing (#1087): the request is `open`
  * again with its attempts, failed runs and extra attempt reset, its last refusal kept for the next
  * attempt's input, and its briefing kept, so the ruling's note reaches that input. Only a `failed`
- * request whose issue has no newer text, so a ruling applied twice opens it once. True when opened.
+ * request whose issue has no newer text, so a ruling applied twice opens it once. "Newer text" is
+ * another request for the same zone and issue recorded after it: one with a higher `recorded_seq`,
+ * which a new request takes and a withdrawn request reopened for the issue's text takes again, so
+ * an older row reopened for the current text counts as newer whatever its id. True when opened.
  */
 export function reopenFailedTriage(db: Db, briefingId: number, now: Date): boolean {
   const r = db
@@ -499,7 +506,8 @@ export function reopenFailedTriage(db: Db, briefingId: number, now: Date): boole
          extra_attempt = 0, retry_at = NULL, drop_id = NULL, updated_at = ?
        WHERE briefing_id = ? AND state = 'failed'
          AND NOT EXISTS (SELECT 1 FROM triage_requests n WHERE n.zone_id = triage_requests.zone_id
-           AND n.issue_number = triage_requests.issue_number AND n.id > triage_requests.id)`,
+           AND n.issue_number = triage_requests.issue_number AND n.id <> triage_requests.id
+           AND n.recorded_seq > triage_requests.recorded_seq)`,
     )
     .run(now.toISOString(), briefingId);
   return r.changes > 0;

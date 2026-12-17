@@ -2567,3 +2567,30 @@ test('v82 adds item_waits, every item and briefing left as it was (#1088)', () =
   expect(() => insert('bogus')).toThrow(/CHECK/);
   db.close();
 });
+
+test('v83 keeps every triage request, each recorded in the order of its id (#1098)', () => {
+  const f = dbAt(82, (raw) =>
+    raw.exec(
+      `INSERT INTO triage_requests (id, zone_id, issue_number, title, body, body_sha, author, state,
+         outcome, reason, attempts, briefing_id, created_at, updated_at)
+       VALUES (1, 'main', 179, 't', 'a', 'sa', 'x', 'done', NULL, 'withdrawn', 0, NULL, 'c', 'u'),
+              (2, 'main', 179, 't', 'b', 'sb', 'x', 'failed', NULL, 'failed', 3, 7, 'c', 'u'),
+              (5, 'main', 180, 't2', 'c', 'sc', 'y', 'open', NULL, NULL, 1, NULL, 'c', 'u')`,
+    ),
+  );
+  const db = openDb(f);
+  expect(maxVersion(db)).toBe(MIGRATIONS.length);
+  expect(
+    db
+      .prepare(
+        `SELECT id, issue_number AS n, body, state, reason, attempts, briefing_id AS b,
+           recorded_seq AS seq FROM triage_requests ORDER BY id`,
+      )
+      .all(),
+  ).toEqual([
+    { id: 1, n: 179, body: 'a', state: 'done', reason: 'withdrawn', attempts: 0, b: null, seq: 1 },
+    { id: 2, n: 179, body: 'b', state: 'failed', reason: 'failed', attempts: 3, b: 7, seq: 2 },
+    { id: 5, n: 180, body: 'c', state: 'open', reason: null, attempts: 1, b: null, seq: 5 },
+  ]);
+  db.close();
+});
