@@ -5,7 +5,9 @@ import {
   appEntryViews,
   DELETE_OLD_KEY,
   type GitlabPatView,
+  type GitlabProjectTokenView,
   gitlabPatViews,
+  gitlabProjectTokenViews,
 } from '../api/secrets.js';
 import { withCsrf } from '../auth/guard.js';
 import type { BootOrigin } from '../config/boot.js';
@@ -341,6 +343,47 @@ function gitlabPatsSection(store: ConfigStore): string {
 }
 
 /**
+ * One `gitlab-project-token/<zone>/<role>` entry's row (#1113): its name, zone, role, state,
+ * fingerprint, set date, expiry and whether it is the role's token now. Never its value.
+ */
+function gitlabProjectTokenRow(v: GitlabProjectTokenView): string {
+  const zone = escapeHtml(v.zone);
+  const role = escapeHtml(v.role);
+  const state = v.undecryptable ? "can't be decrypted" : v.set ? 'set' : 'not set';
+  return `<tr data-gitlab-project-token="${zone}/${role}"><td><code>${escapeHtml(v.name)}</code></td><td data-col="zone">${zone}</td><td data-col="role">${role}</td><td data-col="set">${escapeHtml(state)}</td><td data-col="fingerprint">${v.fingerprint ? `<code>${escapeHtml(v.fingerprint)}</code>` : '-'}</td><td data-col="set-at">${day(v.setAt)}</td><td data-col="expires">${day(v.expiresAt)}</td><td data-col="in-use">${v.inUse ? 'in use' : '-'}</td></tr>`;
+}
+
+/**
+ * A GitLab zone's one Mint form (#1113): the bootstrap token in a password field, sent once by the
+ * page script to the zone's mint route and never kept. The zone's outcome shows beside the button.
+ */
+function gitlabMintForm(zoneId: string): string {
+  const zone = escapeHtml(zoneId);
+  return `<form class="gitlab-mint" data-zone="${zone}"><p>Mint from a bootstrap token: a personal access token with the <code>api</code> scope and the Maintainer or Owner role on the project, that expires within a day. Jumpmaster uses it once to mint the project access tokens and forgets it: it is never stored.</p><input type="password" name="bootstrap" autocomplete="off" spellcheck="false" aria-label="Bootstrap token for ${zone}"> <button>Mint</button> <span class="gitlab-mint-out" role="status"></span></form>`;
+}
+
+/**
+ * Each GitLab zone's project access tokens (#1113, spec §9), from `gitlabProjectTokenViews`, with
+ * one Mint form per zone. Nothing at all when no zone is on GitLab.
+ */
+function gitlabProjectTokensSection(store: ConfigStore): string {
+  const views = gitlabProjectTokenViews(store);
+  if (views.length === 0) return '';
+  const zones = [...new Set(views.map((v) => v.zone))];
+  const blocks = zones
+    .map(
+      (zone) =>
+        `<h4>Project <code>${escapeHtml(zone)}</code></h4><table><tr><th>Entry</th><th>Project</th><th>Role</th><th>State</th><th>Fingerprint</th><th>Set</th><th>Expires</th><th>Use</th></tr>${views
+          .filter((v) => v.zone === zone)
+          .map(gitlabProjectTokenRow)
+          .join('')}</table>${gitlabMintForm(zone)}`,
+    )
+    .join('');
+  return `
+<section id="gitlab-project-tokens"><h3>GitLab project access tokens</h3><p>Project access tokens the server mints for each GitLab project's bots and rotates itself before they expire: the author, and the reviewer for two bots. When one is set it is the role's token in use, ahead of the role's <code>gitlab-pat</code> token. <code>jumpmaster ctl secrets mint gitlab-project-token/&lt;zone&gt;</code> mints them from a terminal.</p>${blocks}</section>`;
+}
+
+/**
  * The tab's script. `jmReplaceCredential`, `jmTestCredential` and `jmRemoveCredential` take the
  * sudo state the page knows (`{ sudo, passphrase }`) and a status element: without sudo and with
  * no passphrase they answer `'sudo'` and touch nothing (the page then shows the prompt); with one,
@@ -517,6 +560,30 @@ async function jmSetGitlabRead(c, state, status) {
 }
 function jmTestGitlabPat(c, state, status) { return jmGitlabPat('test', c, state, status); }
 function jmRemoveGitlabPat(c, state, status) { return jmGitlabPat('remove', c, state, status); }
+// Mint a GitLab zone's project access tokens (#1113): sudo first, the bootstrap token in the POST
+// body only, the field cleared once the request is made, whatever comes back or if it throws. The
+// status is built from the stored entries' names and the failure's words only, nothing else.
+async function jmMintGitlab(c, state, status) {
+  if (!c.field.value) { status.textContent = 'Paste a bootstrap token first.'; return 'empty'; }
+  if (!(await jmSudo(state, status))) return 'sudo';
+  const bootstrap = c.field.value;
+  let r;
+  try {
+    r = await jmFetch('/api/control/secrets/gitlab-project-token/' + encodeURIComponent(c.zone) + '/mint', { bootstrap });
+  } finally { c.field.value = ''; }
+  if (!r.ok && (await jmLapsed(r, state, status))) return 'sudo';
+  const j = await jmBody(r);
+  const names = (Array.isArray(j.stored) ? j.stored : []).map((x) => (x && typeof x.name === 'string' ? x.name : '')).filter((n) => n);
+  if (r.ok && j.minted) {
+    status.textContent = 'Minted and stored: ' + names.join(', ') + '.';
+    jmRefreshLink(status);
+    return 'minted';
+  }
+  if (r.status === 403) state.sudo = false;
+  const why = typeof j.error === 'string' ? j.error : j.failed && typeof j.failed.reason === 'string' ? j.failed.reason : '';
+  status.textContent = 'Not minted (' + r.status + ')' + (why ? ': ' + why : '') + (names.length ? '. Stored before it stopped: ' + names.join(', ') + '.' : '');
+  return 'refused';
+}
 function jmConfirmRemove(name) {
   return confirm('Remove ' + name + ' from the vault? Jumpmaster refuses to remove it while a project still needs it.');
 }
@@ -599,6 +666,13 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!jmConfirmRemove('gitlab-pat/' + b.dataset.zone + '/' + b.dataset.role)) return;
     const s = state(); const outcome = await jmRemoveGitlabPat(glOf(b), s, glOut(b)); after(s, outcome);
     if (outcome === 'removed') location.reload();
+  });
+  // A GitLab zone's Mint form (#1113): its own status beside the button.
+  for (const form of document.querySelectorAll('form.gitlab-mint')) form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const s = state();
+    const c = { zone: form.dataset.zone, field: form.querySelector('input[name=bootstrap]') };
+    after(s, await jmMintGitlab(c, s, form.querySelector('.gitlab-mint-out')));
   });
   const vaultOn = document.getElementById('vault-on');
   if (vaultOn) vaultOn.addEventListener('click', async () => {
@@ -684,7 +758,7 @@ export function renderCredentials(o: {
 <div id="credentials" data-sudo="${o.sudo ? '1' : '0'}">
 ${vaultLine}${running}
 <table><tr><th>Credential</th><th>Source</th><th>Fingerprint</th><th>Login</th><th>Set</th><th>Created</th><th>Last test</th><th></th></tr>${rows}</table>
-${appEntriesSection(store)}${gitlabPatsSection(store)}
+${appEntriesSection(store)}${gitlabPatsSection(store)}${gitlabProjectTokensSection(store)}
 ${SUDO_PROMPT('changing a credential')}
 <p id="credentials-status" role="status"></p>
 <h3>Claude</h3>
