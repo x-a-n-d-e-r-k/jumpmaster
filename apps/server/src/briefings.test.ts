@@ -27,6 +27,7 @@ import {
   getTriageRequest,
   insertCrewIssue,
   insertCrewRetry,
+  listTriageRequests,
   recordTriageRequest,
   setCrewIssue,
   setTriageRequest,
@@ -1117,6 +1118,33 @@ describe('retry_triage: Try again on a failed triage request (#1087)', () => {
     await applyPendingRulings(w.db, deps(w), 'main', plus(t0, 2 * MIN));
     expect(getTriageRequest(w.db, req)).toMatchObject({ state: 'failed', attempts: 3 });
     expect(getTriageRequest(w.db, fresh ?? -1)).toMatchObject({ state: 'open', attempts: 0 });
+  });
+
+  test('on a request an older, reopened text replaced, it does nothing', async () => {
+    const w = await crewWorld();
+    const issue = (body: string) => ({ number: 179, title: 't', body, author: 'human' });
+    // Text A, withdrawn untouched.
+    const first = recordTriageRequest(w.db, 'main', issue('a'), t0) ?? -1;
+    setTriageRequest(w.db, first, { state: 'done', reason: 'withdrawn' }, t0);
+    // Text B fails and is put to Command.
+    const second = recordTriageRequest(w.db, 'main', issue('b'), plus(t0, MIN)) ?? -1;
+    setTriageRequest(w.db, second, { attempts: 3, extraAttempt: 1 }, plus(t0, MIN));
+    const req = getTriageRequest(w.db, second);
+    if (!req) throw new Error('no request');
+    failTriage(w.db, req, 'Its 3 triage attempts were refused.', {}, plus(t0, MIN));
+    // The issue goes back to text A: the withdrawn row is the current request again.
+    expect(recordTriageRequest(w.db, 'main', issue('a'), plus(t0, 2 * MIN))).toBe(first);
+    expect(getTriageRequest(w.db, first)?.state).toBe('open');
+    const rulingId = rulingOn(w, second);
+    await applyPendingRulings(w.db, deps(w), 'main', plus(t0, 3 * MIN));
+    expect(getTriageRequest(w.db, second)).toMatchObject({ state: 'failed', attempts: 3 });
+    expect(getTriageRequest(w.db, first)).toMatchObject({ state: 'open', attempts: 0 });
+    expect(
+      listTriageRequests(w.db, 'main').filter((r) => r.issueNumber === 179 && r.state === 'open'),
+    ).toHaveLength(1);
+    const ruling = listRulings(w.db, 'main').find((r) => r.id === rulingId);
+    expect(ruling).toMatchObject({ applyError: null });
+    expect(ruling?.appliedAt).not.toBeNull();
   });
 
   test('a crew- or assistant-raised briefing with a retry_triage option is refused', () => {

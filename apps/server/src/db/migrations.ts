@@ -2154,6 +2154,17 @@ CREATE UNIQUE INDEX item_waits_open ON item_waits(item_id) WHERE state <> 'ended
 CREATE INDEX item_waits_zone ON item_waits(zone_id, state);
 `;
 
+/**
+ * v83 (#1098): `triage_requests.recorded_seq` orders an issue's texts by when each was last
+ * recorded: a new request, or a withdrawn one reopened for the same text, takes the next number in
+ * the table. The request with the highest number for its zone and issue holds the issue's current
+ * text, whatever its id. Existing rows take their id, the order they were recorded in.
+ */
+const V83_SQL = `
+ALTER TABLE triage_requests ADD COLUMN recorded_seq INTEGER NOT NULL DEFAULT 0;
+UPDATE triage_requests SET recorded_seq = id;
+`;
+
 export const MIGRATIONS: Migration[] = [
   { version: 1, sql: M0_SCHEMA_SQL },
   { version: 2, sql: V2_SQL },
@@ -2237,6 +2248,7 @@ export const MIGRATIONS: Migration[] = [
   { version: 80, sql: V80_SQL },
   { version: 81, sql: V81_SQL },
   { version: 82, sql: V82_SQL },
+  { version: 83, sql: V83_SQL },
 ];
 
 /**
