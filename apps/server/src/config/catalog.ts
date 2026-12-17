@@ -726,7 +726,7 @@ const WORDS: Words[] = [
   z_(
     'crew.maxTriage',
     'Triage tries on one issue',
-    'How many triage attempts one issue text gets before it is put to Command as failed.',
+    'How many refused triage results one issue text gets, plus one extra attempt, before it is put to Command as failed. A drop that fails to run waits and tries again instead.',
     'number',
   ),
   z_(

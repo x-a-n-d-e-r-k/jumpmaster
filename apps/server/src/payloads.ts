@@ -621,7 +621,12 @@ export type CrewInputJson = {
         /** The crew issue was security-touching at enqueue (#384); absent on older drops. */
         securityTouching?: boolean;
       }
-    | { role: 'triage'; requestId: number }
+    | {
+        role: 'triage';
+        requestId: number;
+        /** The one extra attempt after the last allowed one was refused (#1087): on Fable. */
+        extra?: boolean;
+      }
     | {
         role: 'arbitrate';
         subject: 'issue';
@@ -656,13 +661,17 @@ export type CrewInputJson = {
 
 /**
  * The drop asks for Fable beyond its role: a refute whose stored work says the crew issue is
- * security-touching. Unreadable input, another role or a missing field is false (today's model).
+ * security-touching, or a triage request's extra attempt (#1087). Unreadable input, another role
+ * or a missing field is false (today's model).
  */
 export function fableWanted(drop: Pick<Drop, 'inputJson'>): boolean {
   try {
     const stored = JSON.parse(drop.inputJson ?? 'null') as Partial<CrewInputJson> | null;
     const work = stored?.work;
-    return work?.role === 'refute' && work.securityTouching === true;
+    return (
+      (work?.role === 'refute' && work.securityTouching === true) ||
+      (work?.role === 'triage' && work.extra === true)
+    );
   } catch {
     return false;
   }

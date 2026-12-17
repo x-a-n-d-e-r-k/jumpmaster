@@ -2110,6 +2110,21 @@ ALTER TABLE new_crew_retries RENAME TO crew_retries;
 CREATE INDEX crew_retries_item ON crew_retries(item_id);
 `;
 
+/**
+ * v81 (#1087): a triage request tells a run that failed from a refused result. `run_failures`
+ * counts the runs in a row that ended without a result (failed, lost, cancelled, rate-limited);
+ * `retry_at` is when the next may start, kept here so a restart never shortens the wait;
+ * `extra_attempt` is 1 once the request has its one extra attempt after its last allowed one was
+ * refused; `drop_id` is the drop of the attempt in flight, cleared when its result is applied, so
+ * a lost run is noticed and counted once. Existing rows read as no failed runs and no wait.
+ */
+const V81_SQL = `
+ALTER TABLE triage_requests ADD COLUMN run_failures INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE triage_requests ADD COLUMN retry_at TEXT;
+ALTER TABLE triage_requests ADD COLUMN extra_attempt INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE triage_requests ADD COLUMN drop_id TEXT;
+`;
+
 export const MIGRATIONS: Migration[] = [
   { version: 1, sql: M0_SCHEMA_SQL },
   { version: 2, sql: V2_SQL },
@@ -2191,6 +2206,7 @@ export const MIGRATIONS: Migration[] = [
   { version: 78, sql: V78_SQL },
   { version: 79, sql: V79_SQL },
   { version: 80, sql: V80_SQL },
+  { version: 81, sql: V81_SQL },
 ];
 
 /**

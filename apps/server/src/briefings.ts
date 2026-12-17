@@ -15,6 +15,7 @@ import {
   issueArbitrationSubject,
   listCrewIssues,
   listCrewRetries,
+  reopenFailedTriage,
   setCrewIssue,
   type UnfinishedIssue,
   unfinishedList,
@@ -87,6 +88,7 @@ export const EFFECTS = [
   'resume_after_credits',
   'advance_objective',
   'open_goal_change',
+  'retry_triage',
 ] as const;
 export type Effect = (typeof EFFECTS)[number];
 
@@ -134,6 +136,9 @@ export const EFFECT_TEXT: Record<
   },
   open_goal_change: {
     text: 'a pull request changing the goal file is opened; it merges only after you confirm it in the browser',
+  },
+  retry_triage: {
+    text: 'the issue is triaged again, with fresh attempts, told why the last result was refused and given your note, if you wrote one, as direction',
   },
 };
 
@@ -732,6 +737,17 @@ export async function applyEffect(
       if (opened === 'refused') {
         throw new Error(getGoalChange(db, id)?.error ?? 'goal change refused');
       }
+      return true;
+    }
+    case 'retry_triage': {
+      // The request is the one this ruling's briefing was raised for: once per ruling.
+      if (ruling.rulingId === undefined || ruling.source !== 'server') {
+        throw new Error('retry_triage applies only through a ruling');
+      }
+      const row = db
+        .prepare('SELECT briefing_id AS b FROM rulings WHERE id = ? AND zone_id = ?')
+        .get(ruling.rulingId, zoneId) as { b: number } | undefined;
+      if (row) reopenFailedTriage(db, row.b, now);
       return true;
     }
   }

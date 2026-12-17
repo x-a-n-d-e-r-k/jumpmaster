@@ -2475,3 +2475,55 @@ test('v80 lets an item have several crew actions, every crew_retries row kept (#
   ).toThrow(/CHECK/);
   db.close();
 });
+
+test('v81 keeps every triage request, with no failed runs, no wait and no extra attempt (#1087)', () => {
+  const f = dbAt(80, (raw) =>
+    raw.exec(
+      `INSERT INTO triage_requests (id, zone_id, issue_number, title, body, body_sha, author, state,
+         outcome, reason, attempts, briefing_id, created_at, updated_at, last_error)
+       VALUES (1, 'main', 179, 't', 'b', 's', 'a', 'failed', NULL, 'failed', 2, 7, 'c', 'u',
+               'split refused: names protected path .github/**'),
+              (2, 'main', 180, 't2', 'b2', 's2', 'a2', 'open', NULL, NULL, 1, NULL, 'c', 'u',
+               NULL)`,
+    ),
+  );
+  const db = openDb(f);
+  expect(maxVersion(db)).toBe(MIGRATIONS.length);
+  expect(
+    db
+      .prepare(
+        `SELECT id, issue_number AS n, state, reason, attempts, briefing_id AS b,
+           last_error AS e, run_failures AS rf, retry_at AS r, extra_attempt AS x, drop_id AS d
+         FROM triage_requests ORDER BY id`,
+      )
+      .all(),
+  ).toEqual([
+    {
+      id: 1,
+      n: 179,
+      state: 'failed',
+      reason: 'failed',
+      attempts: 2,
+      b: 7,
+      e: 'split refused: names protected path .github/**',
+      rf: 0,
+      r: null,
+      x: 0,
+      d: null,
+    },
+    {
+      id: 2,
+      n: 180,
+      state: 'open',
+      reason: null,
+      attempts: 1,
+      b: null,
+      e: null,
+      rf: 0,
+      r: null,
+      x: 0,
+      d: null,
+    },
+  ]);
+  db.close();
+});

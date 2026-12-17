@@ -4,6 +4,7 @@ import {
   type DropResult,
   isCrewRole,
   parseCrewOutput,
+  TriageOutputSchema,
 } from '@jumpmaster/protocol';
 import {
   type RulingDeps,
@@ -49,9 +50,12 @@ import { lastHealFeedback } from './inputs.js';
 import { cutChars, MAX_REFUSED_CHARS } from './refused.js';
 import {
   briefItemRuling,
+  failTriage,
   HEAL_EXHAUSTED,
   itemArbitrationFailed,
+  MAX_TRIAGE_ERROR,
   raiseRefuteExhausted,
+  triageRunFailed,
 } from './schedule.js';
 import {
   type CrewIssue,
@@ -903,12 +907,19 @@ export async function applyCrewRetries(
 export const triagedFrom = (n: number): string => `Triaged from #${n}.`;
 
 const MAX_ISSUE_BODY = 12_000;
-const MAX_ERROR = 500;
+const MAX_ERROR = MAX_TRIAGE_ERROR;
+
+/** How to correct a triage child refused for naming a protected path (#1087). */
+export const PROTECTED_PATH_FIX =
+  'leave that change out of the child, or, if the child only mentions the path, write it without a code span';
 
 /**
- * A triage attempt that came to nothing: `attempts` goes up and, at `maxTriage`, the request is
- * `failed` and put to Command once. The briefing carries the error only, never the issue's text.
- * Only an `open` request counts: the trail sets a refused `verifying` one back to `open` first.
+ * A triage result the server refused: `attempts` goes up and its reason is kept in `last_error`
+ * for the next attempt's input, replacing the last one (#1087), and the failed-run streak ends.
+ * At `maxTriage` the request gets one extra attempt (on Fable when available); only when that is
+ * refused too is it `failed` and put to Command once. `error` is the server's own text, never the
+ * issue's or the agent's. Only an `open` request counts: the trail sets a refused `verifying` one
+ * back to `open` first.
  */
 export function triageFailed(
   db: Db,
@@ -921,25 +932,41 @@ export function triageFailed(
   if (!req || req.state !== 'open') return;
   const attempts = req.attempts + 1;
   const max = deps.zone.crew.maxTriage;
+  const lastError = error.slice(0, MAX_ERROR);
+  const patch = { attempts, lastError, runFailures: 0, retryAt: null, dropId: null };
   if (attempts < max) {
-    setTriageRequest(db, req.id, { attempts }, now);
+    setTriageRequest(db, req.id, patch, now);
     return;
   }
-  const briefingId = raiseBriefing(
+  if (req.extraAttempt === 0) {
+    setTriageRequest(db, req.id, { ...patch, extraAttempt: 1 }, now);
+    return;
+  }
+  failTriage(
     db,
-    {
-      zoneId: req.zoneId,
-      kind: 'crew',
-      subject: `triage:#${req.issueNumber}`,
-      decision: `triage of #${req.issueNumber} failed`,
-      why: `Its ${max} triage attempts ended without a usable result. Last error: ${error.slice(0, MAX_ERROR)}`,
-      options: [{ id: 'ack', label: 'Triage it by hand', effect: 'none' }],
-      onHold: `#${req.issueNumber}`,
-      source: 'server',
-    },
+    req,
+    `Its ${attempts} triage attempts were refused, the last one an extra attempt. Last error: ${lastError}`,
+    patch,
     now,
   );
-  setTriageRequest(db, req.id, { attempts, state: 'failed', reason: 'failed', briefingId }, now);
+}
+
+/**
+ * Why a triage output failed its schema, in the server's words: the path (the schema's own field
+ * names and indexes) and, for a check of the schema's own, its message; otherwise the kind of
+ * mismatch only. Never a value or key the agent wrote.
+ */
+function triageSchemaReason(crew: unknown): string {
+  if (crew === undefined) return 'invalid output: the result carried no triage output';
+  const r = TriageOutputSchema.safeParse(crew);
+  const issue = r.success ? undefined : r.error.issues[0];
+  if (!issue) return 'invalid output';
+  const path = issue.path.filter(
+    (p) => typeof p === 'number' || /^[a-zA-Z]{1,40}$/.test(String(p)),
+  );
+  const at = path.length > 0 ? ` at ${path.join('.')}` : '';
+  const what = issue.code === 'custom' ? issue.message : issue.code.replace(/_/g, ' ');
+  return `invalid output${at}: ${what}`;
 }
 
 /**
@@ -991,7 +1018,10 @@ function applyTriage(
     if (report.refused.length > 0) {
       // The reasons without the agent's keys: they never echo the issue's text.
       const reasons = report.refused.map((r) => r.slice(r.indexOf(': ') + 2));
-      const error = `split refused: ${reasons.join('; ')}`;
+      const fix = reasons.some((r) => r.includes('names protected path'))
+        ? ` (${PROTECTED_PATH_FIX})`
+        : '';
+      const error = `split refused: ${[...new Set(reasons)].join('; ')}${fix}`;
       triageFailed(db, deps, req.id, error, now);
       return error;
     }
@@ -1010,7 +1040,11 @@ function applyTriage(
     );
     const briefingId = report.briefings[0];
     if (briefingId === undefined) {
-      const error = 'questions refused: the briefing was not recorded';
+      // The server's reasons only: an entry naming the agent's issue key is left out.
+      const reasons = report.refused
+        .filter((r) => /^briefing \d+: /.test(r) && !/^briefing \d+: issue /.test(r))
+        .map((r) => r.slice(r.indexOf(': ') + 2));
+      const error = `questions refused: ${reasons.length > 0 ? [...new Set(reasons)].join('; ') : 'the briefing was not recorded'}`;
       triageFailed(db, deps, req.id, error, now);
       return error;
     }
@@ -1119,10 +1153,19 @@ export async function applyCrewResult(
     const role = drop.role;
     if (!isCrewRole(role)) return finish(db, drop, 'failed', now, `unknown crew role ${role}`);
     const work = storedWork(drop);
-    // A triage attempt that came to nothing counts against the request's `maxTriage`.
+    if (role === 'triage' && work?.role === 'triage') {
+      // This attempt's result is applied here: it is no longer in flight (`settleLostTriage`).
+      const req = getTriageRequest(db, work.requestId);
+      if (req?.dropId === drop.id) setTriageRequest(db, req.id, { dropId: null }, now);
+      // A run that returned a result ends the failed-run streak.
+      if (result.status === 'completed' && req?.state === 'open') {
+        setTriageRequest(db, req.id, { runFailures: 0, retryAt: null }, now);
+      }
+    }
+    // A triage run that ended without a result waits and tries again; it is not an attempt.
     const failed = (error: string) => {
       if (role === 'triage' && work?.role === 'triage') {
-        triageFailed(db, deps, work.requestId, error, now);
+        triageRunFailed(db, work.requestId, error, now);
       } else if (role === 'arbitrate' && work?.role === 'arbitrate') {
         arbitrationFailed(db, deps, drop, work, error, now);
       } else if (role === 'audit') {
@@ -1143,7 +1186,12 @@ export async function applyCrewResult(
         ? ({ ok: false, reason: 'missing' } as const)
         : parseCrewOutput(role, result.crew);
     if (!parsed.ok) {
-      failed(`invalid crew output: ${parsed.reason}`);
+      if (role === 'triage' && work?.role === 'triage') {
+        // An invalid output is a refused result: it counts, with the server's reason kept.
+        triageFailed(db, deps, work.requestId, triageSchemaReason(result.crew), now);
+      } else {
+        failed(`invalid crew output: ${parsed.reason}`);
+      }
       return finish(db, drop, 'failed', now, `invalid crew output: ${parsed.reason}`);
     }
     if (role === 'crew-lead') {

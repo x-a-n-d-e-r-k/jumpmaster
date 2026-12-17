@@ -14,9 +14,10 @@ import { runnerFactsOf } from '../forge/github.js';
 import { proposeGoalChange } from '../goal-change.js';
 import { refreshGoals } from '../goals.js';
 import { opMarker, sanitizeCrewText } from '../outbox.js';
-import { buildPayload, crewTemplate, fence } from '../payloads.js';
+import { buildPayload, crewTemplate, fence, promptVersions } from '../payloads.js';
+import { applyResult } from '../results.js';
 import { crewOn, crewWorld, GOAL, ISSUE_BODY } from '../test/crew.js';
-import { type ZoneWorld, zoneWorld } from '../test/fixtures.js';
+import { usageCfg, type ZoneWorld, zoneWorld } from '../test/fixtures.js';
 import { plus, t0 } from '../test/helpers.js';
 import { applyCrewActions } from './actions.js';
 import {
@@ -26,6 +27,8 @@ import {
   refuteInput,
   triageInput,
 } from './inputs.js';
+import { PROTECTED_PATH_FIX } from './results.js';
+import { enqueueCrew } from './schedule.js';
 import {
   insertArbitration,
   recordTriageRequest,
@@ -887,6 +890,50 @@ describe('triage input (#184)', () => {
     const trusted = input.slice(0, input.indexOf('(data)'));
     expect(trusted).toContain('## Last attempt refused (trusted instructions)');
     expect(trusted).toContain('evidence refused: #120 is not merged');
+  });
+});
+
+describe('the reason the last triage result was refused, in the next input (#1087)', () => {
+  test("the next attempt's input has the stored reason in Last attempt refused", async () => {
+    const req =
+      recordTriageRequest(
+        w.db,
+        'main',
+        { number: 179, title: 'Usage page', body: 'b', author: 'human' },
+        t0,
+      ) ?? -1;
+    const enqueue = async (at: Date) => {
+      const pass = await zonePass(w.forges, w.zone, 'main');
+      const id = await enqueueCrew(w.db, w.forges, w.zone, pass, promptVersions(), usageCfg, at);
+      if (!id) throw new Error('no crew drop enqueued');
+      updateDrop(w.db, id, { state: 'running' });
+      return id;
+    };
+    const first = await enqueue(t0);
+    const body = ISSUE_BODY.replace(
+      'The API has no docs.',
+      'CHILD-TEXT: add a docs job to `.github/workflows/ci.yml`.',
+    );
+    await applyResult(
+      w.db,
+      { forges: w.forges, zone: w.zone, secrets: [], usageCfg, rand: () => 0.5 },
+      first,
+      {
+        status: 'completed',
+        crew: { summary: 's', outcome: 'split', children: [{ key: 'ci', title: 'CI', body }] },
+        gates: [],
+      },
+      t0,
+    );
+    const next = await enqueue(plus(t0, 1000));
+    const input = (JSON.parse(getDrop(w.db, next)?.inputJson ?? '{}') as { input: string }).input;
+    const trusted = input.slice(0, input.indexOf('(data)'));
+    expect(trusted).toContain('## Last attempt refused (trusted instructions)');
+    expect(trusted).toContain(
+      `split refused: names protected path .github/** (${PROTECTED_PATH_FIX})`,
+    );
+    expect(input).not.toContain('CHILD-TEXT');
+    expect(req).toBeGreaterThan(0);
   });
 });
 

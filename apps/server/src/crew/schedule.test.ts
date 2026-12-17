@@ -10,6 +10,7 @@ import {
   whyBasis,
 } from '../briefings.js';
 import type { ClaudeConfig, Config, DropZoneConfig } from '../config.js';
+import { openDb } from '../db/open.js';
 import {
   getDrop,
   getPullRequest,
@@ -33,6 +34,7 @@ import { zonePass } from '../flow/snapshot.js';
 import { refreshGoals } from '../goals.js';
 import { expireLeases, leaseNextDrop } from '../leases.js';
 import { buildPayload, promptVersions } from '../payloads.js';
+import { applyResult } from '../results.js';
 import { syncDropZone } from '../sync.js';
 import { crewOn, crewWorld, GOAL, ISSUE_BODY, parsedCrew } from '../test/crew.js';
 import { makeZone, usageCfg, type ZoneWorld } from '../test/fixtures.js';
@@ -1097,6 +1099,83 @@ describe('triage scheduling (#184)', () => {
     expect(work(t).role).toBe('triage');
     finish(t);
     expect(await enqueue(plus(t0, MIN), capped)).toBeNull();
+  });
+});
+
+describe('a triage request after a failed run, and its extra attempt (#1087)', () => {
+  const request = (n = 179) =>
+    recordTriageRequest(
+      w.db,
+      'main',
+      { number: n, title: `Issue ${n}`, body: 'Two complaints.', author: 'human' },
+      t0,
+    ) ?? -1;
+  const failedRun = { status: 'failed' as const, reason: 'clone refused', gates: [] };
+  const resultDeps = () => ({
+    forges: w.forges,
+    zone: w.zone,
+    secrets: [],
+    usageCfg,
+    rand: () => 0.5,
+  });
+
+  test('after a failed run it is not picked at 4:59 and is picked at 5:00, also on a new connection; another request goes meanwhile', async () => {
+    const a = request(179);
+    const id = (await enqueue(t0)) ?? '';
+    expect(work(id)).toEqual({ role: 'triage', requestId: a });
+    updateDrop(w.db, id, { state: 'running' });
+    await applyResult(w.db, resultDeps(), id, failedRun, t0);
+    expect(getTriageRequest(w.db, a)).toMatchObject({ state: 'open', attempts: 0, runFailures: 1 });
+    const early = new Date(t0.getTime() + 5 * MIN - 1000);
+    const due = plus(t0, 5 * MIN);
+    expect(nextCrewWork(w.db, w.zone, early)).not.toMatchObject({ role: 'triage' });
+    expect(nextCrewWork(w.db, w.zone, due)).toEqual({ role: 'triage', requestId: a });
+    // The wait is in the database: a restart (a new connection) keeps it.
+    const again = openDb(w.db.name);
+    try {
+      expect(nextCrewWork(again, w.zone, early)).not.toMatchObject({ role: 'triage' });
+      expect(nextCrewWork(again, w.zone, due)).toEqual({ role: 'triage', requestId: a });
+    } finally {
+      again.close();
+    }
+    // Another open request goes ahead meanwhile.
+    const b = request(180);
+    expect(nextCrewWork(w.db, w.zone, early)).toEqual({ role: 'triage', requestId: b });
+    expect(nextCrewWork(w.db, w.zone, due)).toEqual({ role: 'triage', requestId: a });
+  });
+
+  test('the extra attempt runs on Fable, and on the usual model when Fable is not available', async () => {
+    const req = request();
+    const refused = {
+      status: 'completed' as const,
+      crew: { summary: 's', outcome: 'NOPE' },
+      gates: [],
+    };
+    const ids: string[] = [];
+    for (let n = 0; n < w.zone.crew.maxTriage; n++) {
+      const id = (await enqueue(plus(t0, n * MIN))) ?? '';
+      ids.push(id);
+      updateDrop(w.db, id, { state: 'running' });
+      await applyResult(w.db, resultDeps(), id, refused, plus(t0, n * MIN));
+    }
+    expect(getTriageRequest(w.db, req)).toMatchObject({
+      state: 'open',
+      attempts: w.zone.crew.maxTriage,
+      extraAttempt: 1,
+    });
+    const extra = (await enqueue(plus(t0, 10 * MIN))) ?? '';
+    expect(work(extra)).toEqual({ role: 'triage', requestId: req, extra: true });
+    const model = (id: string, claude: ClaudeConfig) =>
+      DropPayloadSchema.parse(
+        buildPayload(w.db, w.zone, getDrop(w.db, id) as never, secretsFor(), {
+          claude,
+          now: plus(t0, 10 * MIN),
+        }),
+      ).model;
+    expect(model(extra, FABLE_CLAUDE)).toBe(FABLE_CLAUDE.fableModel);
+    expect(model(extra, { ...FABLE_CLAUDE, plan: 'pro' })).toBe(w.zone.model);
+    // The attempts before it ran on the usual model, Fable or not.
+    expect(model(ids[0] ?? '', FABLE_CLAUDE)).toBe(w.zone.model);
   });
 });
 

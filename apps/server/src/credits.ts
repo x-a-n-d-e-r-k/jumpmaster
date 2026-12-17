@@ -391,6 +391,7 @@ export function applyCreditsEffect(db: Db, subject: string, effect: Effect, now:
     case 'allow_gate_change':
     case 'advance_objective':
     case 'open_goal_change':
+    case 'retry_triage':
       throw new Error(`${effect} does not apply to ${subject}`);
     default: {
       const never: never = effect;
