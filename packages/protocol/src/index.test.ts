@@ -453,6 +453,41 @@ describe('crew roles', () => {
     });
   });
 
+  describe('diagnose wait_for (#1088)', () => {
+    const base = { diagnosis: 'd', detail: 'wait' };
+    const ok = (v: unknown) => parseCrewOutput('diagnose', v).ok;
+
+    test('wait_for needs 1 to 5 issue numbers', () => {
+      expect(ok({ ...base, recommendation: 'wait_for', waitFor: [12] })).toBe(true);
+      expect(ok({ ...base, recommendation: 'wait_for', waitFor: [1, 2, 3, 4, 5] })).toBe(true);
+      expect(
+        ok({ ...base, recommendation: 'wait_for', waitFor: [12], instruction: 'rebase' }),
+      ).toBe(true);
+      expect(ok({ ...base, recommendation: 'wait_for' })).toBe(false);
+      expect(ok({ ...base, recommendation: 'wait_for', waitFor: [] })).toBe(false);
+      expect(ok({ ...base, recommendation: 'wait_for', waitFor: [1, 2, 3, 4, 5, 6] })).toBe(false);
+      expect(ok({ ...base, recommendation: 'wait_for', waitFor: [0] })).toBe(false);
+      expect(ok({ ...base, recommendation: 'wait_for', waitFor: [1.5] })).toBe(false);
+    });
+
+    test('waitFor is refused on every other recommendation', () => {
+      for (const recommendation of ['retry', 'leave_parked', 'needs_command']) {
+        expect(ok({ ...base, recommendation, waitFor: [12] }), recommendation).toBe(false);
+      }
+      expect(ok({ ...base, recommendation: 'rerun_checks', checks: ['ci'], waitFor: [12] })).toBe(
+        false,
+      );
+      expect(
+        ok({
+          ...base,
+          recommendation: 'already_done',
+          evidence: { pulls: [1] },
+          waitFor: [12],
+        }),
+      ).toBe(false);
+    });
+  });
+
   describe('TriageOutputSchema', () => {
     const child = {
       key: 'hide-gauge',

@@ -2527,3 +2527,43 @@ test('v81 keeps every triage request, with no failed runs, no wait and no extra 
   ]);
   db.close();
 });
+
+test('v82 adds item_waits, every item and briefing left as it was (#1088)', () => {
+  const f = dbAt(81, (raw) =>
+    raw.exec(`
+      INSERT INTO drop_zones VALUES ('main','o/r','main','{}');
+      INSERT INTO work_items (id, drop_zone_id, issue_number, title, body, author, issue_created_at,
+          state, reason, updated_at)
+        VALUES (1, 'main', 1, 't', 'b', 'a', 'x', 'parked', 'gate test failed', 'x'),
+               (2, 'main', 2, 't2', 'b2', 'a', 'y', 'pr_open', NULL, 'y');
+      INSERT INTO briefings (id, zone_id, kind, subject, decision, why, options_json, source,
+          state, created_at, updated_at)
+        VALUES (1, 'main', 'parked', 'item:1', 'd', 'w', '[]', 'server', 'open', 't', 't'),
+               (2, 'main', 'parked', 'item:2', 'd2', 'w2', '[]', 'server', 'withdrawn', 't', 't');
+    `),
+  );
+  const items = (db: { prepare(s: string): { all(): unknown[] } }) =>
+    db.prepare('SELECT id, issue_number, state, reason, updated_at FROM work_items').all();
+  const briefings = (db: { prepare(s: string): { all(): unknown[] } }) =>
+    db.prepare('SELECT id, subject, decision, why, state FROM briefings').all();
+  const db = openDb(f);
+  expect(maxVersion(db)).toBe(MIGRATIONS.length);
+  expect(items(db)).toEqual([
+    { id: 1, issue_number: 1, state: 'parked', reason: 'gate test failed', updated_at: 'x' },
+    { id: 2, issue_number: 2, state: 'pr_open', reason: null, updated_at: 'y' },
+  ]);
+  expect(briefings(db)).toEqual([
+    { id: 1, subject: 'item:1', decision: 'd', why: 'w', state: 'open' },
+    { id: 2, subject: 'item:2', decision: 'd2', why: 'w2', state: 'withdrawn' },
+  ]);
+  expect(db.prepare('SELECT COUNT(*) AS n FROM item_waits').get()).toEqual({ n: 0 });
+  const insert = (state: string) =>
+    db.exec(`INSERT INTO item_waits (zone_id, item_id, briefing_id, drop_id, issues, diagnosis,
+        instruction, park_reason, state, created_at)
+      VALUES ('main', 1, 1, 'd1', '[12]', 'diag', '', 'gate test failed', '${state}', 't')`);
+  insert('pending');
+  // One open wait per item, by the schema.
+  expect(() => insert('waiting')).toThrow(/UNIQUE/);
+  expect(() => insert('bogus')).toThrow(/CHECK/);
+  db.close();
+});

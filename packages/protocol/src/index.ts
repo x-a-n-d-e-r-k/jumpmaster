@@ -622,6 +622,9 @@ export type RefuteOutput = z.infer<typeof RefuteOutputSchema>;
 /** The most pull requests and issues an `already-done` triage verdict or an `already_done` diagnosis may cite, in all. */
 export const MAX_TRIAGE_EVIDENCE = 10;
 
+/** The most issues one `wait_for` diagnosis may name (#1088). */
+export const MAX_WAIT_FOR = 5;
+
 export const DiagnoseOutputSchema = z
   .strictObject({
     diagnosis: z.string().max(4000),
@@ -631,9 +634,13 @@ export const DiagnoseOutputSchema = z
       'needs_command',
       'rerun_checks',
       'already_done',
+      'wait_for',
     ]),
     detail: z.string().max(2000),
-    /** With `retry`: the one concrete change the next attempt must make. The server may act on it. */
+    /**
+     * With `retry`: the one concrete change the next attempt must make. The server may act on it.
+     * With `wait_for` it is optional, and told to the run that starts when the wait ends.
+     */
     instruction: z.string().min(1).max(2000).optional(),
     /**
      * With `rerun_checks` (#420): the failed checks on the PR's head to run again, by name. The
@@ -655,8 +662,22 @@ export const DiagnoseOutputSchema = z
         issues: z.array(z.number().int().positive()).max(MAX_TRIAGE_EVIDENCE).optional(),
       })
       .optional(),
+    /**
+     * With `wait_for` only (#1088): the open issues of this repository whose change the item needs
+     * on the default branch. The server retries the item once every one is closed as completed.
+     */
+    waitFor: z.array(z.number().int().positive()).min(1).max(MAX_WAIT_FOR).optional(),
   })
   .superRefine((v, ctx) => {
+    if (v.recommendation === 'wait_for' && v.waitFor === undefined) {
+      ctx.addIssue({ code: 'custom', path: ['waitFor'], message: 'wait_for needs waitFor' });
+    } else if (v.recommendation !== 'wait_for' && v.waitFor !== undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['waitFor'],
+        message: `${v.recommendation} carries no waitFor`,
+      });
+    }
     if (v.recommendation === 'rerun_checks' && (v.checks?.length ?? 0) === 0) {
       ctx.addIssue({ code: 'custom', path: ['checks'], message: 'rerun_checks needs checks' });
     }

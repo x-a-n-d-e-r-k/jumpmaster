@@ -2125,6 +2125,35 @@ ALTER TABLE triage_requests ADD COLUMN extra_attempt INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE triage_requests ADD COLUMN drop_id TEXT;
 `;
 
+/**
+ * v82 (#1088): an item parked on another issue's change waits for it (`crew/item-waits.ts`). One
+ * row per `wait_for` diagnosis: the issues named (`issues`, a JSON array of numbers), the park it
+ * answered, and where it stands: `pending` until a pass has read the issues, `waiting` once it
+ * has, `waking` while one pass retries the item, then `ended` with its `outcome`. At most one
+ * not-ended wait per item, by the schema. Nothing else is changed.
+ */
+const V82_SQL = `
+CREATE TABLE item_waits (
+  id           INTEGER PRIMARY KEY,
+  zone_id      TEXT NOT NULL,
+  item_id      INTEGER NOT NULL REFERENCES work_items(id),
+  briefing_id  INTEGER NOT NULL REFERENCES briefings(id),
+  drop_id      TEXT NOT NULL,
+  issues       TEXT NOT NULL,
+  diagnosis    TEXT NOT NULL,
+  instruction  TEXT NOT NULL,
+  park_reason  TEXT NOT NULL,
+  state        TEXT NOT NULL CHECK (state IN ('pending', 'waiting', 'waking', 'ended')),
+  outcome      TEXT CHECK (outcome IN ('refused', 'woken', 'not_completed', 'expired', 'ended')),
+  reason       TEXT,
+  created_at   TEXT NOT NULL,
+  checked_at   TEXT,
+  ended_at     TEXT
+);
+CREATE UNIQUE INDEX item_waits_open ON item_waits(item_id) WHERE state <> 'ended';
+CREATE INDEX item_waits_zone ON item_waits(zone_id, state);
+`;
+
 export const MIGRATIONS: Migration[] = [
   { version: 1, sql: M0_SCHEMA_SQL },
   { version: 2, sql: V2_SQL },
@@ -2207,6 +2236,7 @@ export const MIGRATIONS: Migration[] = [
   { version: 79, sql: V79_SQL },
   { version: 80, sql: V80_SQL },
   { version: 81, sql: V81_SQL },
+  { version: 82, sql: V82_SQL },
 ];
 
 /**

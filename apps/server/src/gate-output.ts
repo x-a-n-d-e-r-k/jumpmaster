@@ -106,10 +106,13 @@ const bodyOf = (f: LastFailure): string => {
 };
 
 /** The crew's one retry of the item (#396), as the attempts it asked for read it. */
-export type CrewRetryNote = { diagnosis: string; instruction: string };
+/** `waited`: the item was retried when the issues it waited for were completed (#1088). */
+export type CrewRetryNote = { diagnosis: string; instruction: string; waited?: boolean };
 
 const crewRetryText = (r: CrewRetryNote): string =>
-  `The crew diagnosed this failure and retried the item once. Its diagnosis: ${r.diagnosis}.` +
+  (r.waited
+    ? `The crew diagnosed that this item needed another issue's change first. Its diagnosis: ${r.diagnosis}.`
+    : `The crew diagnosed this failure and retried the item once. Its diagnosis: ${r.diagnosis}.`) +
   // A routine park's retry may carry no instruction (#1084).
   (r.instruction.trim() === ''
     ? ''

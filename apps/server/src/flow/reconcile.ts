@@ -18,6 +18,7 @@ import {
 } from '../config.js';
 import { flushCrewOps } from '../crew/flush.js';
 import type { ImageFetchOpts } from '../crew/images.js';
+import { passItemWaits } from '../crew/item-waits.js';
 import { applyArbitrations, applyCrewRetries } from '../crew/results.js';
 import { enqueueCrew } from '../crew/schedule.js';
 import { flushTriageTrail } from '../crew/trail.js';
@@ -763,6 +764,9 @@ export async function reconcileZone(
     // Command's Retry, or a re-run of failed checks then a retry; before the parked briefings, so
     // one it skips is briefed this pass.
     actions += await applyCrewRetries(db, deps, zone.id, now);
+    // An item waiting for other issues (#1088): checked, retried once they are all completed, or
+    // given back to Command; before the parked briefings, so one given back is briefed this pass.
+    actions += await passItemWaits(db, deps, zone.id, now);
     actions += await flushCrewOps(db, forges, zone, secrets, now);
     // In the same pass that confirms crew issue numbers: a split's comment names its children.
     actions += await flushTriageTrail(db, forges, zone, secrets, now);
