@@ -58,10 +58,16 @@ And at the top level of the server config:
   or edited comment is not a change of the issue text: it neither starts a new triage or refute
   nor resets `maxTriage` or `maxRefute`, but the next drop on the issue reads it. To have triage
   look again, edit the issue's title or body.
-- `maxTriage` caps triage attempts per issue text. An attempt counts when a triage drop fails,
-  is rate-limited, returns invalid output, or returns children Jumpmaster refuses (all or none of
-  a split is filed). At the cap the request is `failed` and one briefing,
-  `triage of #N failed`, carries the last error (never the issue's text). Triage runs on trusted
+- `maxTriage` caps triage attempts per issue text. An attempt counts when a triage drop returns
+  invalid output, or a result Jumpmaster refuses (children it refuses, all or none of a split
+  being filed, or questions it could not raise). The refusal's reason, in Jumpmaster's own words
+  (never the issue's or the agent's), is kept and shown to the next attempt under
+  `Last attempt refused`. A drop that fails, is lost, cancelled or rate-limited is not an attempt:
+  the request waits 5, 15, 45, 120, then 240 minutes before trying again, and fails after 6 such
+  runs in a row. When the last allowed attempt is refused, the request gets one extra attempt, on
+  Fable when it is available. Only then is it `failed`, with one briefing, `triage of #N failed`,
+  carrying the last error (never the issue's text) and offering `Try again` (fresh attempts, with
+  your note as direction) or `Triage it by hand`. Triage runs on trusted
   authors' issues under the zone's `triageLabel`, after diagnose and refute and before the lead
   cycle, only in an active zone with a free crew-issue slot. Its children are filed as staged
   crew issues under objective `triage:#N`, and go through refute and promotion like the lead's.

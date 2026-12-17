@@ -7,6 +7,7 @@ import {
   listBriefings,
   MAX_BRIEFING_WHY,
   REFUTE_RECOMMENDATION,
+  raiseBriefing,
   ruleBriefing,
   syncParkBriefings,
   whyBasis,
@@ -59,8 +60,15 @@ import {
   foundByAudit,
   HEAL_NO_CHANGES,
   isHealNoChanges,
+  PROTECTED_PATH_FIX,
 } from './results.js';
-import { enqueueCrew, nextCrewWork } from './schedule.js';
+import {
+  enqueueCrew,
+  MAX_TRIAGE_RUN_FAILURES,
+  nextCrewWork,
+  settleLostTriage,
+  TRIAGE_RUN_WAITS_MIN,
+} from './schedule.js';
 import {
   getCrewIssue,
   getCrewRetry,
@@ -974,28 +982,30 @@ describe('triage results (#184)', () => {
     expect(listBriefings(w.db, { zoneId: 'main' })).toEqual([]);
   });
 
-  test('three failures with maxTriage 2: failed, with exactly one briefing free of the issue text', async () => {
+  test('three refusals with maxTriage 2: failed, with exactly one briefing free of the issue text', async () => {
     const req = request179();
     const results: DropResult[] = [
       completed({ summary: 's', outcome: 'split', briefing }), // invalid
-      { status: 'rate_limited', gates: [] },
-      { status: 'failed', reason: 'boom', gates: [] },
+      completed({ summary: 's', outcome: 'split', children: [child('bad', 'No sections.')] }),
+      completed({ summary: 's', outcome: 'OVERAGE-SENTENCE' }), // invalid
     ];
-    const drops: string[] = [];
     for (const [n, r] of results.entries()) {
-      // The third arrives for a drop queued before the request failed.
-      const id = n < 2 ? await triageDrop(plus(t0, n * MIN)) : (drops[0] ?? '');
-      if (n < 2) drops.push(id);
-      else updateDrop(w.db, id, { state: 'running' });
+      const id = await triageDrop(plus(t0, n * MIN));
       await applyResult(w.db, deps(), id, r, plus(t0, n * MIN));
+      // #1087: two refusals raise no briefing; the third, the extra attempt, does.
+      expect(listBriefings(w.db, { zoneId: 'main' }), `after ${n + 1}`).toHaveLength(n < 2 ? 0 : 1);
     }
-    expect(getTriageRequest(w.db, req)).toMatchObject({ state: 'failed', attempts: 2 });
+    expect(getTriageRequest(w.db, req)).toMatchObject({ state: 'failed', attempts: 3 });
     const all = listBriefings(w.db, { zoneId: 'main' });
     expect(all).toHaveLength(1);
     const [b] = all;
     expect(b).toMatchObject({ source: 'server', decision: 'triage of #179 failed' });
+    expect(b?.options).toEqual([
+      { id: 'retry', label: 'Try again', effect: 'retry_triage' },
+      { id: 'ack', label: 'Triage it by hand', effect: 'none' },
+    ]);
     expect(getTriageRequest(w.db, req)?.briefingId).toBe(b?.id);
-    expect(b?.why).toContain('rate-limited');
+    expect(b?.why).toContain('invalid output at outcome');
     const text = JSON.stringify(b);
     for (const piece of [
       'OVERAGE-SENTENCE',
@@ -1013,22 +1023,301 @@ describe('triage results (#184)', () => {
   test('a split refused for its children names no issue text in the failure briefing', async () => {
     const zone = { ...w.zone, crew: { ...crewOn, maxTriage: 1 } };
     const req = request179();
-    const id = await crewDrop(t0, zone);
-    await applyResult(
-      w.db,
-      deps(zone),
-      id,
-      completed({
-        summary: 's',
-        outcome: 'split',
-        children: [{ key: 'overage-sentence', title: 'OVERAGE-SENTENCE', body: 'FABLE-SENTENCE' }],
-      }),
-      t0,
-    );
+    // maxTriage 1 and the one extra attempt: two refusals fail it.
+    for (const at of [t0, plus(t0, MIN)]) {
+      const id = await crewDrop(at, zone);
+      await applyResult(
+        w.db,
+        deps(zone),
+        id,
+        completed({
+          summary: 's',
+          outcome: 'split',
+          children: [
+            { key: 'overage-sentence', title: 'OVERAGE-SENTENCE', body: 'FABLE-SENTENCE' },
+          ],
+        }),
+        at,
+      );
+    }
     expect(getTriageRequest(w.db, req)?.state).toBe('failed');
     const [b] = listBriefings(w.db, { zoneId: 'main' });
     expect(b?.why).toContain('split refused');
     expect(JSON.stringify(b)).not.toMatch(/OVERAGE-SENTENCE|FABLE-SENTENCE|overage-sentence/);
+  });
+});
+
+describe('a refused triage result says why; a failed run waits and tries again (#1087)', () => {
+  const NAMES_CI = ISSUE_BODY.replace(
+    'The API has no docs.',
+    'CHILD-SENTENCE: add a docs job to `.github/workflows/ci.yml`.',
+  );
+  const child = (body: string) => ({ key: 'child-key-x', title: 'CHILD-TITLE-X', body });
+  /** Pieces of the agent's child an error must never carry. */
+  const CHILD_TEXT = ['CHILD-SENTENCE', 'CHILD-TITLE-X', 'child-key-x', 'workflows/ci.yml'];
+  const zone3 = () => ({ ...w.zone, crew: { ...crewOn, maxTriage: 3 } });
+
+  function request(): number {
+    w.f.state.addIssue({
+      number: 179,
+      title: 'ISSUE-TITLE',
+      body: 'ISSUE-BODY',
+      author: 'human',
+      labels: ['jm-triage'],
+    });
+    return (
+      recordTriageRequest(
+        w.db,
+        'main',
+        { number: 179, title: 'ISSUE-TITLE', body: 'ISSUE-BODY', author: 'human' },
+        t0,
+      ) ?? -1
+    );
+  }
+
+  async function attempt(r: DropResult, at = t0, zone = w.zone): Promise<string> {
+    const id = await crewDrop(at, zone);
+    expect(getDrop(w.db, id)?.role).toBe('triage');
+    await applyResult(w.db, deps(zone), id, r, at);
+    return id;
+  }
+
+  const failedRun: DropResult = { status: 'failed', reason: 'clone refused', gates: [] };
+
+  test('a split naming a protected path: last_error has the glob and the correction, and no text of the child', async () => {
+    const req = request();
+    await attempt(completed({ summary: 's', outcome: 'split', children: [child(NAMES_CI)] }));
+    const r = getTriageRequest(w.db, req);
+    expect(r).toMatchObject({ state: 'open', attempts: 1, runFailures: 0 });
+    expect(r?.lastError).toBe(
+      `split refused: names protected path .github/** (${PROTECTED_PATH_FIX})`,
+    );
+    for (const piece of [...CHILD_TEXT, 'ISSUE-TITLE', 'ISSUE-BODY']) {
+      expect(r?.lastError, piece).not.toContain(piece);
+    }
+  });
+
+  test("a split copying Command's ruling note: last_error names the ruling, not the note", async () => {
+    const b = raiseBriefing(
+      w.db,
+      {
+        zoneId: 'main',
+        kind: 'crew',
+        subject: 'crew:none:which',
+        decision: 'Which option?',
+        why: 'w',
+        options: [
+          { id: 'o1', label: 'Use the first option', effect: 'none' },
+          { id: 'o2', label: 'Use the second option', effect: 'none' },
+        ],
+        source: 'crew',
+      },
+      t0,
+    );
+    const ruled = ruleBriefing(
+      w.db,
+      b,
+      'o2',
+      'Use the second option and tell the platform team before the March move',
+      t0,
+    );
+    if (!ruled.ok) throw new Error('not ruled');
+    const req = request();
+    const copying = ISSUE_BODY.replace(
+      'The API has no docs.',
+      'CHILD-SENTENCE: tell the platform team before the March move.',
+    );
+    await attempt(completed({ summary: 's', outcome: 'split', children: [child(copying)] }));
+    const r = getTriageRequest(w.db, req);
+    expect(r?.attempts).toBe(1);
+    expect(r?.lastError).toBe(
+      `split refused: copies Command's ruling note (ruling ${ruled.rulingId})`,
+    );
+    for (const piece of [...CHILD_TEXT, 'platform', 'March']) {
+      expect(r?.lastError, piece).not.toContain(piece);
+    }
+  });
+
+  test('refused questions: last_error has the reason, and no text of the briefing', async () => {
+    const req = request();
+    const id = await crewDrop();
+    setZoneMode(w.db, 'main', 'paused', t0);
+    await applyResult(
+      w.db,
+      deps(),
+      id,
+      completed({
+        summary: 's',
+        outcome: 'questions',
+        briefing: {
+          subject: 'BRIEF-SUBJECT',
+          decision: 'BRIEF-DECISION?',
+          why: 'BRIEF-WHY',
+          options: ['BRIEF-A', 'BRIEF-B'],
+          recommendation: 'BRIEF-A',
+          onHold: 'BRIEF-HOLD',
+        },
+      }),
+      t0,
+    );
+    const r = getTriageRequest(w.db, req);
+    expect(r).toMatchObject({ state: 'open', attempts: 1 });
+    expect(r?.lastError).toBe('questions refused: zone is paused');
+    expect(r?.lastError).not.toMatch(/BRIEF/);
+  });
+
+  test('an invalid output: last_error has the schema path and check, never the agent text', async () => {
+    const req = request();
+    await attempt(completed({ summary: 's', outcome: 'OUTCOME-TEXT' }));
+    expect(getTriageRequest(w.db, req)).toMatchObject({ attempts: 1, runFailures: 0 });
+    expect(getTriageRequest(w.db, req)?.lastError).toMatch(/^invalid output at outcome: /);
+    expect(getTriageRequest(w.db, req)?.lastError).not.toContain('OUTCOME-TEXT');
+    // A key the schema does not allow is named by kind only.
+    await attempt(
+      completed({ summary: 's', outcome: 'split', children: [child(ISSUE_BODY)], 'KEY-TEXT': 1 }),
+      plus(t0, MIN),
+      zone3(),
+    );
+    const r = getTriageRequest(w.db, req);
+    expect(r?.attempts).toBe(2);
+    expect(r?.lastError).toBe('invalid output: unrecognized keys');
+    expect(r?.lastError).not.toContain('KEY-TEXT');
+    // A missing output is refused too, in the server's words.
+    await attempt({ status: 'completed', gates: [] }, plus(t0, 2 * MIN), zone3());
+    expect(getTriageRequest(w.db, req)?.lastError).toBe(
+      'invalid output: the result carried no triage output',
+    );
+  });
+
+  test('a new refusal replaces the last one; a failed run leaves it', async () => {
+    const req = request();
+    await attempt(completed({ summary: 's', outcome: 'split', children: [child(NAMES_CI)] }));
+    const first = getTriageRequest(w.db, req)?.lastError;
+    await attempt(failedRun, plus(t0, MIN));
+    expect(getTriageRequest(w.db, req)).toMatchObject({ lastError: first, runFailures: 1 });
+    await attempt(completed({ summary: 's', outcome: 'NOPE' }), plus(t0, 6 * MIN));
+    expect(getTriageRequest(w.db, req)?.lastError).toMatch(/^invalid output at outcome/);
+  });
+
+  test('with maxTriage 2: two refusals raise no briefing, and a third does', async () => {
+    const req = request();
+    const refused = completed({ summary: 's', outcome: 'split', children: [child(NAMES_CI)] });
+    await attempt(refused);
+    await attempt(refused, plus(t0, MIN));
+    expect(listBriefings(w.db, { zoneId: 'main' })).toEqual([]);
+    expect(getTriageRequest(w.db, req)).toMatchObject({
+      state: 'open',
+      attempts: 2,
+      extraAttempt: 1,
+    });
+    await attempt(refused, plus(t0, 2 * MIN));
+    expect(getTriageRequest(w.db, req)).toMatchObject({ state: 'failed', attempts: 3 });
+    const [b] = listBriefings(w.db, { zoneId: 'main' });
+    expect(b).toMatchObject({ source: 'server', decision: 'triage of #179 failed' });
+    expect(b?.why).toContain(PROTECTED_PATH_FIX);
+    for (const piece of [...CHILD_TEXT, 'ISSUE-TITLE', 'ISSUE-BODY']) {
+      expect(JSON.stringify(b), piece).not.toContain(piece);
+    }
+    // A protected path is still refused, however many attempts there are: nothing was filed.
+    expect(listCrewIssues(w.db, 'main')).toEqual([]);
+  });
+
+  test('failed runs are not attempts; the sixth in a row asks Command; a refusal between them resets the streak', async () => {
+    const req = request();
+    // Each failed run waits its turn before the next attempt (5, 15, 45, 120, 240 minutes).
+    let at = t0;
+    const runs = async (n: number) => {
+      for (let i = 0; i < n; i++) {
+        const before = getTriageRequest(w.db, req)?.retryAt;
+        if (before) at = new Date(before);
+        await attempt(failedRun, at);
+      }
+    };
+    await runs(2);
+    expect(getTriageRequest(w.db, req)).toMatchObject({
+      state: 'open',
+      attempts: 0,
+      runFailures: 2,
+      retryAt: plus(at, TRIAGE_RUN_WAITS_MIN[1] * MIN).toISOString(),
+    });
+    // A refused result between them sets run_failures back to 0.
+    at = new Date(getTriageRequest(w.db, req)?.retryAt ?? '');
+    await attempt(completed({ summary: 's', outcome: 'NOPE' }), at);
+    expect(getTriageRequest(w.db, req)).toMatchObject({
+      attempts: 1,
+      runFailures: 0,
+      retryAt: null,
+    });
+    await runs(MAX_TRIAGE_RUN_FAILURES - 1);
+    expect(getTriageRequest(w.db, req)).toMatchObject({ state: 'open', runFailures: 5 });
+    expect(listBriefings(w.db, { zoneId: 'main' })).toEqual([]);
+    await runs(1);
+    expect(getTriageRequest(w.db, req)).toMatchObject({
+      state: 'failed',
+      attempts: 1,
+      runFailures: MAX_TRIAGE_RUN_FAILURES,
+    });
+    const [b] = listBriefings(w.db, { zoneId: 'main' });
+    expect(b?.why).toContain('clone refused');
+    expect(b?.options.map((o) => o.effect)).toEqual(['retry_triage', 'none']);
+  });
+
+  test('a run that returns a result ends the failed-run streak', async () => {
+    const req = request();
+    await attempt(failedRun);
+    const at = new Date(getTriageRequest(w.db, req)?.retryAt ?? '');
+    await attempt(completed({ summary: 's', outcome: 'not-agent-work', reason: 'a question' }), at);
+    expect(getTriageRequest(w.db, req)).toMatchObject({
+      state: 'done',
+      runFailures: 0,
+      retryAt: null,
+    });
+  });
+
+  test('a clone refused for an hour does not fail the request', async () => {
+    const req = request();
+    let at = t0;
+    // Every attempt within the hour fails to run.
+    while (at.getTime() < plus(t0, 60 * MIN).getTime()) {
+      await attempt(failedRun, at);
+      at = new Date(getTriageRequest(w.db, req)?.retryAt ?? '');
+    }
+    expect(getTriageRequest(w.db, req)).toMatchObject({ state: 'open', attempts: 0 });
+    await attempt(completed({ summary: 's', outcome: 'split', children: [child(ISSUE_BODY)] }), at);
+    expect(getTriageRequest(w.db, req)).toMatchObject({ state: 'done', outcome: 'split' });
+  });
+
+  test('rate-limited and cancelled runs are failed runs too', async () => {
+    const req = request();
+    await attempt({ status: 'rate_limited', gates: [] });
+    expect(getTriageRequest(w.db, req)).toMatchObject({ attempts: 0, runFailures: 1 });
+    const id = await crewDrop(plus(t0, 5 * MIN));
+    updateDrop(w.db, id, { state: 'cancelled' });
+    settleLostTriage(w.db, 'main', plus(t0, 6 * MIN));
+    expect(getTriageRequest(w.db, req)).toMatchObject({ attempts: 0, runFailures: 2 });
+  });
+
+  test('one lost run is counted once over two passes', async () => {
+    const req = request();
+    const id = await crewDrop();
+    expect(getTriageRequest(w.db, req)?.dropId).toBe(id);
+    updateDrop(w.db, id, { state: 'lost' });
+    const pass = async (at: Date) => {
+      const p = await zonePass(w.forges, w.zone, 'main');
+      const next = await enqueueCrew(w.db, w.forges, w.zone, p, promptVersions(), usageCfg, at);
+      if (next) updateDrop(w.db, next, { state: 'succeeded' });
+    };
+    await pass(plus(t0, MIN));
+    expect(getTriageRequest(w.db, req)).toMatchObject({
+      state: 'open',
+      attempts: 0,
+      runFailures: 1,
+      dropId: null,
+      retryAt: plus(t0, 6 * MIN).toISOString(),
+    });
+    await pass(plus(t0, 2 * MIN));
+    settleLostTriage(w.db, 'main', plus(t0, 3 * MIN));
+    expect(getTriageRequest(w.db, req)).toMatchObject({ attempts: 0, runFailures: 1 });
   });
 });
 

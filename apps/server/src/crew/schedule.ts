@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Role } from '@jumpmaster/protocol';
 import {
+  type BriefingOption,
   raiseBriefing,
   recordDiagnosis,
   refuteExhaustedWhy,
@@ -56,7 +57,10 @@ import {
   issueArbitrationSubject,
   itemArbitrationSubject,
   moveAuditCursor,
+  setTriageRequest,
   settleArbitration,
+  type TriagePatch,
+  type TriageRequest,
 } from './store.js';
 
 export type { CrewInputJson } from '../payloads.js';
@@ -497,13 +501,106 @@ function nextTriage(db: Db, zone: DropZoneConfig, now: Date): number | null {
   ).run(now.toISOString(), zone.id, zone.id);
   if (getZoneMode(db, zone.id, zone.mode) !== 'active') return null;
   if (crewIssueSlots(db, zone) < 1) return null;
+  // A request waiting out a failed run (`retry_at`) lets the others go ahead meanwhile.
   const row = db
     .prepare(
-      `SELECT id FROM triage_requests WHERE zone_id = ? AND state = 'open' AND attempts < ?
+      `SELECT id FROM triage_requests WHERE zone_id = ? AND state = 'open'
+         AND attempts < ? + extra_attempt AND (retry_at IS NULL OR retry_at <= ?)
        ORDER BY id LIMIT 1`,
     )
-    .get(zone.id, zone.crew.maxTriage) as { id: number } | undefined;
+    .get(zone.id, zone.crew.maxTriage, now.toISOString()) as { id: number } | undefined;
   return row?.id ?? null;
+}
+
+/** Minutes a triage request waits after its 1st to 5th failed run in a row (#1087). */
+export const TRIAGE_RUN_WAITS_MIN = [5, 15, 45, 120, 240] as const;
+/** Failed runs in a row after which a triage request fails and Command is asked. */
+export const MAX_TRIAGE_RUN_FAILURES = TRIAGE_RUN_WAITS_MIN.length + 1;
+/** The longest error a triage failure briefing or `last_error` quotes. */
+export const MAX_TRIAGE_ERROR = 500;
+
+/** A failed triage request's briefing options: a real choice (#1087). */
+export const TRIAGE_FAILED_OPTIONS: BriefingOption[] = [
+  { id: 'retry', label: 'Try again', effect: 'retry_triage' },
+  { id: 'ack', label: 'Triage it by hand', effect: 'none' },
+];
+
+/**
+ * Puts a triage request to Command once: it is `failed`, with `patch`, and its briefing offers
+ * `Try again` (`retry_triage`) or `Triage it by hand`. `why` is the server's text only, never the
+ * issue's.
+ */
+export function failTriage(
+  db: Db,
+  req: TriageRequest,
+  why: string,
+  patch: TriagePatch,
+  now: Date,
+): void {
+  const briefingId = raiseBriefing(
+    db,
+    {
+      zoneId: req.zoneId,
+      kind: 'crew',
+      subject: `triage:#${req.issueNumber}`,
+      decision: `triage of #${req.issueNumber} failed`,
+      why,
+      options: TRIAGE_FAILED_OPTIONS,
+      onHold: `#${req.issueNumber}`,
+      source: 'server',
+    },
+    now,
+  );
+  setTriageRequest(
+    db,
+    req.id,
+    { ...patch, state: 'failed', reason: 'failed', briefingId, retryAt: null, dropId: null },
+    now,
+  );
+}
+
+/**
+ * A triage run that ended without a result (failed, lost, cancelled or rate-limited): it never
+ * counts as an attempt. `run_failures` goes up and the request waits `TRIAGE_RUN_WAITS_MIN` before
+ * its next attempt; the sixth in a row fails it and asks Command. `last_error` is left as it was.
+ * Only an `open` request counts.
+ */
+export function triageRunFailed(db: Db, requestId: number, error: string, now: Date): void {
+  const req = getTriageRequest(db, requestId);
+  if (!req || req.state !== 'open') return;
+  const runFailures = req.runFailures + 1;
+  const wait = TRIAGE_RUN_WAITS_MIN[runFailures - 1];
+  if (wait !== undefined) {
+    const retryAt = new Date(now.getTime() + wait * 60_000).toISOString();
+    setTriageRequest(db, req.id, { runFailures, retryAt, dropId: null }, now);
+    return;
+  }
+  failTriage(
+    db,
+    req,
+    `Its last ${runFailures} triage runs in a row ended without a result. Last error: ${error.slice(0, MAX_TRIAGE_ERROR)}`,
+    { runFailures },
+    now,
+  );
+}
+
+/**
+ * Triage runs whose drop ended without its result applied (lost, or cancelled before a result):
+ * each counts once as a failed run (`triageRunFailed`), its `drop_id` cleared.
+ */
+export function settleLostTriage(db: Db, zoneId: string, now: Date): void {
+  const rows = db
+    .prepare(
+      `SELECT t.id, d.state FROM triage_requests t JOIN drops d ON d.id = t.drop_id
+       WHERE t.zone_id = ? AND t.state = 'open' AND d.state NOT IN (${ACTIVE_STATES_SQL})`,
+    )
+    .all(zoneId) as { id: number; state: string }[];
+  for (const r of rows) {
+    db.transaction(() => {
+      setTriageRequest(db, r.id, { dropId: null }, now);
+      triageRunFailed(db, r.id, `the drop ended ${r.state} without a result`, now);
+    })();
+  }
 }
 
 /**
@@ -596,6 +693,7 @@ export async function enqueueCrew(
   // No claude config means no Fable, so nothing is arbitrated: it is put to Command as before.
   const fableOk = opts.claude ? fableStatus(db, { claude: opts.claude }, now).available : false;
   settleLostAudits(db, zone.id, now);
+  settleLostTriage(db, zone.id, now);
   // At the cap only parked briefings are worked on: nextCrewWork's other branches (and their side
   // effects: refute exhaustion put to Command, arbitrations settled, triage reopened) wait.
   const capped = cap > 0 && crewDropsToday(db, zone.id, now) >= cap;
@@ -676,7 +774,11 @@ export async function enqueueCrew(
             ...work,
             securityTouching: isSecurityTouching(getCrewIssue(db, work.crewIssueId)?.body ?? ''),
           }
-        : work,
+        : work.role === 'triage' &&
+            (getTriageRequest(db, work.requestId)?.attempts ?? 0) >= zone.crew.maxTriage
+          ? // The one extra attempt after the last allowed one was refused: on Fable if available.
+            { ...work, extra: true }
+          : work,
     input,
   };
   if (work.role === 'triage' && images) {
@@ -697,6 +799,9 @@ export async function enqueueCrew(
         db.prepare('UPDATE crew_issues SET refute_count = refute_count + 1 WHERE id = ?').run(
           work.crewIssueId,
         );
+      } else if (work.role === 'triage') {
+        // The attempt in flight: a drop that ends without its result applied is a failed run.
+        setTriageRequest(db, work.requestId, { dropId: id }, now);
       } else if (work.role === 'arbitrate') {
         // One arbitration per text (an issue) or per item ever: a second for the same (subject,
         // basis) rolls the drop back.

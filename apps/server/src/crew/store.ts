@@ -335,8 +335,19 @@ export type TriageRequest = {
   briefingId: number | null;
   /** An `already-done` verdict's citations, while and after the server verifies them. */
   evidence: TriageEvidence | null;
-  /** Why the server refused the last attempt's verdict (numbers only), for the retry's input. */
+  /**
+   * Why the server refused the last attempt's result, in the server's own words (never the issue's
+   * or the agent's), for the next attempt's input. A run that failed leaves it.
+   */
   lastError: string | null;
+  /** Runs in a row that ended without a result (#1087); a result sets it back to 0. */
+  runFailures: number;
+  /** When the next attempt may start after a failed run, or null for no wait. */
+  retryAt: string | null;
+  /** 1 once the request has its one extra attempt after its last allowed one was refused. */
+  extraAttempt: number;
+  /** The drop of the attempt in flight, cleared once its result is applied. */
+  dropId: string | null;
   createdAt: string;
   updatedAt: string;
 };
@@ -344,14 +355,25 @@ export type TriageRequest = {
 export type TriagePatch = Partial<
   Pick<
     TriageRequest,
-    'state' | 'outcome' | 'reason' | 'attempts' | 'briefingId' | 'evidence' | 'lastError'
+    | 'state'
+    | 'outcome'
+    | 'reason'
+    | 'attempts'
+    | 'briefingId'
+    | 'evidence'
+    | 'lastError'
+    | 'runFailures'
+    | 'retryAt'
+    | 'extraAttempt'
+    | 'dropId'
   >
 >;
 
 const TRIAGE_COLS = `id, zone_id AS zoneId, issue_number AS issueNumber, title, body,
   body_sha AS bodySha, author, state, outcome, reason, gate_reasons AS gateReasons, attempts,
   briefing_id AS briefingId, evidence_json AS evidence, last_error AS lastError,
-  created_at AS createdAt, updated_at AS updatedAt`;
+  run_failures AS runFailures, retry_at AS retryAt, extra_attempt AS extraAttempt,
+  drop_id AS dropId, created_at AS createdAt, updated_at AS updatedAt`;
 
 type TriageRow = Omit<TriageRequest, 'gateReasons' | 'evidence'> & {
   gateReasons: string | null;
@@ -372,6 +394,10 @@ const TRIAGE_COLUMN: Record<keyof TriagePatch, string> = {
   briefingId: 'briefing_id',
   evidence: 'evidence_json',
   lastError: 'last_error',
+  runFailures: 'run_failures',
+  retryAt: 'retry_at',
+  extraAttempt: 'extra_attempt',
+  dropId: 'drop_id',
 };
 
 export const triageBodySha = (body: string): string =>
@@ -458,6 +484,25 @@ export function getTriageRequest(db: Db, id: number): TriageRequest | undefined 
     | TriageRow
     | undefined;
   return row && triageOf(row);
+}
+
+/**
+ * Command's `Try again` on a failed triage request's briefing (#1087): the request is `open`
+ * again with its attempts, failed runs and extra attempt reset, its last refusal kept for the next
+ * attempt's input, and its briefing kept, so the ruling's note reaches that input. Only a `failed`
+ * request whose issue has no newer text, so a ruling applied twice opens it once. True when opened.
+ */
+export function reopenFailedTriage(db: Db, briefingId: number, now: Date): boolean {
+  const r = db
+    .prepare(
+      `UPDATE triage_requests SET state = 'open', reason = NULL, attempts = 0, run_failures = 0,
+         extra_attempt = 0, retry_at = NULL, drop_id = NULL, updated_at = ?
+       WHERE briefing_id = ? AND state = 'failed'
+         AND NOT EXISTS (SELECT 1 FROM triage_requests n WHERE n.zone_id = triage_requests.zone_id
+           AND n.issue_number = triage_requests.issue_number AND n.id > triage_requests.id)`,
+    )
+    .run(now.toISOString(), briefingId);
+  return r.changes > 0;
 }
 
 export function listTriageRequests(db: Db, zoneId: string): TriageRequest[] {

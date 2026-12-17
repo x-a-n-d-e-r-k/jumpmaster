@@ -159,8 +159,9 @@ describe('triage trail (#185)', () => {
 
   test('a failed request and a superseded request get no comment and no label change', async () => {
     const req = request179();
-    // Two attempts that came to nothing: maxTriage is 2, so the request fails.
+    // Three refused attempts: maxTriage is 2 plus the one extra attempt, so the request fails.
     await triaged({ outcome: 'bogus' });
+    await triaged({ outcome: 'bogus' }, plus(t0, MIN));
     await triaged({ outcome: 'bogus' }, plus(t0, MIN));
     expect(getTriageRequest(w.db, req)?.state).toBe('failed');
 
@@ -727,16 +728,20 @@ describe('already-done: the server verifies the evidence, then the trail comment
     },
   );
 
-  test('refused maxTriage times: failed and put to Command; the issue is untouched', async () => {
+  test('refused maxTriage times and once more: failed and put to Command; the issue is untouched', async () => {
     request179();
-    await triaged(done({ pulls: [999] }));
+    await triaged(done({ pulls: [997] }));
     await trail();
-    await triaged(done({ pulls: [998] }), plus(t0, 10 * MIN));
+    await triaged(done({ pulls: [999] }), plus(t0, 10 * MIN));
     await trail(plus(t0, 15 * MIN));
+    // The extra attempt (#1087), refused too.
+    expect(listTriageRequests(w.db, 'main')[0]).toMatchObject({ state: 'open', attempts: 2 });
+    await triaged(done({ pulls: [998] }), plus(t0, 20 * MIN));
+    await trail(plus(t0, 25 * MIN));
     const req = listTriageRequests(w.db, 'main')[0];
     expect(req).toMatchObject({
       state: 'failed',
-      attempts: 2,
+      attempts: 3,
       lastError: 'evidence refused: #998 not found',
     });
     const b = w.db.prepare('SELECT why FROM briefings WHERE id = ?').get(req?.briefingId) as {

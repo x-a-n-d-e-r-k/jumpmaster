@@ -1693,8 +1693,10 @@ is on, `forge.labels` reports either one missing, and its action creates them.
 - **not-agent-work:** the issue isn't a task for an agent (a question, a duplicate, work for a
   person). Nothing is filed.
 
-If triage fails `crew.maxTriage` times, you get one briefing, `triage of #N failed`, and the issue
-keeps its triage label.
+If Jumpmaster refuses triage's result `crew.maxTriage` times and once more, or its drop fails 6
+times in a row, you get one briefing, `triage of #N failed`, and the issue keeps its triage label.
+Choose **Try again** to triage it afresh (your note reaches the next attempt), or
+**Triage it by hand**.
 
 **What the comment says.** Jumpmaster leaves one comment on the original issue, as the author bot:
 

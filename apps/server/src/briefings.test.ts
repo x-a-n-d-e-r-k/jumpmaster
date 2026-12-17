@@ -19,12 +19,17 @@ import {
 import type { DropZoneConfig } from './config.js';
 import { applyCrewActions } from './crew/actions.js';
 import { flushCrewOps } from './crew/flush.js';
+import { triageInput } from './crew/inputs.js';
+import { failTriage } from './crew/schedule.js';
 import {
   claimCrewRetryApply,
   getCrewIssue,
+  getTriageRequest,
   insertCrewIssue,
   insertCrewRetry,
+  recordTriageRequest,
   setCrewIssue,
+  setTriageRequest,
   settleCrewRetry,
 } from './crew/store.js';
 import {
@@ -1003,5 +1008,125 @@ describe('the pages while a diagnosis is pending (#397)', () => {
       expect(html, url).not.toContain(notice);
       expect(html, url).toContain(`<form class="rule" data-briefing="${b.id}"`);
     }
+  });
+});
+
+describe('retry_triage: Try again on a failed triage request (#1087)', () => {
+  const failed = (w: ZoneWorld, body = 'b') => {
+    const id =
+      recordTriageRequest(w.db, 'main', { number: 179, title: 't', body, author: 'human' }, t0) ??
+      -1;
+    setTriageRequest(
+      w.db,
+      id,
+      { attempts: 3, extraAttempt: 1, runFailures: 2, lastError: 'split refused: no free slot' },
+      t0,
+    );
+    const req = getTriageRequest(w.db, id);
+    if (!req) throw new Error('no request');
+    failTriage(w.db, req, 'Its 3 triage attempts were refused.', {}, t0);
+    return id;
+  };
+  const rulingOn = (w: ZoneWorld, req: number, note = '') => {
+    const b = getTriageRequest(w.db, req)?.briefingId ?? -1;
+    const r = ruleBriefing(w.db, b, 'retry', note, plus(t0, MIN));
+    if (!r.ok) throw new Error('not ruled');
+    return r.rulingId;
+  };
+
+  test('opens a failed request with fresh attempts, keeping the refusal and the ruling for the next input', async () => {
+    const w = await crewWorld();
+    const req = failed(w);
+    const [b] = open(w);
+    expect(b?.options.map((o) => [o.label, o.effect])).toEqual([
+      ['Try again', 'retry_triage'],
+      ['Triage it by hand', 'none'],
+    ]);
+    rulingOn(w, req, 'RETRY-NOTE: split it in two');
+    expect(await applyPendingRulings(w.db, deps(w), 'main', plus(t0, 2 * MIN))).toBe(1);
+    expect(getTriageRequest(w.db, req)).toMatchObject({
+      state: 'open',
+      reason: null,
+      attempts: 0,
+      runFailures: 0,
+      extraAttempt: 0,
+      retryAt: null,
+      lastError: 'split refused: no free slot',
+      briefingId: b?.id,
+    });
+    const input = triageInput(w.db, w.zone, req, 'd-next');
+    const trusted = input.slice(0, input.indexOf('(data)'));
+    expect(trusted).toContain('RETRY-NOTE: split it in two');
+    expect(trusted).toContain('split refused: no free slot');
+  });
+
+  test('applied twice, it opens the request once', async () => {
+    const w = await crewWorld();
+    const req = failed(w);
+    const rulingId = rulingOn(w, req);
+    const apply = () =>
+      applyEffect(w.db, deps(w), 'main', 'triage:#179', 'retry_triage', plus(t0, 2 * MIN), {
+        rulingId,
+        source: 'server',
+      });
+    expect(await apply()).toBe(true);
+    expect(getTriageRequest(w.db, req)?.state).toBe('open');
+    // It fails again: a new briefing. The first ruling, applied again, does nothing.
+    const again = getTriageRequest(w.db, req);
+    if (!again) throw new Error('no request');
+    failTriage(w.db, again, 'refused again', { attempts: 3 }, plus(t0, 3 * MIN));
+    expect(await apply()).toBe(true);
+    expect(getTriageRequest(w.db, req)).toMatchObject({ state: 'failed', attempts: 3 });
+    // Through the ruling queue it applies once as well.
+    await applyPendingRulings(w.db, deps(w), 'main', plus(t0, 4 * MIN));
+    expect(getTriageRequest(w.db, req)?.state).toBe('failed');
+  });
+
+  test('on a request a new issue text replaced, it does nothing', async () => {
+    const w = await crewWorld();
+    const req = failed(w);
+    const fresh = recordTriageRequest(
+      w.db,
+      'main',
+      { number: 179, title: 't', body: 'edited', author: 'human' },
+      plus(t0, MIN),
+    );
+    expect(fresh).not.toBeNull();
+    rulingOn(w, req);
+    await applyPendingRulings(w.db, deps(w), 'main', plus(t0, 2 * MIN));
+    expect(getTriageRequest(w.db, req)).toMatchObject({ state: 'failed', attempts: 3 });
+    expect(getTriageRequest(w.db, fresh ?? -1)).toMatchObject({ state: 'open', attempts: 0 });
+  });
+
+  test('a crew- or assistant-raised briefing with a retry_triage option is refused', () => {
+    const w = zoneWorld({ crew: crewOn });
+    for (const source of ['crew', 'mcp'] as const) {
+      expect(() =>
+        raiseBriefing(
+          w.db,
+          {
+            zoneId: 'main',
+            kind: 'crew',
+            subject: `${source}:triage:#179`,
+            decision: 'Try again?',
+            why: 'w',
+            options: [
+              { id: 'retry', label: 'Try again', effect: 'retry_triage' },
+              { id: 'ack', label: 'Triage it by hand', effect: 'none' },
+            ],
+            source,
+          },
+          t0,
+        ),
+      ).toThrow(/effect none/);
+    }
+    expect(listBriefings(w.db, { zoneId: 'main' })).toEqual([]);
+  });
+
+  test('applied outside a ruling on a server briefing, it is refused', async () => {
+    const w = await crewWorld();
+    await expect(
+      applyEffect(w.db, deps(w), 'main', 'triage:#179', 'retry_triage', t0, { rulingId: 1 }),
+    ).rejects.toThrow(/only through a ruling/);
   });
 });
