@@ -47,6 +47,7 @@ import {
 } from './actions.js';
 import { PROMOTE_OPTIONS, subjectOf } from './flush.js';
 import { lastHealFeedback } from './inputs.js';
+import { recordItemWait } from './item-waits.js';
 import { cutChars, MAX_REFUSED_CHARS } from './refused.js';
 import {
   briefItemRuling,
@@ -641,6 +642,8 @@ function rerunStaleDiagnose(db: Db, work: DiagnoseWork, result: DropResult): voi
  *   crew never allows a gate change, only takes it out.
  * - a `rerun_checks` on an item with an open PR (not a gate park) leaves the briefing open: it is
  *   withdrawn once the item is retried, and says why if the forge refused.
+ * - a `wait_for` (#1088) records a pending wait (`recordItemWait`); the next active pass reads its
+ *   issues before the briefing is withdrawn. Never on a gate-change park.
  * A refused action leaves the diagnosis only, and the briefing open. An `already_done` records a
  * `verifying` claim with the briefing's basis (#536), on any parked item: nothing is written to
  * the forge until the trail pass has verified its evidence. Returns why it was discarded, if it
@@ -732,6 +735,23 @@ function applyDiagnose(
       throw e;
     }
     return 'the crew claims the item already done; the server verifies it';
+  } else if (out.recommendation === 'wait_for') {
+    // A wait is no crew action (#1088): it is never counted against `MAX_CREW_ACTIONS`. A
+    // gate-change park is retried only to take the change out, so it never waits.
+    park = parkOf(db, deps.zone, work.itemId);
+    if (park === null || park.kind === 'gate') return undefined;
+    return recordItemWait(
+      db,
+      {
+        zoneId: deps.zone.id,
+        itemId: work.itemId,
+        briefingId: work.briefingId,
+        dropId: drop.id,
+        parkReason: park.reason,
+        out,
+      },
+      now,
+    );
   } else {
     return undefined;
   }

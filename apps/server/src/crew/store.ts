@@ -1084,3 +1084,154 @@ export function settleDoneClaim(
       .run(state, reason, now.toISOString(), id).changes === 1
   );
 }
+
+/**
+ * Where an item's wait for other issues stands (#1088): `pending` until a pass has read the
+ * issues, `waiting` once it has, `waking` while one pass retries the item, then `ended`.
+ */
+export type ItemWaitState = 'pending' | 'waiting' | 'waking' | 'ended';
+
+/**
+ * Why a wait ended: `refused` when a pass found it could not come true as named, `woken` when the
+ * item was retried, `not_completed` when a named issue was closed other than as completed,
+ * `expired` after `MAX_WAIT_MS`, `ended` by any other change (a Retry, the item leaving parked).
+ */
+export type ItemWaitOutcome = 'refused' | 'woken' | 'not_completed' | 'expired' | 'ended';
+
+/** An item's wait for other issues of its repository to be closed as completed (#1088). */
+export type ItemWait = {
+  id: number;
+  zoneId: string;
+  itemId: number;
+  briefingId: number;
+  dropId: string;
+  /** The issues named, in the diagnosis's order, each once. */
+  issues: number[];
+  diagnosis: string;
+  /** The diagnosis's instruction for the run that starts when the wait ends; '' when none. */
+  instruction: string;
+  /** The item's park reason when the wait was recorded: it is the reason again if the wait ends. */
+  parkReason: string;
+  state: ItemWaitState;
+  outcome: ItemWaitOutcome | null;
+  /** Why it ended, in the server's words. */
+  reason: string | null;
+  createdAt: string;
+  checkedAt: string | null;
+  endedAt: string | null;
+};
+
+const WAIT_COLS = `id, zone_id AS zoneId, item_id AS itemId, briefing_id AS briefingId,
+  drop_id AS dropId, issues, diagnosis, instruction, park_reason AS parkReason, state, outcome,
+  reason, created_at AS createdAt, checked_at AS checkedAt, ended_at AS endedAt`;
+
+type ItemWaitRow = Omit<ItemWait, 'issues'> & { issues: string };
+
+const waitFromRow = (r: ItemWaitRow): ItemWait => ({
+  ...r,
+  issues: JSON.parse(r.issues) as number[],
+});
+
+/**
+ * Records a `pending` wait. Throws a UNIQUE violation when the item has a wait not yet ended: one
+ * open wait per item, by the schema.
+ */
+export function insertItemWait(
+  db: Db,
+  w: Pick<
+    ItemWait,
+    | 'zoneId'
+    | 'itemId'
+    | 'briefingId'
+    | 'dropId'
+    | 'issues'
+    | 'diagnosis'
+    | 'instruction'
+    | 'parkReason'
+  >,
+  now: Date,
+): number {
+  const res = db
+    .prepare(
+      `INSERT INTO item_waits (zone_id, item_id, briefing_id, drop_id, issues, diagnosis,
+         instruction, park_reason, state, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+    )
+    .run(
+      w.zoneId,
+      w.itemId,
+      w.briefingId,
+      w.dropId,
+      JSON.stringify(w.issues),
+      w.diagnosis,
+      w.instruction,
+      w.parkReason,
+      now.toISOString(),
+    );
+  return Number(res.lastInsertRowid);
+}
+
+export function getItemWait(db: Db, id: number): ItemWait | undefined {
+  const r = db.prepare(`SELECT ${WAIT_COLS} FROM item_waits WHERE id = ?`).get(id) as
+    | ItemWaitRow
+    | undefined;
+  return r && waitFromRow(r);
+}
+
+/** The item's newest wait, ended or not. */
+export function lastItemWait(db: Db, itemId: number): ItemWait | undefined {
+  const r = db
+    .prepare(`SELECT ${WAIT_COLS} FROM item_waits WHERE item_id = ? ORDER BY id DESC LIMIT 1`)
+    .get(itemId) as ItemWaitRow | undefined;
+  return r && waitFromRow(r);
+}
+
+/** Every wait of the item, oldest first. */
+export function listItemWaits(db: Db, itemId: number): ItemWait[] {
+  return (
+    db
+      .prepare(`SELECT ${WAIT_COLS} FROM item_waits WHERE item_id = ? ORDER BY id`)
+      .all(itemId) as ItemWaitRow[]
+  ).map(waitFromRow);
+}
+
+/** The zone's waits not yet ended, oldest first; `states` narrows them. */
+export function listOpenItemWaits(
+  db: Db,
+  zoneId: string,
+  states: readonly ItemWaitState[] = ['pending', 'waiting', 'waking'],
+): ItemWait[] {
+  return (
+    db
+      .prepare(
+        `SELECT ${WAIT_COLS} FROM item_waits
+           WHERE zone_id = ? AND state IN (SELECT value FROM json_each(?)) ORDER BY id`,
+      )
+      .all(zoneId, JSON.stringify(states)) as ItemWaitRow[]
+  ).map(waitFromRow);
+}
+
+/**
+ * Moves a wait from `from` to `to`, stamping `checked_at` (and `ended_at` when it ends) with the
+ * outcome and reason given. Returns false, changing nothing, when it was no longer `from`: of two
+ * passes, only one moves it.
+ */
+export function moveItemWait(
+  db: Db,
+  id: number,
+  from: ItemWaitState,
+  to: ItemWaitState,
+  now: Date,
+  end: { outcome?: ItemWaitOutcome; reason?: string } = {},
+): boolean {
+  const at = now.toISOString();
+  return (
+    db
+      .prepare(
+        `UPDATE item_waits SET state = ?, checked_at = ?, ended_at = ?, outcome = ?, reason = ?
+           WHERE id = ? AND state = ?`,
+      )
+      .run(to, at, to === 'ended' ? at : null, end.outcome ?? null, end.reason ?? null, id, from)
+      .changes === 1
+  );
+}

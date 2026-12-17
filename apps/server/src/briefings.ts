@@ -3,6 +3,7 @@ import { DropResultSchema, redact } from '@jumpmaster/protocol';
 import type { DropZoneConfig } from './config.js';
 import { applyCreditsEffect, CREDITS_STOP } from './credits.js';
 import { crewBodySha, liveCrewBody } from './crew/flush.js';
+import { isItemWaiting, itemWaitWhy } from './crew/item-waits.js';
 import {
   type ClosedIssue,
   COMMAND_DONE_REASON,
@@ -995,7 +996,8 @@ export async function applyPendingRulings(
  * the ruling was refused as out of date: then Command is asked again about what it is parked on,
  * or its Close as done gave up (`CLOSE_FAILED`): then it is asked again, the error in the why.
  * A dismissed briefing counts as answered the same way. An item with a crew retry recorded and not
- * yet applied is not briefed: the crew is retrying it (#396).
+ * yet applied is not briefed: the crew is retrying it (#396). Nor is an item waiting for other
+ * issues to be merged (#1088): it starts again by itself.
  */
 export function syncParkBriefings(db: Db, zone: DropZoneConfig, now: Date): void {
   const parked = listWorkItems(db, zone.id, 'parked');
@@ -1025,6 +1027,8 @@ export function syncParkBriefings(db: Db, zone: DropZoneConfig, now: Date): void
     // The crew retries it on its own diagnosis (#396) once a pass applies it: not Command's yet.
     const crewRetry = getCrewRetry(db, item.id);
     if (crewRetry && crewRetry.appliedAt === null) continue;
+    // It waits for other issues to be merged (#1088): it starts again by itself, not Command's.
+    if (isItemWaiting(db, item.id)) continue;
     const subject = `item:${item.id}`;
     const want = parkBriefing(db, zone.id, item);
     const current = open.get(subject);
@@ -1318,6 +1322,9 @@ function parkBriefing(db: Db, zoneId: string, item: WorkItem): NewBriefing {
     }
     why = `${crewRetried}\n\n${why}`;
   }
+  // A wait for other issues that ended without coming true (#1088): which, and why.
+  const waitEnded = itemWaitWhy(db, item.id);
+  if (waitEnded !== undefined) why = `${waitEnded}\n\n${why}`;
   const closeFailed = closeFailure(db, zoneId, item.id);
   if (closeFailed !== undefined) why = `${closeFailed}\n\n${why}`;
   return {

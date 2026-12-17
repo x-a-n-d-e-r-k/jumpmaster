@@ -23,6 +23,7 @@ import {
   DEFAULT_PIDS_LIMIT,
   type DropZoneConfig,
 } from './config.js';
+import { itemWaitNote } from './crew/item-waits.js';
 import { appliedItemArbitration, getCrewRetry } from './crew/store.js';
 import type { Db } from './db/open.js';
 import {
@@ -278,6 +279,30 @@ export function renderComments(c: IssueComments, dropId: string): string {
   return `## ${COMMENTS_TITLE} (data, from collaborators with write access)\n\n${fence(dropId, 'issue-comments', neutralise(unsanitizeForgeText(text)))}`;
 }
 
+/** The heading of the server's line for a run started when an item's wait ended (#1088). */
+export const WAITED_TITLE = '## Waited for (from the server)';
+
+/**
+ * The wake of the item's wait for other issues (#1088), for a drop of the retry it started: the
+ * server's line (issue numbers and fixed words only, so it is not fenced), and the diagnosis's
+ * instruction, if it gave one, as the crew's retry note.
+ */
+function waitedFor(
+  db: Db,
+  item: Pick<WorkItem, 'id' | 'dropZoneId'>,
+  drop: Pick<Drop, 'createdAt'>,
+): { section: string; note: CrewRetryNote | undefined } | undefined {
+  const w = itemWaitNote(db, item, drop);
+  if (!w) return undefined;
+  return {
+    section: `${WAITED_TITLE}\n\n${w.line}`,
+    note:
+      w.instruction.trim() === ''
+        ? undefined
+        : { diagnosis: w.diagnosis, instruction: w.instruction, waited: true },
+  };
+}
+
 /** A heal's or resolve's prompt with the crew's retry note (#420), if it carries one. */
 function withCrewRetry(
   prompt: string,
@@ -286,8 +311,10 @@ function withCrewRetry(
   drop: Pick<Drop, 'id' | 'createdAt'>,
   secrets: string[],
 ): string {
-  const note = crewPrRetryNote(db, item, drop);
-  return note ? `${prompt}\n\n${renderLastFailure(undefined, drop.id, secrets, note)}` : prompt;
+  const waited = waitedFor(db, item, drop);
+  const head = waited ? `${prompt}\n\n${waited.section}` : prompt;
+  const note = crewPrRetryNote(db, item, drop) ?? waited?.note;
+  return note ? `${head}\n\n${renderLastFailure(undefined, drop.id, secrets, note)}` : head;
 }
 
 /**
@@ -981,15 +1008,20 @@ export function buildPayload(
       // A retry learns how the last attempt failed (#395), and what the crew told it when the
       // crew retried it (#396): untrusted, redacted, fenced.
       const failure = lastFailure(db, item.id, drop);
-      const crewRetry = crewRetryNote(db, item.id, drop);
+      // A run started when the item's wait ended carries the server's line first (#1088).
+      const waited = waitedFor(db, item, drop);
+      const crewRetry = crewRetryNote(db, item.id, drop) ?? waited?.note;
+      const head = waited ? `${common.prompt}\n\n${waited.section}` : common.prompt;
       return {
         ...common,
         role,
         ...(failure || crewRetry
           ? {
-              prompt: `${common.prompt}\n\n${renderLastFailure(failure, drop.id, redactionList(secrets), crewRetry)}`,
+              prompt: `${head}\n\n${renderLastFailure(failure, drop.id, redactionList(secrets), crewRetry)}`,
             }
-          : {}),
+          : waited
+            ? { prompt: head }
+            : {}),
         credentials: fetchCredentials,
         resume: drop.headSha !== null,
         resumeSha: drop.headSha ?? undefined,

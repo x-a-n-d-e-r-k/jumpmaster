@@ -3,6 +3,7 @@ import { isBacklogIssue } from './backlog.js';
 import { withdrawBriefing } from './briefings.js';
 import { type DropZoneConfig, triageGateOn } from './config.js';
 import { issueGateReasons } from './crew/actions.js';
+import { endItemWait } from './crew/item-waits.js';
 import {
   getCrewIssueByNumber,
   listTriageRequests,
@@ -513,6 +514,8 @@ export async function retryParkedItem(
       return false;
     }
   }
+  // Any Retry ends the item's wait for other issues (#1088): it does nothing more.
+  endItemWait(db, item.id, 'the item was retried', now);
   resetAttempts(db, item.id);
   deleteFailedOutbox(db, item.id);
   // Each Retry allows one more restart of the head's checks (#1082); one half done stays.
