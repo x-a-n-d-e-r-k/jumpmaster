@@ -968,6 +968,73 @@ describe('ctl secrets (Task 4)', () => {
     expect(SECRETS_USAGE).toContain('ctl secrets mint gitlab-project-token/<zone>');
   });
 
+  test('secrets test and remove gitlab-project-token/<zone>/<role> reach their routes; set is refused (issue #1109)', async () => {
+    const PT = ['glpat', 'P'.repeat(20)].join('-');
+    const tested = await run(
+      ['secrets', 'test', 'gitlab-project-token/web/author'],
+      '',
+      fakeFetch(200, { tested: true, result: 'ok', fingerprint: 'abcd1234' }),
+    );
+    expect(tested.code).toBe(0);
+    expect(tested.calls[0]).toMatchObject({
+      url: 'http://127.0.0.1:7420/api/control/secrets/gitlab-project-token/web/author/test',
+      init: { method: 'POST' },
+    });
+    const removed = await run(['secrets', 'remove', 'gitlab-project-token/web/reviewer']);
+    expect(removed.calls[0]).toMatchObject({
+      url: 'http://127.0.0.1:7420/api/control/secrets/gitlab-project-token/web/reviewer',
+      init: { method: 'DELETE' },
+    });
+    // Each segment is encoded on its own.
+    expect(ctlRequest(['secrets', 'test', 'gitlab-project-token/a b/au?thor'])).toEqual({
+      path: '/api/control/secrets/gitlab-project-token/a%20b/au%3Fthor/test',
+      method: 'POST',
+      body: {},
+    });
+    expect(ctlRequest(['secrets', 'remove', 'gitlab-project-token/a b/reviewer'])).toEqual({
+      path: '/api/control/secrets/gitlab-project-token/a%20b/reviewer',
+      method: 'DELETE',
+    });
+    // set is refused before any request and before stdin is read.
+    let stdinRead = false;
+    const calls: unknown[] = [];
+    const errs: string[] = [];
+    const code = await runCtl(
+      ['secrets', 'set', 'gitlab-project-token/web/author'],
+      env,
+      (async (...a: unknown[]) => {
+        calls.push(a);
+        return new Response('{}');
+      }) as typeof fetch,
+      () => {},
+      (l) => errs.push(l),
+      async () => {
+        stdinRead = true;
+        return `${PT}\n`;
+      },
+    );
+    expect(code).toBe(2);
+    expect(calls).toHaveLength(0);
+    expect(stdinRead).toBe(false);
+    expect(errs.join('\n')).toMatch(/minted by the server/);
+    expect(errs.join('\n')).toMatch(/not set by hand/);
+    const fromFile = await run(
+      ['secrets', 'set', 'gitlab-project-token/web/author', '--from-file', '/nonexistent'],
+      `${PT}\n`,
+    );
+    expect([fromFile.code, fromFile.calls.length]).toEqual([2, 0]);
+    expect(ctlRequest(['secrets', 'set', 'gitlab-project-token/web/author'])).toBeNull();
+    // ctl prints the answer as given, never a token of its own.
+    for (const r of [tested, removed, fromFile])
+      expect(`${r.out.join('\n')}${r.err.join('\n')}${r.calls[0]?.url ?? ''}`).not.toContain(PT);
+    expect(errs.join('\n')).not.toContain(PT);
+    for (const form of [
+      'ctl secrets test gitlab-project-token/<zone>/<role>',
+      'ctl secrets remove gitlab-project-token/<zone>/<role>',
+    ])
+      expect(SECRETS_USAGE).toContain(form);
+  });
+
   test('secrets set, test and remove gitlab-pat/<zone>/read reach the read deploy token routes (issue #866)', async () => {
     const VALUE = ['gitlab+deploy-token-7:gldt', 'C'.repeat(20)].join('-');
     const fromStdin = await run(['secrets', 'set', 'gitlab-pat/web/read'], `${VALUE}\n`);

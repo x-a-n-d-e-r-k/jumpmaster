@@ -1705,6 +1705,71 @@ describe('GitHub App entries in the store (§4.4)', () => {
     });
   });
 
+  describe('deleteGitlabProjectToken (issue #1109)', () => {
+    const glZone = zone('web', {
+      repo: 'group/sub/web',
+      forge: 'gitlab',
+      gitlab: { baseUrl: 'https://gitlab.example.com' },
+    });
+    const PAT = 'plain-gitlab-author-value-000001';
+    const TOKEN = 'plain-project-token-value-00001';
+    const info = { id: 7, projectId: 42, botUserId: 907, expiresAt: '2027-01-31' };
+    const name = gitlabProjectTokenEntryName('web', 'author');
+
+    test('removes the entry; the role falls back to its gitlab-pat value', () => {
+      const { vault, open } = withVault({ dropZones: [glZone] });
+      vault.put(gitlabPatEntryName('web', 'author'), PAT, { now: t0 });
+      const store = open();
+      expect(store.putGitlabProjectToken('web', 'author', TOKEN, info).ok).toBe(true);
+      expect(store.resolvedGitlabPats().get('web')?.author).toBe(TOKEN);
+      expect(store.deleteGitlabProjectToken('web', 'author')).toEqual({ ok: true, deleted: true });
+      expect(vault.meta(name)).toBeUndefined();
+      expect(store.resolvedGitlabPats().get('web')).toEqual({ author: PAT });
+      expect(store.deleteGitlabProjectToken('web', 'author')).toEqual({ ok: true, deleted: false });
+    });
+
+    test('removes the entry; with no gitlab-pat the role is absent', () => {
+      const { vault, open } = withVault({ dropZones: [glZone] });
+      const store = open();
+      expect(store.putGitlabProjectToken('web', 'author', TOKEN, info).ok).toBe(true);
+      const r = store.deleteGitlabProjectToken('web', 'author');
+      expect(r).toEqual({ ok: true, deleted: true });
+      expect(vault.meta(name)).toBeUndefined();
+      expect(store.resolvedGitlabPats().get('web')).toEqual({});
+      expect(store.problems().map((p) => p.credential)).toContain(
+        gitlabPatEntryName('web', 'author'),
+      );
+    });
+
+    test('refuses a disabled vault', () => {
+      const off = world({ dropZones: [glZone] }).open({ vault: 'disabled' });
+      expect(off.deleteGitlabProjectToken('web', 'author')).toEqual({
+        ok: false,
+        issues: [{ path: '', message: VAULT_DISABLED }],
+      });
+    });
+
+    test('a refresh that fails puts the entry back', () => {
+      const { vault, open, secrets } = withVault({
+        dropZones: [glZone, zone('main', { repo: 'acme/main' })],
+      });
+      vault.put(name, formatGitlabProjectTokenValue({ token: TOKEN, ...info }), { now: t0 });
+      const store = open();
+      const before = vault.snapshot(name);
+      mkdirSync(join(secrets, 'github-app', 'acme'), { recursive: true });
+      writeFileSync(
+        join(secrets, 'github-app', 'acme', 'author.json'),
+        appEntry.replace('"42"', '"forty-two"'),
+        { mode: 0o600 },
+      );
+      const del = store.deleteGitlabProjectToken('web', 'author');
+      expect(del.ok).toBe(false);
+      expect(JSON.stringify(del)).not.toContain(TOKEN);
+      expect(vault.snapshot(name)).toEqual(before);
+      expect(store.resolvedGitlabPats().get('web')?.author).toBe(TOKEN);
+    });
+  });
+
   describe('putGitlabRead and deleteGitlabRead (issue #866)', () => {
     const glZone = zone('web', {
       repo: 'group/sub/web',
