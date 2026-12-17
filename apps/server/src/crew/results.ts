@@ -673,7 +673,7 @@ function applyDiagnose(
 export const foundWhileDiagnosing = (n: number, same: readonly number[]): string =>
   `Found while diagnosing #${n}; same cause as ${same.map((x) => `#${x}`).join(', ')}.`;
 
-const CAUSE_LINE = /^Found while diagnosing #\d+; same cause as (#\d+(?:, #\d+)*)\.$/;
+const CAUSE_LINE = /^Found while diagnosing #\d+; same cause as #\d+(?:, #\d+)*\.$/;
 
 /**
  * Files a diagnosis's `causeIssue` (#1089) as a staged crew issue through `applyCrewActions`,
@@ -681,8 +681,9 @@ const CAUSE_LINE = /^Found while diagnosing #\d+; same cause as (#\d+(?:, #\d+)*
  * issue before work starts. Refused, with the reason returned for the drop's log, unless
  * `crew.autoRetry` is on, every number it cites was in the `Recent parks in this zone` section
  * sent with this drop, no open crew issue of the zone has its normalised title, and no open
- * `cause:` issue names any of its numbers in its last line. A refusal never touches the diagnosis
- * or what happens to the item. The reasons never echo the issue's text.
+ * `cause:` issue names any of its numbers in its last line, the item it was found on included. A
+ * refusal never touches the diagnosis or what happens to the item. The reasons never echo the
+ * issue's text.
  */
 function fileCauseIssue(
   db: Db,
@@ -725,7 +726,8 @@ function fileCauseIssue(
         .all(zone.id, ...OPEN_STATES) as { body: string }[]
     ).flatMap((r) => {
       const m = CAUSE_LINE.exec(r.body.trimEnd().split('\n').at(-1) ?? '');
-      return m ? [...(m[1] ?? '').matchAll(/#(\d+)/g)].map((x) => Number(x[1])) : [];
+      // Every number the line names: the item it was found on as well as its same-cause list.
+      return m ? [...m[0].matchAll(/#(\d+)/g)].map((x) => Number(x[1])) : [];
     }),
   );
   const taken = same.filter((x) => named.has(x));

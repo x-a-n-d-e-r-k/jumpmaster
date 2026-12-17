@@ -3847,6 +3847,73 @@ describe('a cause shared by parks files one issue for it (#1089)', () => {
     itemActedOn(fourth.item);
   });
 
+  test('a different title citing only the item an open cause issue was found on is refused', async () => {
+    diagnosedPark(2, 0);
+    const first = await parkedDrop(1, 1);
+    await applyResult(w.db, deps(), first.id, completed(diag()), at(3));
+    expect(causeIssues()).toHaveLength(1);
+    const third = await parkedDrop(3, 4);
+    await applyResult(
+      w.db,
+      deps(),
+      third.id,
+      completed(diag({ title: 'Stop the merge rule eating a line', sameCauseAs: [1] })),
+      at(6),
+    );
+    expect(causeIssues()).toHaveLength(1);
+    expect(messages(third.id).join('\n')).toContain(
+      'cause issue refused: an open cause issue already names #1',
+    );
+    itemActedOn(third.item);
+  });
+
+  test('a promoted cause issue whose work is done is closed: a new one for the same numbers is accepted', async () => {
+    diagnosedPark(2, 0);
+    const first = await parkedDrop(1, 1);
+    await applyResult(w.db, deps(), first.id, completed(diag()), at(3));
+    setCrewIssue(w.db, causeIssues()[0]?.id ?? -1, { state: 'promoted', number: 40 }, at(4));
+    const done = w.item(40, 'ready');
+    setWorkItemState(w.db, done, 'done', undefined, at(4));
+    const third = await parkedDrop(3, 5);
+    await applyResult(w.db, deps(), third.id, completed(diag()), at(7));
+    expect(causeIssues().map((x) => x.objective)).toEqual(['cause:1', 'cause:3']);
+  });
+
+  test('refused when the item is not known, the body goes over its limit with the line, or the drop predates recentParks', async () => {
+    const cases: {
+      name: string;
+      edit?: string;
+      cause?: Record<string, unknown>;
+      reason: string;
+    }[] = [
+      {
+        name: 'item not known',
+        edit: `json_set(input_json, '$.work.itemId', 9999)`,
+        reason: 'the item is not known',
+      },
+      {
+        name: 'body over limit',
+        cause: { body: `${ISSUE_BODY}\n${'x'.repeat(12_000 - ISSUE_BODY.length - 1)}` },
+        reason: 'the body is over 12000 characters with its line',
+      },
+      {
+        name: 'old drop',
+        edit: `json_remove(input_json, '$.work.recentParks')`,
+        reason: '#2 was not in the recent parks shown',
+      },
+    ];
+    for (const c of cases) {
+      w = await crewWorld();
+      diagnosedPark(2, 0);
+      const { id } = await parkedDrop(1, 1);
+      if (c.edit) w.db.prepare(`UPDATE drops SET input_json = ${c.edit} WHERE id = ?`).run(id);
+      await applyResult(w.db, deps(), id, completed(diag(c.cause)), at(3));
+      expect(getDrop(w.db, id)?.state, c.name).toBe('succeeded');
+      expect(causeIssues(), c.name).toEqual([]);
+      expect(messages(id).join('\n'), c.name).toContain(`cause issue refused: ${c.reason}`);
+    }
+  });
+
   test('with crew.autoRetry off nothing is filed and the diagnosis is recorded', async () => {
     const zone = { ...w.zone, crew: { ...w.zone.crew, autoRetry: false } };
     diagnosedPark(2, 0);
