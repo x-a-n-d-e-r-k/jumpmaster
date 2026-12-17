@@ -1,10 +1,21 @@
+import { randomBytes } from 'node:crypto';
+import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import type { DropZoneConfig } from '../config.js';
+import { openDb } from '../db/open.js';
+import { ScrubSet } from '../forge/scrub-set.js';
 import { makeZone } from '../test/fixtures.js';
+import { t0, tmpDbFile } from '../test/helpers.js';
 import type { Resolved, ResolvedCredential } from './credentials.js';
+import {
+  formatGitlabProjectTokenValue,
+  gitlabProjectTokenEntryName,
+} from './gitlab-project-token-entries.js';
 import { credentialProblems } from './problems.js';
-import type { ResolvedApps } from './resolution.js';
-import { fingerprintOf } from './vault.js';
+import { type ResolvedApps, resolveGitlabPatEntries } from './resolution.js';
+import { fingerprintOf, openVault } from './vault.js';
 
 const has = (value: string, extra: Partial<ResolvedCredential> = {}): ResolvedCredential => ({
   value,
@@ -348,5 +359,37 @@ describe('a GitLab zone is judged by its gitlab-pat entries (issue #764)', () =>
     const ps = of(z, pats({ author: AUTHOR, reviewer: REVIEWER }));
     expect(ps.map((p) => p.kind)).toEqual(['missing']);
     expect(ps[0]?.message).toContain('gate secret NPM_TOKEN');
+  });
+
+  test('a role with only a project token has no missing-credential problem (issue #1104)', () => {
+    const key = join(mkdtempSync(join(tmpdir(), 'jm-vault-')), 'vault_key');
+    writeFileSync(key, `${randomBytes(32).toString('base64url')}\n`, { mode: 0o600 });
+    chmodSync(key, 0o600);
+    const vault = openVault(key, openDb(tmpDbFile()));
+    if (vault === 'disabled') throw new Error('expected a vault');
+    const put = (role: 'author' | 'reviewer', token: string, id: number) =>
+      vault.put(
+        gitlabProjectTokenEntryName('web', role),
+        formatGitlabProjectTokenValue({
+          token,
+          id,
+          projectId: 42,
+          botUserId: 900 + id,
+          expiresAt: '2027-01-31',
+        }),
+        { now: t0 },
+      );
+    put('author', AUTHOR, 1);
+    const resolve = (z: DropZoneConfig) =>
+      resolveGitlabPatEntries([z], { vault, scrubSet: new ScrubSet() });
+    expect(of(gl({ identity: 'starter' }), new Map(resolve(gl({ identity: 'starter' }))))).toEqual(
+      [],
+    );
+    // Two-bot: the author is satisfied by its project token; only the reviewer is missing.
+    const ps = of(gl(), new Map(resolve(gl())));
+    expect(ps.map((p) => [p.kind, p.credential])).toEqual([['missing', 'gitlab-pat/web/reviewer']]);
+    noValues(ps);
+    put('reviewer', REVIEWER, 2);
+    expect(of(gl(), new Map(resolve(gl())))).toEqual([]);
   });
 });

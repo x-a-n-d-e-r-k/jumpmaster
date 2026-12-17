@@ -17,13 +17,19 @@ import {
 } from './github-app-entries.js';
 import { gitlabPatEntryName, gitlabReadEntryName } from './gitlab-pat-entries.js';
 import {
+  formatGitlabProjectTokenValue,
+  gitlabProjectTokenEntryName,
+} from './gitlab-project-token-entries.js';
+import {
   appInstallationFor,
   credentialFor,
+  gitlabPatValueOf,
   isAppAuthorZone,
   isAppReviewerZone,
   type ResolvedApps,
   resolveAppEntries,
   resolveGitlabPatEntries,
+  withoutGitlabPat,
 } from './resolution.js';
 import { openVault, type Vault } from './vault.js';
 
@@ -403,8 +409,10 @@ describe('resolveGitlabPatEntries (§9, issue #719)', () => {
       scrubSet: new ScrubSet(),
     });
     expect([...r]).toEqual([['web', { author: AUTHOR }]]);
-    // The reviewer is never read; the read deploy token is, in either mode (issue #831).
+    // The reviewer is never read, of either kind; the read deploy token is, in either mode
+    // (issue #831).
     expect(get.mock.calls).toEqual([
+      [gitlabProjectTokenEntryName('web', 'author')],
       [gitlabPatEntryName('web', 'author')],
       [gitlabReadEntryName('web')],
     ]);
@@ -485,6 +493,177 @@ describe('resolveGitlabPatEntries (§9, issue #719)', () => {
     const set = new ScrubSet(0, () => {});
     resolveGitlabPatEntries([gitlab('web', 'starter')], { vault, scrubSet: set });
     expect(set.values()).toEqual([AUTHOR, gitlabBasicAuth(AUTHOR)]);
+  });
+
+  describe('gitlab-project-token entries (issue #1104)', () => {
+    const PT_AUTHOR = 'plain-project-author-0000000001';
+    const PT_REVIEWER = 'plain-project-reviewer-000000002';
+    const info = (token: string, id: number) => ({
+      token,
+      id,
+      projectId: 42,
+      botUserId: 900 + id,
+      expiresAt: '2027-01-31',
+    });
+    const putToken = (vault: Vault, id: string, role: AppRole, raw: string) =>
+      vault.put(gitlabProjectTokenEntryName(id, role), raw, { now: t0 });
+    const putParsed = (vault: Vault, id: string, role: AppRole, token: string, tokenId: number) =>
+      putToken(vault, id, role, formatGitlabProjectTokenValue(info(token, tokenId)));
+
+    test('a project token wins over a gitlab-pat for the same role, its kind and metadata recorded', () => {
+      const { vault } = setup();
+      putBoth(vault, 'web');
+      putParsed(vault, 'web', 'author', PT_AUTHOR, 7);
+      const r = resolveGitlabPatEntries([gitlab('web')], { vault, scrubSet: new ScrubSet() });
+      expect([...r]).toEqual([
+        [
+          'web',
+          {
+            author: PT_AUTHOR,
+            reviewer: REVIEWER,
+            credentials: {
+              author: {
+                kind: 'gitlab-project-token',
+                tokenId: 7,
+                projectId: 42,
+                expiresAt: '2027-01-31',
+                gitlabPat: AUTHOR,
+              },
+              reviewer: { kind: 'gitlab-pat', gitlabPat: REVIEWER },
+            },
+          },
+        ],
+      ]);
+      const pats = r.get('web') ?? {};
+      expect(gitlabPatValueOf(pats, 'author')).toBe(AUTHOR);
+      expect(gitlabPatValueOf(pats, 'reviewer')).toBe(REVIEWER);
+    });
+
+    test('a project token resolves with no gitlab-pat; an expired one still resolves', () => {
+      const { vault } = setup();
+      putToken(
+        vault,
+        'web',
+        'author',
+        formatGitlabProjectTokenValue({ ...info(PT_AUTHOR, 7), expiresAt: '2001-01-01' }),
+      );
+      putParsed(vault, 'web', 'reviewer', PT_REVIEWER, 8);
+      const r = resolveGitlabPatEntries([gitlab('web')], { vault, scrubSet: new ScrubSet() });
+      const pats = r.get('web') ?? {};
+      expect(pats.author).toBe(PT_AUTHOR);
+      expect(pats.reviewer).toBe(PT_REVIEWER);
+      expect(pats.credentials?.author).toEqual({
+        kind: 'gitlab-project-token',
+        tokenId: 7,
+        projectId: 42,
+        expiresAt: '2001-01-01',
+      });
+      expect(gitlabPatValueOf(pats, 'author')).toBeUndefined();
+    });
+
+    test('an absent project token falls back to the gitlab-pat, as before', () => {
+      const { vault } = setup();
+      putBoth(vault, 'web');
+      putParsed(vault, 'web', 'reviewer', PT_REVIEWER, 8);
+      const r = resolveGitlabPatEntries([gitlab('web')], { vault, scrubSet: new ScrubSet() });
+      expect(r.get('web')?.author).toBe(AUTHOR);
+      expect(r.get('web')?.credentials?.author).toEqual({ kind: 'gitlab-pat', gitlabPat: AUTHOR });
+    });
+
+    test('an unparseable project token falls back to the gitlab-pat, and its raw value is pinned', () => {
+      const { vault } = setup();
+      putBoth(vault, 'web');
+      const RAW = 'plain-bare-project-token-00000003';
+      putToken(vault, 'web', 'author', RAW);
+      const set = new ScrubSet(0, () => {});
+      const r = resolveGitlabPatEntries([gitlab('web')], { vault, scrubSet: set });
+      expect([...r]).toEqual([['web', { author: AUTHOR, reviewer: REVIEWER }]]);
+      expect(set.values()).toContain(RAW);
+    });
+
+    test('an undecryptable project token falls back to the gitlab-pat, with no throw and no log line', () => {
+      const { vault, dbFile } = setup();
+      putParsed(vault, 'web', 'author', PT_AUTHOR, 7);
+      const other = openVault(keyFile(), openDb(dbFile));
+      if (other === 'disabled') throw new Error('expected a vault');
+      other.put(gitlabPatEntryName('web', 'author'), AUTHOR, { now: t0 });
+      const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const warn = vi.fn();
+      try {
+        const r = resolveGitlabPatEntries([gitlab('web')], {
+          vault: other,
+          scrubSet: new ScrubSet(64, warn),
+        });
+        expect([...r]).toEqual([['web', { author: AUTHOR }]]);
+        expect(err).not.toHaveBeenCalled();
+        expect(warn).not.toHaveBeenCalled();
+      } finally {
+        err.mockRestore();
+      }
+    });
+
+    test('a disabled vault resolves no project token', () => {
+      const r = resolveGitlabPatEntries([gitlab('web')], {
+        vault: 'disabled',
+        scrubSet: new ScrubSet(),
+      });
+      expect([...r]).toEqual([['web', {}]]);
+    });
+
+    test("a starter zone's reviewer project token is ignored", () => {
+      const { vault } = setup();
+      putParsed(vault, 'web', 'author', PT_AUTHOR, 7);
+      putParsed(vault, 'web', 'reviewer', PT_REVIEWER, 8);
+      const set = new ScrubSet(0, () => {});
+      const r = resolveGitlabPatEntries([gitlab('web', 'starter')], { vault, scrubSet: set });
+      expect(r.get('web')?.reviewer).toBeUndefined();
+      expect(r.get('web')?.credentials?.reviewer).toBeUndefined();
+      expect(r.get('web')?.author).toBe(PT_AUTHOR);
+      expect(set.values()).not.toContain(PT_REVIEWER);
+    });
+
+    test('the raw value, the token and its basic-auth form are pinned and scrubbed', () => {
+      const { vault } = setup();
+      putParsed(vault, 'web', 'author', PT_AUTHOR, 7);
+      const raw = formatGitlabProjectTokenValue(info(PT_AUTHOR, 7));
+      const set = new ScrubSet(2, () => {});
+      resolveGitlabPatEntries([gitlab('web')], { vault, scrubSet: set });
+      for (let i = 0; i < 5; i += 1) set.add(`minted-token-value-${i}-0000000000`);
+      const basic = gitlabBasicAuth(PT_AUTHOR);
+      expect(set.values()).toEqual(expect.arrayContaining([raw, PT_AUTHOR, basic]));
+      expect(scrub(`t ${PT_AUTHOR} b ${basic}`, undefined, [], set)).toBe(
+        't [redacted] b [redacted]',
+      );
+    });
+
+    test('a zone with only gitlab-pat entries resolves exactly as before, with no new field', () => {
+      const { vault } = setup();
+      putBoth(vault, 'web');
+      const r = resolveGitlabPatEntries([gitlab('web')], { vault, scrubSet: new ScrubSet() });
+      expect([...r]).toEqual([['web', { author: AUTHOR, reviewer: REVIEWER }]]);
+      expect(Object.keys(r.get('web') ?? {})).toEqual(['author', 'reviewer']);
+      expect(gitlabPatValueOf(r.get('web') ?? {}, 'author')).toBe(AUTHOR);
+    });
+
+    test('withoutGitlabPat keeps a role a project token covers and drops one only its PAT does', () => {
+      const { vault } = setup();
+      putBoth(vault, 'web');
+      putParsed(vault, 'web', 'author', PT_AUTHOR, 7);
+      const pats =
+        resolveGitlabPatEntries([gitlab('web')], {
+          vault,
+          scrubSet: new ScrubSet(),
+        }).get('web') ?? {};
+      const noAuthorPat = withoutGitlabPat(pats, 'author');
+      expect(noAuthorPat.author).toBe(PT_AUTHOR);
+      expect(gitlabPatValueOf(noAuthorPat, 'author')).toBeUndefined();
+      const noReviewerPat = withoutGitlabPat(pats, 'reviewer');
+      expect(noReviewerPat.reviewer).toBeUndefined();
+      expect(noReviewerPat.author).toBe(PT_AUTHOR);
+      expect(withoutGitlabPat({ author: AUTHOR, reviewer: REVIEWER }, 'author')).toEqual({
+        reviewer: REVIEWER,
+      });
+    });
   });
 
   describe('the read deploy token (issue #831)', () => {
