@@ -54,10 +54,20 @@ import {
   testGitlabPatEntry,
   testGitlabReadEntry,
 } from '../vault/gitlab-pat-entries.js';
-import { gitlabProjectTokenEntryName } from '../vault/gitlab-project-token-entries.js';
+import {
+  type GitlabProjectTokenValue,
+  gitlabProjectTokenEntryName,
+  parseGitlabProjectTokenEntryName,
+  parseGitlabProjectTokenValue,
+  testGitlabProjectTokenEntry,
+} from '../vault/gitlab-project-token-entries.js';
 import { credentialProblems } from '../vault/problems.js';
-import { gitlabPatValueOf, withoutGitlabPat } from '../vault/resolution.js';
-import { fingerprintOf } from '../vault/vault.js';
+import {
+  gitlabPatValueOf,
+  withoutGitlabPat,
+  withoutGitlabProjectToken,
+} from '../vault/resolution.js';
+import { fingerprintOf, VaultKeyError } from '../vault/vault.js';
 
 /**
  * The credential routes (§7.5): list, replace, test, remove and reload; and the vault's switches
@@ -84,6 +94,14 @@ export type SecretRouteDeps = {
    * `info/refs` probe, its secret forms in the server scrub set).
    */
   testGitlabRead?: (value: string, zone: GitLabPatZone) => ReturnType<typeof testGitlabReadEntry>;
+  /**
+   * The test of a GitLab zone's project access token (default: `testGitlabProjectTokenEntry`,
+   * `GET /user` on its instance, its secret forms in the server scrub set; issue #1109).
+   */
+  testGitlabProjectToken?: (
+    value: GitlabProjectTokenValue,
+    zone: GitLabPatZone,
+  ) => ReturnType<typeof testGitlabProjectTokenEntry>;
 };
 
 const TEST_TIMEOUT_MS = 30_000;
@@ -122,6 +140,14 @@ const BAD_GITLAB_NAME =
   'a GitLab token is gitlab-pat/<zone>/<role>: a project id, and author, reviewer or read';
 const UNKNOWN_GITLAB_ZONE = 'unknown GitLab project';
 const STARTER_NO_REVIEWER = 'a starter project has no reviewer token';
+const BAD_PROJECT_TOKEN_NAME =
+  'a GitLab project access token is gitlab-project-token/<zone>/<role>: a project id, and author or reviewer';
+const PROJECT_TOKEN_UNPARSEABLE = 'the stored value is not a project access token';
+/** Said when the entry was replaced (a mint or rotation) while its test awaited GitLab. */
+const PROJECT_TOKEN_CHANGED = 'the token was replaced during the test: test it again';
+/** Said after a project access token is removed: the vault forgets it, GitLab does not. */
+export const PROJECT_TOKEN_NOT_REVOKED =
+  "The token was removed from the vault but not revoked on GitLab: revoke it under the project's Settings, Access tokens.";
 /** A GitLab token's body: one line, the token only. */
 const GitlabPatBody = z.strictObject({ value: z.string().min(1).max(MAX_SECRET_FILE_BYTES) });
 
@@ -308,6 +334,9 @@ export function registerSecretRoutes(scope: FastifyInstance, deps: SecretRouteDe
   const testGitlabRead =
     deps.testGitlabRead ??
     ((value, zone) => testGitlabReadEntry(value, zone, { scrub: serverScrubSet }));
+  const testGitlabProjectToken =
+    deps.testGitlabProjectToken ??
+    ((value, zone) => testGitlabProjectTokenEntry(value, zone, { scrub: serverScrubSet }));
   /** One write per name at a time: a PUT's test, store and swap finish before the next begins. */
   const queues = new Map<string, Promise<unknown>>();
   const serialized = <T>(name: string, fn: () => Promise<T>): Promise<T> => {
@@ -871,6 +900,155 @@ export function registerSecretRoutes(scope: FastifyInstance, deps: SecretRouteDe
       return { removed: done.deleted, name, problems: store.problems() };
     });
   });
+
+  /**
+   * A GitLab zone's `gitlab-project-token/<zone>/<role>` entry (issue #1109, §9): test and remove,
+   * with the gitlab-pat routes' checks. There is no PUT: the server mints these. Every refusal is
+   * fixed text, never the input; answers and audits carry names and fingerprints only, never the
+   * token, the raw value, GitLab's body, the base URL or the project path.
+   */
+  const projectTokenTarget = (req: FastifyRequest<GitlabParams>, reply: FastifyReply) => {
+    const parsed = parseGitlabProjectTokenEntryName(
+      `gitlab-project-token/${req.params.zone}/${req.params.role}`,
+    );
+    if (!parsed) {
+      void reply.code(400).send({ error: BAD_PROJECT_TOKEN_NAME });
+      return undefined;
+    }
+    const zone = store.current().dropZones.find((z) => z.id === parsed.zoneId);
+    if (!zone || forgeKind(zone) !== 'gitlab') {
+      void reply.code(404).send({ error: UNKNOWN_GITLAB_ZONE });
+      return undefined;
+    }
+    return {
+      zone,
+      role: parsed.role,
+      name: gitlabProjectTokenEntryName(parsed.zoneId, parsed.role),
+      starterReviewer: parsed.role === 'reviewer' && zone.identity === 'starter',
+    };
+  };
+  /** The stored value, parsed; undefined when it won't decrypt or parse. Never throws. */
+  const readProjectToken = (
+    vault: Exclude<ReturnType<typeof store.vault>, 'disabled'>,
+    name: string,
+  ): { value?: GitlabProjectTokenValue; undecryptable: boolean } => {
+    let raw: string | undefined;
+    try {
+      raw = vault.get(name);
+    } catch (e) {
+      if (!(e instanceof VaultKeyError)) throw e;
+      return { undecryptable: true };
+    }
+    const value = raw === undefined ? undefined : parseGitlabProjectTokenValue(raw);
+    return value ? { value, undecryptable: false } : { undecryptable: false };
+  };
+
+  scope.post<GitlabParams>(
+    '/api/control/secrets/gitlab-project-token/:zone/:role/test',
+    async (req, reply) => {
+      if (sudoRefused(req, reply, 'testing a credential')) return reply;
+      const target = projectTokenTarget(req, reply);
+      if (!target) return reply;
+      const { zone, name } = target;
+      // Queued with the mint, which holds the zone's key, as well as on the entry's own name.
+      return serialized(`gitlab-project-token/${zone.id}`, () =>
+        serialized(name, async () => {
+          const vault = store.vault();
+          if (vault === 'disabled') return reply.code(409).send({ error: VAULT_DISABLED });
+          if (target.starterReviewer) return reply.code(409).send({ error: STARTER_NO_REVIEWER });
+          const meta = vault.meta(name);
+          if (!meta) return reply.code(409).send({ error: 'the token is not set' });
+          const { value, undecryptable } = readProjectToken(vault, name);
+          if (!value)
+            return reply.code(409).send({
+              error: undecryptable
+                ? 'the token does not decrypt with this vault key'
+                : PROJECT_TOKEN_UNPARSEABLE,
+            });
+          const fingerprint = fingerprintOf(value.token);
+          const t = await testGitlabProjectToken(value, zone);
+          // A rotation runs outside these queues: when the entry changed while GitLab answered, the
+          // result is the old token's, so it is neither recorded nor answered.
+          if (vault.meta(name)?.fingerprint !== meta.fingerprint)
+            return reply.code(409).send({ error: PROJECT_TOKEN_CHANGED });
+          const words = t.ok ? t.result : `failed (${t.status ?? 'no answer'})`;
+          vault.recordTest(name, {
+            at: deps.now(),
+            result: words,
+            ...(t.ok && t.login ? { login: t.login } : {}),
+          });
+          store.refreshSecrets();
+          audit(req, 'secret.test', { name, fingerprint, result: words });
+          if (!t.ok) return gitlabRefusal(t);
+          return {
+            name,
+            tested: true,
+            result: t.result,
+            ...(t.login ? { login: t.login } : {}),
+            ...(t.botUserMatches !== undefined ? { botUserMatches: t.botUserMatches } : {}),
+            fingerprint,
+            expiresAt: value.expiresAt,
+          };
+        }),
+      );
+    },
+  );
+
+  scope.delete<GitlabParams>(
+    '/api/control/secrets/gitlab-project-token/:zone/:role',
+    async (req, reply) => {
+      if (sudoRefused(req, reply, 'removing a credential')) return reply;
+      const target = projectTokenTarget(req, reply);
+      if (!target) return reply;
+      const { zone, role, name } = target;
+      return serialized(name, async () => {
+        const vault = store.vault();
+        if (vault === 'disabled') return reply.code(409).send({ error: VAULT_DISABLED });
+        const entry = vault.meta(name);
+        if (!entry) return reply.code(409).send({ error: 'the vault holds no such token' });
+        // The token's fingerprint, as the mint audits it; the entry's own for a value that won't
+        // decrypt or parse.
+        const { value } = readProjectToken(vault, name);
+        const fingerprint = value ? fingerprintOf(value.token) : entry.fingerprint;
+        // Refused whenever removal would leave the role missing: judged on the resolution without
+        // the token, where the role's own gitlab-pat still covers it. A starter zone's reviewer is
+        // never needed. An entry that won't decrypt or parse is refused too when it is the role's
+        // only credential: a wrong vault key must not cost the role its token.
+        const pats = store.resolvedGitlabPats();
+        const credential = gitlabPatEntryName(zone.id, role);
+        const missingNow = (p: { credential: string; kind: string }) =>
+          p.credential === credential && p.kind === 'missing';
+        const without = new Map(pats).set(
+          zone.id,
+          withoutGitlabProjectToken(pats.get(zone.id) ?? {}, role),
+        );
+        const created = credentialProblems(
+          zone,
+          store.resolved(),
+          store.resolvedApps(),
+          without,
+        ).filter(missingNow);
+        if (created.length > 0)
+          return reply.code(409).send({
+            error: neededCredentialError(credential),
+            problems: created,
+          });
+        const done = store.deleteGitlabProjectToken(zone.id, role);
+        if (!done.ok) {
+          audit(req, 'secret.remove', { name, fingerprint, result: 'refused' });
+          return reply.code(400).send({ issues: done.issues });
+        }
+        audit(req, 'secret.remove', { name, fingerprint, result: 'removed' });
+        return {
+          removed: done.deleted,
+          name,
+          revoked: false,
+          note: PROJECT_TOKEN_NOT_REVOKED,
+          problems: store.problems(),
+        };
+      });
+    },
+  );
 
   /**
    * Mints a GitLab zone's project access tokens with a pasted bootstrap PAT (issue #1105, spec §9)

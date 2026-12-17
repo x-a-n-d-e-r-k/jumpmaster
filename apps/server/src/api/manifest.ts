@@ -166,6 +166,16 @@ export const CONTROL_ROUTES: ControlRoute[] = [
   },
   {
     method: 'POST',
+    path: '/api/control/secrets/gitlab-project-token/:zone/:role/test',
+    ctl: 'ctl secrets test gitlab-project-token/web/author',
+  },
+  {
+    method: 'DELETE',
+    path: '/api/control/secrets/gitlab-project-token/:zone/:role',
+    ctl: 'ctl secrets remove gitlab-project-token/web/reviewer',
+  },
+  {
+    method: 'POST',
     path: '/api/control/secrets/gitlab-project-token/:zone/mint',
     ctl: 'ctl secrets mint gitlab-project-token/web',
   },
@@ -365,6 +375,8 @@ export const CTL_VERBS: { verb: string; page: Page; forms: string[] }[] = [
       'ctl secrets set gitlab-pat/<zone>/<role|read> [--from-file <path>] (the token on stdin or in the file, never in argv)',
       'ctl secrets test gitlab-pat/<zone>/<role|read>',
       'ctl secrets remove gitlab-pat/<zone>/<role|read>',
+      'ctl secrets test gitlab-project-token/<zone>/<role>',
+      'ctl secrets remove gitlab-project-token/<zone>/<role>',
       'ctl secrets mint gitlab-project-token/<zone> (the bootstrap token on stdin or at a hidden prompt, never in argv)',
       'ctl secrets reload',
       'ctl secrets vault on|off',

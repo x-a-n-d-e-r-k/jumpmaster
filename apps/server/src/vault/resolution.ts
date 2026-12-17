@@ -242,6 +242,39 @@ export function withoutGitlabPat(pats: Readonly<GitlabPats>, role: GitLabPatRole
 }
 
 /**
+ * The zone's resolution as it would be without its `gitlab-project-token/<zone>/<role>` entry
+ * (issue #1109): the role falls back to its own `gitlab-pat` value when that entry is stored, and
+ * goes missing otherwise. With no project token left, `credentials` is dropped, so the zone reads
+ * exactly as one that never had project tokens.
+ */
+export function withoutGitlabProjectToken(
+  pats: Readonly<GitlabPats>,
+  role: GitLabPatRole,
+): GitlabPats {
+  const c = pats.credentials?.[role];
+  if (c?.kind !== 'gitlab-project-token') return { ...pats };
+  const fallback = c.gitlabPat;
+  const credentials: Partial<Record<GitLabPatRole, GitlabRoleCredential>> = {};
+  const out: GitlabPats = {};
+  // Built in resolution's own key order: author, reviewer, read, credentials.
+  for (const r of GITLAB_PAT_ROLES) {
+    const token = r === role ? fallback : pats[r];
+    if (token !== undefined) out[r] = token;
+    const cred =
+      r === role
+        ? fallback === undefined
+          ? undefined
+          : { kind: 'gitlab-pat' as const, gitlabPat: fallback }
+        : pats.credentials?.[r];
+    if (cred) credentials[r] = cred;
+  }
+  if (pats.read !== undefined) out.read = pats.read;
+  if (Object.values(credentials).some((x) => x?.kind === 'gitlab-project-token'))
+    out.credentials = credentials;
+  return out;
+}
+
+/**
  * The GitLab token entries of every GitLab zone (§9): per role, `gitlab-project-token/<zone>/<role>`
  * first, then `gitlab-pat/<zone>/<role>`; the author always, the reviewer for a two-bot zone only,
  * and the read deploy token in either mode. A disabled vault, an absent entry, one that won't
