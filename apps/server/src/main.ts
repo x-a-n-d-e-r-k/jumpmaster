@@ -40,6 +40,10 @@ import { sweepPendingApps } from './setup/github-app-routes.js';
 import { recordPass } from './status.js';
 import { syncDropZone } from './sync.js';
 import { PRUNE_EVERY_MS, transcriptPruner } from './transcripts.js';
+import {
+  GITLAB_PROJECT_TOKEN_ROTATION_MS,
+  gitlabProjectTokenRotator,
+} from './vault/gitlab-project-token-rotation.js';
 import { credentialProblems } from './vault/problems.js';
 import { sweepStopping, withdrawOrphanBriefings } from './zones/stop.js';
 
@@ -489,6 +493,14 @@ export async function start(configPath?: string, env: NodeJS.ProcessEnv = proces
       log(`pending app sweep failed: ${errorMessage(e)}`);
     }
   }, APP_MANIFEST_SWEEP_MS);
+  // GitLab project tokens rotate themselves before they expire (issue #1107): once now, then
+  // hourly. The sweep never throws, logs no token, and skips a run while one is in flight.
+  const rotateGitlabTokens = gitlabProjectTokenRotator(live, { log });
+  void rotateGitlabTokens();
+  const gitlabTokenRotation = setInterval(
+    () => void rotateGitlabTokens(),
+    GITLAB_PROJECT_TOKEN_ROTATION_MS,
+  );
   const address = app.server.address();
   if (address && typeof address === 'object') bound = { ...bound, port: address.port };
   log(listeningLine(boot.listen.host, bound.port, live.mode()));
@@ -505,6 +517,7 @@ export async function start(configPath?: string, env: NodeJS.ProcessEnv = proces
       images.stop();
       clearInterval(leaseTimer);
       clearInterval(appManifestSweep);
+      clearInterval(gitlabTokenRotation);
       await app.close();
       db.close();
     },

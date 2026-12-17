@@ -17,6 +17,7 @@ import {
   zonePasses,
 } from './main.js';
 import { PRUNE_EVERY_MS } from './transcripts.js';
+import { GITLAB_PROJECT_TOKEN_ROTATION_MS } from './vault/gitlab-project-token-rotation.js';
 
 const env: Record<string, string> = {
   JM_CLAUDE_TOKEN: 'claude-token-value',
@@ -201,6 +202,30 @@ test('start arms the pending GitHub App sweep once a minute, and stop clears it'
   expect(cleared.mock.calls.some(([h]) => h === sweep.handle)).toBe(true);
 });
 
+test('start arms the GitLab project token rotation sweep hourly, and stop clears it', async () => {
+  const { file } = install();
+  const armed: { fn: () => void; ms: number | undefined; handle: unknown }[] = [];
+  const realSet = globalThis.setInterval;
+  vi.spyOn(globalThis, 'setInterval').mockImplementation(((fn: () => void, ms?: number) => {
+    const handle = realSet(fn, ms);
+    armed.push({ fn, ms, handle });
+    return handle;
+  }) as typeof setInterval);
+  const cleared = vi.spyOn(globalThis, 'clearInterval');
+  vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  const srv = await start(file, env);
+  expect(GITLAB_PROJECT_TOKEN_ROTATION_MS).toBeLessThanOrEqual(3_600_000);
+  const sweeps = armed.filter((a) => a.ms === GITLAB_PROJECT_TOKEN_ROTATION_MS);
+  expect(sweeps).toHaveLength(1);
+  const sweep = sweeps[0] as (typeof armed)[number];
+  // No GitLab zone: a sweep runs without a word or a throw.
+  expect(() => sweep.fn()).not.toThrow();
+  expect(cleared.mock.calls.some(([h]) => h === sweep.handle)).toBe(false);
+  await srv.stop();
+  expect(cleared.mock.calls.some(([h]) => h === sweep.handle)).toBe(true);
+});
+
 test('a start whose listen fails leaves no pending GitHub App sweep armed', async () => {
   const busy = createServer();
   await new Promise<void>((resolve) => busy.listen(0, '127.0.0.1', resolve));
@@ -230,9 +255,11 @@ test('a start whose listen fails leaves no pending GitHub App sweep armed', asyn
   vi.spyOn(console, 'error').mockImplementation(() => {});
   try {
     await expect(start(file, env)).rejects.toThrow();
-    const sweeps = armed.filter((a) => a.ms === APP_MANIFEST_SWEEP_MS);
-    const live = sweeps.filter((a) => !cleared.mock.calls.some(([h]) => h === a.handle));
-    expect(live).toHaveLength(0);
+    for (const ms of [APP_MANIFEST_SWEEP_MS, GITLAB_PROJECT_TOKEN_ROTATION_MS]) {
+      const sweeps = armed.filter((a) => a.ms === ms);
+      const live = sweeps.filter((a) => !cleared.mock.calls.some(([h]) => h === a.handle));
+      expect(live).toHaveLength(0);
+    }
   } finally {
     for (const a of armed) clearInterval(a.handle);
     await new Promise<void>((resolve) => busy.close(() => resolve()));
