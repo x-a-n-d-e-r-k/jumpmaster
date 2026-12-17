@@ -30,6 +30,10 @@ import {
   GITLAB_READ_REJECTED,
   GITLAB_TLS_UNTRUSTED,
 } from '../vault/gitlab-pat-entries.js';
+import {
+  formatGitlabProjectTokenValue,
+  gitlabProjectTokenEntryName,
+} from '../vault/gitlab-project-token-entries.js';
 import { fingerprintOf, openVault, type Vault } from '../vault/vault.js';
 import { type ControlDeps, registerControlRoutes } from './control.js';
 
@@ -44,6 +48,7 @@ const REVIEWER = glpat('R');
 const WRONG = glpat('W');
 const NOSCOPE = glpat('N');
 const LEFTOVER = glpat('L');
+const PROJECT = glpat('P');
 const D_USER = 'gitlab+deploy-token-42';
 const D_TOKEN = ['gldt', 'D'.repeat(20)].join('-');
 const D_VALUE = `${D_USER}:${D_TOKEN}`;
@@ -51,6 +56,7 @@ const D_BASIC = gitlabBasicAuthAs(D_USER, D_TOKEN);
 const D_WRONG_TOKEN = ['gldt', 'X'.repeat(20)].join('-');
 const D_WRONG = `${D_USER}:${D_WRONG_TOKEN}`;
 const ALL = [
+  PROJECT,
   AUTHOR,
   REVIEWER,
   WRONG,
@@ -170,6 +176,25 @@ const testRoute = (zone: string, role: string, headers?: Record<string, string>)
 const remove = (zone: string, role: string, headers?: Record<string, string>) =>
   inject('DELETE', at(zone, role), undefined, headers);
 const list = () => inject('GET', '/api/control/secrets');
+/** A project access token entry straight into the vault, as the mint route will store it. */
+const putProjectToken = (
+  w: ReturnType<typeof world>,
+  zone: string,
+  role: 'author' | 'reviewer',
+) => {
+  w.vault.put(
+    gitlabProjectTokenEntryName(zone, role),
+    formatGitlabProjectTokenValue({
+      token: PROJECT,
+      id: 11,
+      projectId: 7,
+      botUserId: 99,
+      expiresAt: '2027-01-31',
+    }),
+    { now: t0 },
+  );
+  w.store.refreshSecrets();
+};
 
 /**
  * The reply bodies, the audit rows and the log, with no token in any of them. `typedInUrl`: the
@@ -841,5 +866,68 @@ describe('refusals and sudo (issue #776)', () => {
     expect((await put('solo', 'author', AUTHOR, w.asSession)).statusCode).toBe(200);
     expect((await testRoute('solo', 'author')).statusCode).toBe(200);
     expect((await remove('solo', 'reviewer')).statusCode).toBe(200);
+  });
+});
+
+describe('gitlab-pat routes beside a gitlab-project-token entry (issue #1104)', () => {
+  test('with both entries set, the test route tests the gitlab-pat value and records on that entry only', async () => {
+    const w = world();
+    await put('gl', 'author', AUTHOR);
+    putProjectToken(w, 'gl', 'author');
+    expect(w.store.resolvedGitlabPats().get('gl')?.author).toBe(PROJECT);
+    const ptMeta = w.vault.meta(gitlabProjectTokenEntryName('gl', 'author'));
+    w.clock.now = plus(t0, 60_000);
+    const before = w.fake.requests.length;
+    const r = await testRoute('gl', 'author');
+    expect(r.statusCode).toBe(200);
+    // The fake knows AUTHOR only; the project token would be refused with a 401.
+    expect(r.json()).toEqual({ tested: true, result: 'ok', login: 'gl-author-bot' });
+    expect(w.fake.requests.length).toBe(before + 1);
+    expect(w.vault.meta('gitlab-pat/gl/author')?.testedAt).toBe(plus(t0, 60_000).toISOString());
+    expect(w.vault.meta(gitlabProjectTokenEntryName('gl', 'author'))).toEqual(ptMeta);
+    expectNoTokens(w, [r.body]);
+  });
+
+  test('with only a project token set, the gitlab-pat row reads not set and not undecryptable, and its test is 409', async () => {
+    const w = world();
+    putProjectToken(w, 'gl', 'author');
+    const r = await list();
+    const row = r
+      .json()
+      .gitlabPats.find(
+        (p: { zone: string; role: string }) => p.zone === 'gl' && p.role === 'author',
+      );
+    expect(row).toEqual({ zone: 'gl', role: 'author', name: 'gitlab-pat/gl/author', set: false });
+    const t = await testRoute('gl', 'author');
+    expect(t.statusCode).toBe(409);
+    expect(t.json()).toEqual({ error: 'the token is not set' });
+    expectNoTokens(w, [r.body, t.body]);
+  });
+
+  test('with both entries set, deleting the gitlab-pat succeeds and the project token stays', async () => {
+    const w = world();
+    await put('gl', 'author', AUTHOR);
+    await put('gl', 'reviewer', REVIEWER);
+    putProjectToken(w, 'gl', 'author');
+    const r = await remove('gl', 'author');
+    expect(r.statusCode).toBe(200);
+    expect(r.json()).toMatchObject({ removed: true, name: 'gitlab-pat/gl/author' });
+    expect(w.vault.meta('gitlab-pat/gl/author')).toBeUndefined();
+    expect(w.store.resolvedGitlabPats().get('gl')?.author).toBe(PROJECT);
+    expect(missing(w)).not.toContain('gitlab-pat/gl/author');
+    expectNoTokens(w, [r.body]);
+  });
+
+  test('with only the gitlab-pat set, the delete is still refused', async () => {
+    const w = world();
+    await put('gl', 'author', AUTHOR);
+    await put('gl', 'reviewer', REVIEWER);
+    // A project token for the other role does not cover this one.
+    putProjectToken(w, 'gl', 'reviewer');
+    const r = await remove('gl', 'author');
+    expect(r.statusCode).toBe(409);
+    expect(r.json().error).toBe('projects need gitlab-pat/gl/author: removing it would park them');
+    expect(w.vault.meta('gitlab-pat/gl/author')).toBeDefined();
+    expectNoTokens(w, [r.body]);
   });
 });

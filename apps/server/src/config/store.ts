@@ -27,6 +27,7 @@ import {
   zoneHasHistory,
   zoneHistoryRepo,
 } from '../db/repo.js';
+import { forgeKind } from '../forge/kind.js';
 import type { ScrubSet } from '../forge/scrub-set.js';
 import {
   appEntryFingerprints,
@@ -50,6 +51,12 @@ import {
   gitlabPatEntryName,
   gitlabReadEntryName,
 } from '../vault/gitlab-pat-entries.js';
+import {
+  formatGitlabProjectTokenValue,
+  type GitlabProjectTokenRole,
+  type GitlabProjectTokenValue,
+  gitlabProjectTokenEntryName,
+} from '../vault/gitlab-project-token-entries.js';
 import { type CredentialProblem, credentialProblems } from '../vault/problems.js';
 import {
   type ResolvedApps,
@@ -969,6 +976,31 @@ export class ConfigStore implements ConfigSource {
   }
 
   /**
+   * Stores a GitLab zone's project access token under `gitlab-project-token/<zoneId>/<role>`
+   * (issue #1104), as the entries module formats it, with the test result `minted`, and swaps it
+   * in as `putGitlabPat` does: when the new set does not load, the previous entry is put back.
+   * Refused, writing nothing, for a disabled vault, a zone that is unknown or not a GitLab zone,
+   * and a starter zone's reviewer. No refusal holds the token, the zone id or the role.
+   */
+  putGitlabProjectToken(
+    zoneId: string,
+    role: GitlabProjectTokenRole,
+    token: string,
+    info: Omit<GitlabProjectTokenValue, 'token'>,
+  ): { ok: true; meta: VaultMeta } | { ok: false; issues: ConfigIssue[] } {
+    const refuse = (message: string) => ({ ok: false as const, issues: [{ path: '', message }] });
+    if (this.vault() === 'disabled') return refuse(VAULT_DISABLED);
+    const zone = this.current().dropZones.find((z) => z.id === zoneId);
+    if (!zone || forgeKind(zone) !== 'gitlab') return refuse(GITLAB_PROJECT_TOKEN_NO_ZONE);
+    if (role === 'reviewer' && zone.identity === 'starter')
+      return refuse(GITLAB_PROJECT_TOKEN_STARTER_REVIEWER);
+    const value = formatGitlabProjectTokenValue({ token, ...info });
+    return this.putGitlabEntry(gitlabProjectTokenEntryName(zoneId, role), value, {
+      result: 'minted',
+    });
+  }
+
+  /**
    * Stores a GitLab zone's read deploy token `gitlab-pat/<zoneId>/read` (`<username>:<token>`,
    * issue #866) with its test result and swaps it in, as `putGitlabPat` does.
    */
@@ -1430,6 +1462,9 @@ const zoneIdsOf = (doc: Record<string, unknown>): string[] =>
     typeof z?.id === 'string' ? [z.id] : [],
   );
 
+/** `putGitlabProjectToken`'s refusals: fixed words, never the zone id or the role. */
+export const GITLAB_PROJECT_TOKEN_NO_ZONE = 'no GitLab project has this id';
+export const GITLAB_PROJECT_TOKEN_STARTER_REVIEWER = 'a starter project has no reviewer token';
 export const VAULT_DISABLED =
   'the vault is off: turn it on under System, Credentials (or set JM_VAULT_KEY_FILE, a 32-byte key file under ./secrets), or write the credential to its file under secrets/';
 

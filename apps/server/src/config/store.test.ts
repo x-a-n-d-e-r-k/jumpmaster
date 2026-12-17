@@ -29,11 +29,22 @@ import { statusInputOf, statusOf } from '../status.js';
 import { plus, t0, tmpDbFile } from '../test/helpers.js';
 import { appEntryName, serializeAppEntry } from '../vault/github-app-entries.js';
 import { gitlabPatEntryName, gitlabReadEntryName } from '../vault/gitlab-pat-entries.js';
+import {
+  formatGitlabProjectTokenValue,
+  gitlabProjectTokenEntryName,
+} from '../vault/gitlab-project-token-entries.js';
 import { fingerprintOf, openVault } from '../vault/vault.js';
 import { type BootConfig, loadBoot, RESTART_PATHS } from './boot.js';
 import { mergeConfigPatch, mergePatch } from './diff.js';
 import { canonicalJson, getSetting, hashOf } from './revisions.js';
-import { ConfigStore, type StoreOptions, startVault, VAULT_DISABLED } from './store.js';
+import {
+  ConfigStore,
+  GITLAB_PROJECT_TOKEN_NO_ZONE,
+  GITLAB_PROJECT_TOKEN_STARTER_REVIEWER,
+  type StoreOptions,
+  startVault,
+  VAULT_DISABLED,
+} from './store.js';
 
 const env: NodeJS.ProcessEnv = {
   JM_CLAUDE_TOKEN: 'claude-secret-value-1',
@@ -1596,6 +1607,101 @@ describe('GitHub App entries in the store (§4.4)', () => {
       const reviewer = gitlabPatEntryName('web', 'reviewer');
       expect(store.putGitlabPat('web', 'reviewer', AUTHOR_2, { result: 'ok' }).ok).toBe(false);
       expect(vault.snapshot(reviewer)).toBeUndefined();
+    });
+  });
+
+  describe('putGitlabProjectToken (issue #1104)', () => {
+    const glZone = zone('web', {
+      repo: 'group/sub/web',
+      forge: 'gitlab',
+      gitlab: { baseUrl: 'https://gitlab.example.com' },
+    });
+    const starter = zone('lite', {
+      repo: 'group/sub/lite',
+      forge: 'gitlab',
+      identity: 'starter',
+      gitlab: { baseUrl: 'https://gitlab.example.com' },
+    });
+    const PAT = 'plain-gitlab-author-value-000001';
+    const TOKEN = 'plain-project-token-value-00001';
+    const TOKEN_2 = 'plain-project-token-value-00002';
+    const info = { id: 7, projectId: 42, botUserId: 907, expiresAt: '2027-01-31' };
+    const name = gitlabProjectTokenEntryName('web', 'author');
+
+    test('stores the formatted value with a minted test result and re-resolves at once', () => {
+      const { vault, open } = withVault({ dropZones: [glZone] });
+      vault.put(gitlabPatEntryName('web', 'author'), PAT, { now: t0 });
+      const store = open();
+      expect(store.resolvedGitlabPats().get('web')?.author).toBe(PAT);
+      const r = store.putGitlabProjectToken('web', 'author', TOKEN, info);
+      expect(r.ok).toBe(true);
+      expect(JSON.stringify(r)).not.toContain(TOKEN);
+      expect(vault.get(name)).toBe(formatGitlabProjectTokenValue({ token: TOKEN, ...info }));
+      expect(vault.meta(name)).toMatchObject({ testResult: 'minted', testedAt: t0.toISOString() });
+      expect(store.resolvedGitlabPats().get('web')).toEqual({
+        author: TOKEN,
+        credentials: {
+          author: {
+            kind: 'gitlab-project-token',
+            tokenId: 7,
+            projectId: 42,
+            expiresAt: '2027-01-31',
+            gitlabPat: PAT,
+          },
+        },
+      });
+      expect(store.putGitlabProjectToken('web', 'author', TOKEN_2, { ...info, id: 8 }).ok).toBe(
+        true,
+      );
+      expect(store.resolvedGitlabPats().get('web')?.author).toBe(TOKEN_2);
+      expect(store.problems().map((p) => p.credential)).not.toContain(
+        gitlabPatEntryName('web', 'author'),
+      );
+    });
+
+    test('refuses a disabled vault, a GitHub zone, an unknown zone and a starter reviewer, writing nothing', () => {
+      const off = world({ dropZones: [glZone] }).open({ vault: 'disabled' });
+      expect(off.putGitlabProjectToken('web', 'author', TOKEN, info)).toEqual({
+        ok: false,
+        issues: [{ path: '', message: VAULT_DISABLED }],
+      });
+      const { vault, open } = withVault({
+        dropZones: [glZone, starter, zone('main', { repo: 'acme/main' })],
+      });
+      const store = open();
+      const refusals: [string, 'author' | 'reviewer', string][] = [
+        ['main', 'author', GITLAB_PROJECT_TOKEN_NO_ZONE],
+        ['nowhere', 'author', GITLAB_PROJECT_TOKEN_NO_ZONE],
+        ['lite', 'reviewer', GITLAB_PROJECT_TOKEN_STARTER_REVIEWER],
+      ];
+      for (const [zoneId, role, message] of refusals) {
+        const r = store.putGitlabProjectToken(zoneId, role, TOKEN, info);
+        expect(r).toEqual({ ok: false, issues: [{ path: '', message }] });
+        expect(JSON.stringify(r)).not.toContain(TOKEN);
+        expect(vault.meta(gitlabProjectTokenEntryName(zoneId, role))).toBeUndefined();
+      }
+      expect(store.resolvedGitlabPats().get('lite')).toEqual({});
+    });
+
+    test('a refresh that fails puts the previous entry back', () => {
+      const { vault, open, secrets } = withVault({
+        dropZones: [glZone, zone('main', { repo: 'acme/main' })],
+      });
+      const raw = formatGitlabProjectTokenValue({ token: TOKEN, ...info });
+      vault.put(name, raw, { now: t0 });
+      const store = open();
+      const before = vault.snapshot(name);
+      mkdirSync(join(secrets, 'github-app', 'acme'), { recursive: true });
+      writeFileSync(
+        join(secrets, 'github-app', 'acme', 'author.json'),
+        appEntry.replace('"42"', '"forty-two"'),
+        { mode: 0o600 },
+      );
+      const put = store.putGitlabProjectToken('web', 'author', TOKEN_2, info);
+      expect(put.ok).toBe(false);
+      expect(JSON.stringify(put)).not.toContain(TOKEN_2);
+      expect(vault.snapshot(name)).toEqual(before);
+      expect(store.resolvedGitlabPats().get('web')?.author).toBe(TOKEN);
     });
   });
 

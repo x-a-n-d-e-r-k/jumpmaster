@@ -46,6 +46,7 @@ import {
   testGitlabReadEntry,
 } from '../vault/gitlab-pat-entries.js';
 import { credentialProblems } from '../vault/problems.js';
+import { gitlabPatValueOf, withoutGitlabPat } from '../vault/resolution.js';
 import { fingerprintOf } from '../vault/vault.js';
 
 /**
@@ -241,7 +242,11 @@ export function gitlabPatViews(
         const meta = vault === 'disabled' ? undefined : vault.meta(name);
         const starterReviewer = role === 'reviewer' && z.identity === 'starter';
         if (starterReviewer && !meta) return [];
-        const set = starterReviewer ? true : resolved.get(z.id)?.[role] !== undefined;
+        // The `gitlab-pat` entry itself, never a project token that wins the role (issue #1104).
+        const pats = resolved.get(z.id) ?? {};
+        const set = starterReviewer
+          ? true
+          : (role === 'read' ? pats.read : gitlabPatValueOf(pats, role)) !== undefined;
         return [
           {
             zone: z.id,
@@ -762,8 +767,13 @@ export function registerSecretRoutes(scope: FastifyInstance, deps: SecretRouteDe
         if (target.starterReviewer) return reply.code(409).send({ error: STARTER_NO_REVIEWER });
         const pats = store.resolvedGitlabPats().get(zone.id);
         const read = pats?.read;
+        // The `gitlab-pat` value, not a project token that wins the role (issue #1104).
         const value =
-          role === 'read' ? (read ? `${read.username}:${read.token}` : undefined) : pats?.[role];
+          role === 'read'
+            ? read
+              ? `${read.username}:${read.token}`
+              : undefined
+            : pats && gitlabPatValueOf(pats, role);
         const meta = vault.meta(name);
         if (value === undefined || !meta)
           return reply.code(409).send({
@@ -805,10 +815,10 @@ export function registerSecretRoutes(scope: FastifyInstance, deps: SecretRouteDe
         audit(req, 'secret.remove', { name, fingerprint: entry.fingerprint, result: 'removed' });
         return { removed: done.deleted, name, problems: store.problems() };
       }
-      // Refused while a zone needs the entry: judged on the resolved tokens without it.
+      // Refused while a zone needs the entry: judged on the resolution without it, where a
+      // project token for the role still covers it (issue #1104).
       const pats = store.resolvedGitlabPats();
-      const { [role]: _gone, ...rest } = pats.get(zone.id) ?? {};
-      const without = new Map(pats).set(zone.id, rest);
+      const without = new Map(pats).set(zone.id, withoutGitlabPat(pats.get(zone.id) ?? {}, role));
       const created = credentialProblems(
         zone,
         store.resolved(),

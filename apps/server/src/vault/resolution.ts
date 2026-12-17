@@ -12,12 +12,18 @@ import {
 } from './github-app-entries.js';
 import {
   GITLAB_PAT_ROLES,
+  type GitLabPatRole,
   type GitlabReadValue,
   gitlabPatEntryName,
   gitlabReadEntryName,
   gitlabReadSecretForms,
   parseGitlabReadValue,
 } from './gitlab-pat-entries.js';
+import {
+  gitlabProjectTokenEntryName,
+  gitlabProjectTokenSecretForms,
+  parseGitlabProjectTokenValue,
+} from './gitlab-project-token-entries.js';
 import { type Vault, VaultKeyError } from './vault.js';
 
 /**
@@ -178,18 +184,71 @@ export type ZoneForGitlabPats = Pick<ZoneForCredentials, 'identity'> & {
 };
 
 /**
- * Each GitLab zone's present `gitlab-pat` values, by zone id; a missing role is absent. `read` is
- * the zone's parsed read deploy token (`gitlab-pat/<zoneId>/read`, issue #831), for the clone
- * container only: everything that iterates the author and reviewer roles ignores it.
+ * Which entry a GitLab role's token came from (issue #1104). A `gitlab-project-token` wins over a
+ * `gitlab-pat` for the same role; `gitlabPat` is the role's own `gitlab-pat` value when that entry
+ * decrypts, whichever kind won. Expiry is recorded, never judged here.
  */
-export type GitlabPats = { author?: string; reviewer?: string; read?: GitlabReadValue };
-export type ResolvedGitlabPats = ReadonlyMap<string, Readonly<GitlabPats>>;
+export type GitlabRoleCredential =
+  | { kind: 'gitlab-pat'; gitlabPat: string }
+  | {
+      kind: 'gitlab-project-token';
+      tokenId: number;
+      projectId: number;
+      expiresAt: string;
+      gitlabPat?: string;
+    };
 
 /**
- * The `gitlab-pat/<zoneId>/<role>` vault entries of every GitLab zone (§9): the author always, the
- * reviewer for a two-bot zone only, and the read deploy token in either mode. A disabled vault, an absent entry and one that won't decrypt
- * all read as missing, without a throw or a log line. Each present value, and for the author and
- * reviewer its git basic-auth form, is pinned in the scrub set before resolution returns: configured, long-lived credentials are never evicted.
+ * Each GitLab zone's present tokens, by zone id; a missing role is absent. `author` and `reviewer`
+ * are the winning token per role: a `gitlab-project-token` entry's token, else the `gitlab-pat`
+ * value. `read` is the zone's parsed read deploy token (`gitlab-pat/<zoneId>/read`, issue #831),
+ * for the clone container only: everything that iterates the author and reviewer roles ignores it.
+ *
+ * `credentials` says, per resolved role, which kind won and holds the role's own `gitlab-pat`
+ * value. It is present only when a project token won some role: absent, every role's token is its
+ * `gitlab-pat` value, so a zone without project tokens resolves exactly as it did before them.
+ * Read the `gitlab-pat` value with `gitlabPatValueOf`, not from this field.
+ */
+export type GitlabPats = {
+  author?: string;
+  reviewer?: string;
+  read?: GitlabReadValue;
+  credentials?: Partial<Record<GitLabPatRole, GitlabRoleCredential>>;
+};
+export type ResolvedGitlabPats = ReadonlyMap<string, Readonly<GitlabPats>>;
+
+/** A role's own `gitlab-pat` value, never a project token; undefined when that entry is not set. */
+export function gitlabPatValueOf(
+  pats: Readonly<GitlabPats>,
+  role: GitLabPatRole,
+): string | undefined {
+  return pats.credentials ? pats.credentials[role]?.gitlabPat : pats[role];
+}
+
+/**
+ * The zone's resolution as it would be without its `gitlab-pat/<zone>/<role>` entry: a role a
+ * project token covers keeps its token, one only its PAT covers goes missing.
+ */
+export function withoutGitlabPat(pats: Readonly<GitlabPats>, role: GitLabPatRole): GitlabPats {
+  const c = pats.credentials?.[role];
+  if (c?.kind === 'gitlab-project-token') {
+    const { gitlabPat: _gone, ...kept } = c;
+    return { ...pats, credentials: { ...pats.credentials, [role]: kept } };
+  }
+  const { [role]: _token, credentials, ...rest } = pats;
+  if (!credentials) return rest;
+  const { [role]: _cred, ...others } = credentials;
+  return { ...rest, credentials: others };
+}
+
+/**
+ * The GitLab token entries of every GitLab zone (§9): per role, `gitlab-project-token/<zone>/<role>`
+ * first, then `gitlab-pat/<zone>/<role>`; the author always, the reviewer for a two-bot zone only,
+ * and the read deploy token in either mode. A disabled vault, an absent entry, one that won't
+ * decrypt and an unparseable project token all read as missing, without a throw or a log line.
+ * Each present value, every project token's raw value (even unparseable), and for the author and
+ * reviewer the git basic-auth form of each token, is pinned in the scrub set before resolution
+ * returns: configured, long-lived credentials are never evicted.
  */
 export function resolveGitlabPatEntries(
   zones: readonly ZoneForGitlabPats[],
@@ -200,15 +259,36 @@ export function resolveGitlabPatEntries(
   for (const z of zones) {
     if (forgeKind(z) !== 'gitlab' || out.has(z.id)) continue;
     const roles: GitlabPats = {};
+    const credentials: Partial<Record<GitLabPatRole, GitlabRoleCredential>> = {};
+    let projectTokenWon = false;
     for (const role of GITLAB_PAT_ROLES) {
       if (role === 'reviewer' && !isTwoBot(z)) continue;
+      // The raw value is pinned even when unparseable: it may be a bare token.
+      const raw = readGitlabPat(o.vault, gitlabProjectTokenEntryName(z.id, role));
+      if (raw !== undefined) set.pin(raw);
+      const pt = raw === undefined ? undefined : parseGitlabProjectTokenValue(raw);
+      if (pt) for (const f of gitlabProjectTokenSecretForms(pt)) set.pin(f);
       const v = readGitlabPat(o.vault, gitlabPatEntryName(z.id, role));
-      if (v === undefined) continue;
-      // The token and the git basic-auth form the trooper sends (base64 of `oauth2:<token>`),
-      // which no token shape matches.
-      set.pin(v);
-      set.pin(gitlabBasicAuth(v));
-      roles[role] = v;
+      if (v !== undefined) {
+        // The token and the git basic-auth form the trooper sends (base64 of `oauth2:<token>`),
+        // which no token shape matches.
+        set.pin(v);
+        set.pin(gitlabBasicAuth(v));
+      }
+      if (pt) {
+        projectTokenWon = true;
+        roles[role] = pt.token;
+        credentials[role] = {
+          kind: 'gitlab-project-token',
+          tokenId: pt.id,
+          projectId: pt.projectId,
+          expiresAt: pt.expiresAt,
+          ...(v !== undefined ? { gitlabPat: v } : {}),
+        };
+      } else if (v !== undefined) {
+        roles[role] = v;
+        credentials[role] = { kind: 'gitlab-pat', gitlabPat: v };
+      }
     }
     // The read deploy token, in either mode; an unparseable value is left absent.
     const raw = readGitlabPat(o.vault, gitlabReadEntryName(z.id));
@@ -219,6 +299,7 @@ export function resolveGitlabPatEntries(
       for (const f of gitlabReadSecretForms(read)) set.pin(f);
       roles.read = read;
     }
+    if (projectTokenWon) roles.credentials = credentials;
     out.set(z.id, roles);
   }
   return out;
