@@ -22,6 +22,7 @@ import {
   type PushGrant,
   type PushResult,
   protectedPathMatches,
+  protectedPathRefusal,
 } from '@jumpmaster/protocol';
 import { scrubEnv } from './gates.js';
 import {
@@ -1040,7 +1041,7 @@ async function checkStaged(
     // Renames and copies carry source then destination; the source is reported first.
     const n = /^[RC]/.test(status) ? 2 : 1;
     for (const p of fields.slice(i, i + n))
-      if (globHit(p, protectedPaths)) return `protected path ${p}`;
+      if (globHit(p, protectedPaths)) return protectedPathRefusal(p);
     i += n;
   }
   // Nothing this push adds may carry a credential: added lines and commit messages.

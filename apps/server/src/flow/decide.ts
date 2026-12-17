@@ -325,6 +325,12 @@ const READ_PERMISSION: Record<string, string> = {
 
 export const DENIED_PREFIX = 'forge read denied: ';
 
+/**
+ * The park reason's start when a PR changes a protected path. The trooper's push guard refuses
+ * the same with `PROTECTED_PATH_REFUSAL_PREFIX` (no colon); both stay Command's (#1096).
+ */
+export const PROTECTED_PATH_PARK_PREFIX = 'protected path: ';
+
 export const OVERRIDE_HINT = ' (a maintainer can approve this head to allow it)';
 export const GATE_PARK_PREFIXES = ['gate script changed: ', 'gate tool changed: '];
 const MAX_CHANGE_LIST = 500;
@@ -552,9 +558,10 @@ export function decide(s: Snapshot): Action {
   if (compare.aheadBy === 0) return { kind: 'done', reason: 'already on base' };
   // 12–15 park before any review or heal spend.
   if (s.protectedHits.length > 0) {
-    return { kind: 'park', reason: `protected path: ${s.protectedHits[0]}` };
+    return { kind: 'park', reason: `${PROTECTED_PATH_PARK_PREFIX}${s.protectedHits[0]}` };
   }
-  if (!s.filesComplete) return { kind: 'park', reason: 'protected path: file list truncated' };
+  if (!s.filesComplete)
+    return { kind: 'park', reason: `${PROTECTED_PATH_PARK_PREFIX}file list truncated` };
   // A maintainer's approval of this exact head, or Command's ruling for it, lets gate changes
   // through; a push changes the head. A change the guard could not fully read is never
   // overridden: a person merges it by hand.

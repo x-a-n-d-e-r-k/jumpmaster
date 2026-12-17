@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import type { DropResult } from '@jumpmaster/protocol';
+import { type DropResult, protectedPathRefusal } from '@jumpmaster/protocol';
 import nock from 'nock';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'vitest';
 import {
@@ -76,6 +76,7 @@ import {
   insertCrewRetry,
   listAudits,
   listCrewIssues,
+  listItemWaits,
   listTriageRequests,
   recordTriageRequest,
   setCrewIssue,
@@ -3270,6 +3271,11 @@ describe('the crew acts once on a parked PR on its own diagnosis (#420)', () => 
         (h) => reason(h, 'protected path: .github/workflows/ci.yml'),
       ],
       [
+        'a push the guard refused for a protected path',
+        'budget exhausted: resolve',
+        (h) => reason(h, protectedPathRefusal('.github/workflows/ci.yml')),
+      ],
+      [
         'a gate tool change',
         'budget exhausted: resolve',
         (h) => reason(h, 'gate tool changed: package-lock.json vitest'),
@@ -3294,6 +3300,28 @@ describe('the crew acts once on a parked PR on its own diagnosis (#420)', () => 
         noRulings(h);
       },
     );
+
+    test("the push guard's protected-path refusal is Command's: a wait_for or rerun_checks records nothing (#1096)", async () => {
+      const PUSHED = 'protected path .github/workflows/ci.yml';
+      // The guard's own words, without the colon `decide` writes.
+      expect(protectedPathRefusal('.github/workflows/ci.yml')).toBe(PUSHED);
+      for (const out of [{ ...diag(), recommendation: 'wait_for', waitFor: [12] }, rerun()]) {
+        const h = await parkedOn('budget exhausted: resolve');
+        const raised = openBriefing(h);
+        await diagnoseAs(h, out, () => reason(h, PUSHED));
+        expect(crewParkKind(h.db, h.zone, 1)).toBeNull();
+        expect(rows(h)).toBe(0);
+        expect(listItemWaits(h.db, 1)).toEqual([]);
+        expect(openBriefing(h)).toMatchObject({ id: raised?.id, diagnosis: out.diagnosis });
+        noRulings(h);
+      }
+    });
+
+    test("a park reason that only starts like a protected path is not Command's", async () => {
+      const h = await parkedOn('budget exhausted: resolve');
+      await diagnoseAs(h, diag(), () => reason(h, 'protected pathway budget exhausted'));
+      expect(rows(h)).toBe(1);
+    });
 
     test('three actions at three different heads are recorded; a fourth is not, and Command is briefed', async () => {
       const h = await parkedOn('budget exhausted: resolve');
