@@ -2,7 +2,7 @@
 // It answers `${baseUrl}/api/v4/...` from in-memory state for one project, and never lets a
 // request through to the network: any route it doesn't know answers 404. Every request is
 // recorded without its token. Later slices add the endpoints they need here.
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import nock from 'nock';
 import { gitBlobSha } from '../forge/github.js';
 
@@ -1603,6 +1603,52 @@ export function fakeGitLab(opts: {
     return paged(list, c.query);
   });
 
+  // --- Project access tokens (issue #1105) -------------------------------------------------
+
+  /** A project access token the fake minted, its value included (the request record never has it). */
+  type FakeAccessToken = {
+    id: number;
+    name: string;
+    scopes: string[];
+    access_level: number;
+    expires_at: string | null;
+    user_id: number;
+    token: string;
+  };
+  const accessTokens: FakeAccessToken[] = [];
+  /** Test options for the mint, by token name (`*` for any): a status, or a token without `self_rotate`. */
+  const mintOptions = new Map<string, { status?: number; withoutSelfRotate?: boolean }>();
+
+  /** `POST /projects/:id/access_tokens`: a Maintainer or Owner mints a bot user and its token. */
+  route('POST', /^\/access_tokens$/, (c) => {
+    const name = str(c.params.name) ?? '';
+    const o = mintOptions.get(name) ?? mintOptions.get('*');
+    if (o?.status !== undefined) return err(o.status, `${o.status} Refused by the test`);
+    if (c.level < ACCESS.maintainer) return FORBIDDEN;
+    const scopes = Array.isArray(c.params.scopes) ? c.params.scopes.map(String) : [];
+    const level = Number(c.params.access_level ?? ACCESS.maintainer);
+    if (!name || scopes.length === 0) return err(400, '400 Bad request - name or scopes missing');
+    if (!Number.isInteger(level) || level > c.level)
+      return err(400, '400 Bad request - access_level is not allowed');
+    const granted = o?.withoutSelfRotate ? scopes.filter((s) => s !== 'self_rotate') : scopes;
+    const bot = ensureUser(`project_${project.id}_bot_${randomBytes(4).toString('hex')}`);
+    bot.token = ['glpat', randomBytes(15).toString('base64url')].join('-');
+    bot.accessLevel = level;
+    bot.scopes = granted;
+    bot.expiresAt = str(c.params.expires_at) ?? null;
+    const t: FakeAccessToken = {
+      id: newId(),
+      name,
+      scopes: granted,
+      access_level: level,
+      expires_at: bot.expiresAt,
+      user_id: bot.id,
+      token: bot.token,
+    };
+    accessTokens.push(t);
+    return [201, { ...t, revoked: false, active: true, created_at: now() }];
+  });
+
   // --- Dispatch -----------------------------------------------------------------------------
 
   /** The project route for `rest` (the path after `/projects/:id`), if the fake knows it. */
@@ -1928,6 +1974,22 @@ export function fakeGitLab(opts: {
     },
     pipelines,
     commitStatuses,
+    /** The project access tokens minted, oldest first, each with its value. */
+    accessTokens,
+    /**
+     * Opt-in: the mint answers `status`, or grants a token without `self_rotate`. With `name`, only
+     * for a request whose token name is `name`; undefined clears every option.
+     */
+    setAccessTokenMint(
+      o: { status?: number; withoutSelfRotate?: boolean; name?: string } | undefined,
+    ) {
+      if (o === undefined) {
+        mintOptions.clear();
+        return;
+      }
+      const { name = '*', ...rest } = o;
+      mintOptions.set(name, rest);
+    },
     /** Remove the fake's interceptors. */
     stop() {
       for (const i of interceptors) nock.removeInterceptor(i);

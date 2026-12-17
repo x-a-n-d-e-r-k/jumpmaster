@@ -2315,3 +2315,97 @@ describe('protected branches, approval rules and approval settings', () => {
     for (const t of ALL_TOKENS) expect(text).not.toContain(t);
   });
 });
+
+describe('POST /projects/:id/access_tokens (issue #1105)', () => {
+  const MAINTAINER = glpat('M');
+  const body = {
+    name: 'jumpmaster-author',
+    scopes: ['api', 'self_rotate'],
+    access_level: ACCESS.developer,
+    expires_at: '2027-01-31',
+  };
+  const withMaintainer = () => {
+    const s = setup();
+    s.gl.addUser({
+      username: 'maint',
+      token: MAINTAINER,
+      accessLevel: ACCESS.maintainer,
+      scopes: ['api'],
+    });
+    return s;
+  };
+  const P = `/projects/${PROJECT.id}/access_tokens`;
+
+  test('a Maintainer mints a token: answered, recorded without the caller token, and usable', async () => {
+    const { gl, call } = withMaintainer();
+    const r = await call('POST', P, { token: MAINTAINER, body });
+    expect(r.status).toBe(201);
+    expect(r.body).toMatchObject({
+      name: 'jumpmaster-author',
+      scopes: ['api', 'self_rotate'],
+      access_level: 30,
+      expires_at: '2027-01-31',
+      active: true,
+      revoked: false,
+    });
+    expect(typeof r.body.id).toBe('number');
+    expect(typeof r.body.user_id).toBe('number');
+    expect(typeof r.body.token).toBe('string');
+    expect(gl.accessTokens).toEqual([
+      expect.objectContaining({ id: r.body.id, token: r.body.token, name: 'jumpmaster-author' }),
+    ]);
+    expect(gl.requests.at(-1)).toEqual({
+      method: 'POST',
+      path: `/api/v4${P}`,
+      query: {},
+      body,
+      user: 'maint',
+    });
+    expect(JSON.stringify(gl.requests)).not.toContain(MAINTAINER);
+    // The minted token authenticates as its bot user, a project member at its level.
+    const me = await call('GET', '/user', { token: r.body.token });
+    expect(me).toMatchObject({ status: 200, body: { id: r.body.user_id } });
+    expect(JSON.stringify(gl.requests)).not.toContain(r.body.token);
+    // Each mint is a new token.
+    const again = await call('POST', P, { token: MAINTAINER, body });
+    expect(again.body.id).not.toBe(r.body.id);
+    expect(again.body.token).not.toBe(r.body.token);
+  });
+
+  test('below Maintainer: 403; no token: 401; another project: 404; level above the caller: 400', async () => {
+    const { gl, call } = withMaintainer();
+    expect((await call('POST', P, { body })).status).toBe(403);
+    expect((await call('POST', P, { token: null, body })).status).toBe(401);
+    expect((await call('POST', P, { token: WRONG, body })).status).toBe(401);
+    expect(
+      (await call('POST', '/projects/999/access_tokens', { token: MAINTAINER, body })).status,
+    ).toBe(404);
+    const owner = await call('POST', P, {
+      token: MAINTAINER,
+      body: { ...body, access_level: ACCESS.owner },
+    });
+    expect(owner.status).toBe(400);
+    expect(gl.accessTokens).toEqual([]);
+    expect(gl.unknown).toEqual([]);
+  });
+
+  test('test options: a chosen status, or a token without self_rotate, for all or one name', async () => {
+    const { gl, call } = withMaintainer();
+    gl.setAccessTokenMint({ status: 404 });
+    expect((await call('POST', P, { token: MAINTAINER, body })).status).toBe(404);
+    gl.setAccessTokenMint(undefined);
+    gl.setAccessTokenMint({ status: 500, name: 'jumpmaster-reviewer' });
+    expect((await call('POST', P, { token: MAINTAINER, body })).status).toBe(201);
+    const reviewer = { ...body, name: 'jumpmaster-reviewer' };
+    expect((await call('POST', P, { token: MAINTAINER, body: reviewer })).status).toBe(500);
+    gl.setAccessTokenMint(undefined);
+    gl.setAccessTokenMint({ withoutSelfRotate: true });
+    const bare = await call('POST', P, { token: MAINTAINER, body });
+    expect(bare.status).toBe(201);
+    expect(bare.body.scopes).toEqual(['api']);
+    gl.setAccessTokenMint(undefined);
+    const plain = await call('POST', P, { token: MAINTAINER, body: reviewer });
+    expect(plain.status).toBe(201);
+    expect(plain.body.scopes).toEqual(['api', 'self_rotate']);
+  });
+});
