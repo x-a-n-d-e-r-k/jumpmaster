@@ -268,7 +268,7 @@ describe('rotateSelf', () => {
     const r = await rotateSelf(GITLAB, MINTED, 4242, '2027-01-18', { now });
     scope.done();
     expect(body).toEqual({ expires_at: '2027-01-18' });
-    expect(r).toEqual({ token: ROTATED, expiresAt: '2027-01-18' });
+    expect(r).toEqual({ token: ROTATED, expiresAt: '2027-01-18', id: 9002 });
     expect(serverScrubSet.values()).toEqual(expect.arrayContaining([MINTED, ROTATED]));
   });
 
@@ -285,6 +285,19 @@ describe('rotateSelf', () => {
       true,
     );
     expect(r.token).toBe(ROTATED);
+  });
+
+  test.each([
+    ['no id', { token: ROTATED, expires_at: '2027-01-18' }],
+    ['a string id', { id: '9002', token: ROTATED, expires_at: '2027-01-18' }],
+    ['a fractional id', { id: 9002.5, token: ROTATED, expires_at: '2027-01-18' }],
+  ])('a response with %s is a GitLabTokenError with no token text', async (_what, answer) => {
+    nock(GITLAB).post('/api/v4/projects/4242/access_tokens/self/rotate').reply(200, answer);
+    const err = await caught(rotateSelf(GITLAB, MINTED, 4242, undefined, { now }));
+    expect(err).toBeInstanceOf(GitLabTokenError);
+    expectClean(err);
+    expect(String(err)).not.toContain(ROTATED);
+    expect(serverScrubSet.values()).toContain(ROTATED);
   });
 
   test.each([
