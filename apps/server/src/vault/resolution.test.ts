@@ -30,6 +30,7 @@ import {
   resolveAppEntries,
   resolveGitlabPatEntries,
   withoutGitlabPat,
+  withoutGitlabProjectToken,
 } from './resolution.js';
 import { openVault, type Vault } from './vault.js';
 
@@ -662,6 +663,64 @@ describe('resolveGitlabPatEntries (§9, issue #719)', () => {
       expect(noReviewerPat.author).toBe(PT_AUTHOR);
       expect(withoutGitlabPat({ author: AUTHOR, reviewer: REVIEWER }, 'author')).toEqual({
         reviewer: REVIEWER,
+      });
+    });
+    describe('withoutGitlabProjectToken (issue #1109)', () => {
+      const resolve = (vault: Vault, identity?: 'starter') =>
+        resolveGitlabPatEntries([gitlab('web', identity)], {
+          vault,
+          scrubSet: new ScrubSet(),
+        }).get('web') ?? {};
+
+      test('a role with its own gitlab-pat value falls back to it as a gitlab-pat credential', () => {
+        const { vault } = setup();
+        putBoth(vault, 'web');
+        putParsed(vault, 'web', 'author', PT_AUTHOR, 7);
+        putParsed(vault, 'web', 'reviewer', PT_REVIEWER, 8);
+        const pats = resolve(vault);
+        const without = withoutGitlabProjectToken(pats, 'author');
+        expect(without.author).toBe(AUTHOR);
+        expect(without.reviewer).toBe(PT_REVIEWER);
+        expect(without.credentials?.author).toEqual({ kind: 'gitlab-pat', gitlabPat: AUTHOR });
+        expect(without.credentials?.reviewer).toEqual(pats.credentials?.reviewer);
+        expect(gitlabPatValueOf(without, 'author')).toBe(AUTHOR);
+        // The input is left as it was.
+        expect(pats.author).toBe(PT_AUTHOR);
+      });
+
+      test('a role without a gitlab-pat value is absent', () => {
+        const { vault } = setup();
+        putParsed(vault, 'web', 'author', PT_AUTHOR, 7);
+        putParsed(vault, 'web', 'reviewer', PT_REVIEWER, 8);
+        const without = withoutGitlabProjectToken(resolve(vault), 'author');
+        expect(without.author).toBeUndefined();
+        expect(without.credentials?.author).toBeUndefined();
+        expect(without.reviewer).toBe(PT_REVIEWER);
+      });
+
+      test('a zone left with no project token reads as it did before them, with no credentials field', () => {
+        const { vault } = setup();
+        putBoth(vault, 'web');
+        const before = resolve(vault);
+        putParsed(vault, 'web', 'author', PT_AUTHOR, 7);
+        const without = withoutGitlabProjectToken(resolve(vault), 'author');
+        expect(without).toEqual(before);
+        expect(Object.keys(without)).toEqual(['author', 'reviewer']);
+        // A lone project token with no gitlab-pat leaves an empty resolution.
+        const { vault: v2 } = setup();
+        putParsed(v2, 'web', 'author', PT_AUTHOR, 7);
+        expect(withoutGitlabProjectToken(resolve(v2, 'starter'), 'author')).toEqual({});
+      });
+
+      test('a role its gitlab-pat already covers is unchanged', () => {
+        const { vault } = setup();
+        putBoth(vault, 'web');
+        putParsed(vault, 'web', 'reviewer', PT_REVIEWER, 8);
+        const pats = resolve(vault);
+        expect(withoutGitlabProjectToken(pats, 'author')).toEqual(pats);
+        expect(withoutGitlabProjectToken({ author: AUTHOR }, 'author')).toEqual({
+          author: AUTHOR,
+        });
       });
     });
   });

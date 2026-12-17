@@ -1001,6 +1001,18 @@ export class ConfigStore implements ConfigSource {
   }
 
   /**
+   * Removes a GitLab zone's `gitlab-project-token/<zoneId>/<role>` vault entry (issue #1109) and
+   * swaps the credentials, as `deleteGitlabPat` does: when the new set does not load, the entry is
+   * put back. The role then resolves to its `gitlab-pat` value, or goes missing.
+   */
+  deleteGitlabProjectToken(
+    zoneId: string,
+    role: GitlabProjectTokenRole,
+  ): { ok: true; deleted: boolean } | { ok: false; issues: ConfigIssue[] } {
+    return this.deleteGitlabEntry(gitlabProjectTokenEntryName(zoneId, role));
+  }
+
+  /**
    * Stores a GitLab zone's read deploy token `gitlab-pat/<zoneId>/read` (`<username>:<token>`,
    * issue #866) with its test result and swaps it in, as `putGitlabPat` does.
    */

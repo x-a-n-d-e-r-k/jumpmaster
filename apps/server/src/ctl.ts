@@ -300,8 +300,9 @@ function mcpTokensRequest(args: string[]): Raw | null {
 }
 
 /**
- * The test route of a credential: `github-app/<owner>/<role>` and `gitlab-pat/<zone>/<role|read>`
- * name an entry, each segment encoded on its own; any other name is one segment.
+ * The test route of a credential: `github-app/<owner>/<role>`, `gitlab-pat/<zone>/<role|read>` and
+ * `gitlab-project-token/<zone>/<role>` name an entry, each segment encoded on its own; any other
+ * name is one segment.
  */
 function secretTestPath(name: string): string {
   return `${secretPath(name)}/test`;
@@ -309,11 +310,12 @@ function secretTestPath(name: string): string {
 
 /**
  * The route of a credential, of an app entry (`github-app/<owner>/<role>`, issue #599) or of a
- * GitLab zone's token (`gitlab-pat/<zone>/<role>`, issue #776, or its read deploy token
- * `gitlab-pat/<zone>/read`, issue #866).
+ * GitLab zone's token (`gitlab-pat/<zone>/<role>`, issue #776, its read deploy token
+ * `gitlab-pat/<zone>/read`, issue #866, or a project access token
+ * `gitlab-project-token/<zone>/<role>`, issue #1109).
  */
 function secretPath(name: string): string {
-  const entry = /^(github-app|gitlab-pat)\/([^/]+)\/([^/]+)$/.exec(name);
+  const entry = /^(github-app|gitlab-pat|gitlab-project-token)\/([^/]+)\/([^/]+)$/.exec(name);
   if (entry) {
     const [, kind = '', first = '', role = ''] = entry;
     return `/api/control/secrets/${kind}/${encodeURIComponent(first)}/${encodeURIComponent(role)}`;
@@ -328,6 +330,14 @@ function mintPath(name: string): string | undefined {
     ? `/api/control/secrets/gitlab-project-token/${encodeURIComponent(m[1] ?? '')}/mint`
     : undefined;
 }
+
+/** Whether `name` is a project access token entry, which the server mints (issue #1109). */
+const isGitlabProjectTokenName = (name: string) =>
+  /^gitlab-project-token\/[^/]+\/[^/]+$/.test(name);
+
+/** `ctl secrets set gitlab-project-token/…`'s refusal: fixed words, never the name or a value. */
+export const PROJECT_TOKEN_SET_REFUSED =
+  'gitlab-project-token entries are minted by the server, not set by hand: run `ctl secrets mint gitlab-project-token/<zone>`';
 
 /** Whether `ctl secrets set` sends `name` to the GitLab token route (issue #776). */
 const isGitlabPatName = (name: string) => /^gitlab-pat\/[^/]+\/[^/]+$/.test(name);
@@ -357,7 +367,8 @@ function secretsRequest(args: string[]): Raw | null {
   if (verb === 'remove' && rest.length === 0) return { path: secretPath(name), method: 'DELETE' };
   if (verb === 'copy-to-vault' && rest.length === 0)
     return { path: `${at}/copy-to-vault`, body: {} };
-  if (verb === 'set') return { path: secretSetPath(name), method: 'PUT' };
+  if (verb === 'set')
+    return isGitlabProjectTokenName(name) ? null : { path: secretSetPath(name), method: 'PUT' };
   const mint = verb === 'mint' && rest.length === 0 ? mintPath(name) : undefined;
   if (mint) return { path: mint, method: 'POST' };
   return null;
@@ -1289,6 +1300,11 @@ async function runSecrets(
   if (verb === 'remove' && rest.length === 0) return show(await call('DELETE', secretPath(name)));
   if (verb === 'mint') return runMint(name, rest, call, show, err, readStdin);
   if (verb !== 'set') return usage();
+  // Refused before stdin is read and before any request.
+  if (isGitlabProjectTokenName(name)) {
+    err(PROJECT_TOKEN_SET_REFUSED);
+    return 2;
+  }
   let file: string | undefined;
   let created: string | undefined;
   for (let i = 0; i < rest.length; i++) {
