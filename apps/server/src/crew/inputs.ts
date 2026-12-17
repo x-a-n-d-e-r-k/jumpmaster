@@ -1,4 +1,4 @@
-import { type CrewRole, redact } from '@jumpmaster/protocol';
+import { type CrewRole, MAX_SAME_CAUSE, redact } from '@jumpmaster/protocol';
 import { refuteVerdicts } from '../briefings.js';
 import type { DropZoneConfig } from '../config.js';
 import type { Db } from '../db/open.js';
@@ -721,6 +721,7 @@ export function diagnoseInput(
   itemId: number,
   dropId: string,
   secrets: string[] = [],
+  now: Date = new Date(),
 ): string {
   const item = getWorkItem(db, itemId);
   if (!item || item.dropZoneId !== zone.id) throw new Error(`unknown work item ${itemId}`);
@@ -784,7 +785,73 @@ export function diagnoseInput(
       text: lastFailureText(db, itemId),
     },
     ...ciFailuresSection(db, itemId, pr?.headSha ?? null, secrets),
+    {
+      // Agent-written diagnoses (#1089): redacted here, neutralised and fenced by `assemble`.
+      title: RECENT_PARKS_TITLE,
+      name: 'recent-parks',
+      kind: 'untrusted',
+      text: recentParksText(recentParks(db, zone.id, itemId, now), secrets),
+    },
   ]);
+}
+
+/** The heading of the diagnose input's section of earlier parks (#1089). */
+export const RECENT_PARKS_TITLE = 'Recent parks in this zone';
+/** How far back the diagnose input looks for earlier parks, in days. */
+export const RECENT_PARKS_DAYS = 14;
+/** The most characters of an earlier park's diagnosis the diagnose input shows. */
+export const MAX_RECENT_DIAGNOSIS = 300;
+const MAX_RECENT_REASON = 200;
+
+/** An earlier diagnosed park, as the diagnose input lists it. */
+export type RecentPark = { issueNumber: number; at: string; why: string; diagnosis: string };
+
+/**
+ * The zone's diagnosed parked briefings of the last `RECENT_PARKS_DAYS` days but the item's open
+ * one (#1089): other items' and the item's own earlier ones, newest first, at most
+ * `MAX_SAME_CAUSE`. Both the work item and the briefing are the zone's, so another zone's park
+ * never shows. The numbers are what a `causeIssue` may cite: the schedule stores them on the drop.
+ */
+export function recentParks(db: Db, zoneId: string, itemId: number, now: Date): RecentPark[] {
+  const since = new Date(now.getTime() - RECENT_PARKS_DAYS * 24 * 60 * 60 * 1000).toISOString();
+  return db
+    .prepare(
+      `SELECT w.issue_number AS issueNumber, b.created_at AS at, b.why, b.diagnosis
+         FROM briefings b JOIN work_items w
+           ON b.subject = 'item:' || w.id AND w.drop_zone_id = b.zone_id
+         WHERE b.zone_id = ? AND b.kind = 'parked' AND b.diagnosis IS NOT NULL
+           AND b.created_at > ? AND NOT (b.subject = ? AND b.state = 'open')
+         ORDER BY b.created_at DESC, b.id DESC LIMIT ?`,
+    )
+    .all(zoneId, since, `item:${itemId}`, MAX_SAME_CAUSE) as RecentPark[];
+}
+
+/** A parked briefing's park reason: the last paragraph of its why, which the server wrote last. */
+function parkReasonOf(why: string): string {
+  const last =
+    why
+      .trim()
+      .split(/\n\s*\n/)
+      .at(-1) ?? '';
+  return last
+    .replace(/^Park reason: /, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** The recent parks as lines, each redacted with `secrets` and the scrub set, or `None.`. */
+function recentParksText(parks: RecentPark[], secrets: string[]): string {
+  if (parks.length === 0) return 'None.';
+  const scrub = [...secrets, ...serverScrubSet.values()];
+  return parks
+    .map((p) => {
+      const reason = cutChars(redact(parkReasonOf(p.why), scrub), MAX_RECENT_REASON);
+      const diagnosis = [...redact(p.diagnosis, scrub).replace(/\s+/g, ' ').trim()]
+        .slice(0, MAX_RECENT_DIAGNOSIS)
+        .join('');
+      return `- #${p.issueNumber} on ${p.at.slice(0, 10)}: ${reason}\n  Diagnosis: ${diagnosis}`;
+    })
+    .join('\n');
 }
 
 /**

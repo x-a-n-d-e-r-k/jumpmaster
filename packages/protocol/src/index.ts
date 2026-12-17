@@ -625,6 +625,9 @@ export const MAX_TRIAGE_EVIDENCE = 10;
 /** The most issues one `wait_for` diagnosis may name (#1088). */
 export const MAX_WAIT_FOR = 5;
 
+/** The most earlier parks one diagnose input shows, and one `causeIssue` may cite (#1089). */
+export const MAX_SAME_CAUSE = 12;
+
 export const DiagnoseOutputSchema = z
   .strictObject({
     diagnosis: z.string().max(4000),
@@ -667,6 +670,18 @@ export const DiagnoseOutputSchema = z
      * on the default branch. The server retries the item once every one is closed as completed.
      */
     waitFor: z.array(z.number().int().positive()).min(1).max(MAX_WAIT_FOR).optional(),
+    /**
+     * With any recommendation (#1089): an issue for a cause the item shares with earlier parks the
+     * input listed (`sameCauseAs`, by issue number), outside the item's own change. The server
+     * checks every number was shown, and files it as a staged crew issue reviewed like any other.
+     */
+    causeIssue: z
+      .strictObject({
+        title: z.string().min(1).max(120),
+        body: z.string().min(1).max(12000),
+        sameCauseAs: z.array(z.number().int().positive()).min(1).max(MAX_SAME_CAUSE),
+      })
+      .optional(),
   })
   .superRefine((v, ctx) => {
     if (v.recommendation === 'wait_for' && v.waitFor === undefined) {

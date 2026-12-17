@@ -39,6 +39,7 @@ import {
   crewLeadInput,
   diagnoseInput,
   lastHealFeedback,
+  recentParks,
   refuteInput,
   triageInput,
 } from './inputs.js';
@@ -760,7 +761,7 @@ export async function enqueueCrew(
                 : arbitrateIssueInput(db, zone, work, id)
               : work.role === 'triage'
                 ? triageInput(db, zone, work.requestId, id, comments)
-                : diagnoseInput(db, zone, work.itemId, id, opts.secrets ?? []);
+                : diagnoseInput(db, zone, work.itemId, id, opts.secrets ?? [], now);
   } catch (err) {
     // A forge read failed while gathering input: try again next pass.
     log(`zone ${zone.id}: crew ${next.role} input failed: ${String(err)}`);
@@ -778,7 +779,13 @@ export async function enqueueCrew(
             (getTriageRequest(db, work.requestId)?.attempts ?? 0) >= zone.crew.maxTriage
           ? // The one extra attempt after the last allowed one was refused: on Fable if available.
             { ...work, extra: true }
-          : work,
+          : work.role === 'diagnose'
+            ? // The parks its input just listed (no await between): all a causeIssue may cite.
+              {
+                ...work,
+                recentParks: recentParks(db, zone.id, work.itemId, now).map((p) => p.issueNumber),
+              }
+            : work,
     input,
   };
   if (work.role === 'triage' && images) {

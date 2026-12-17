@@ -488,6 +488,40 @@ describe('crew roles', () => {
     });
   });
 
+  describe('diagnose causeIssue (#1089)', () => {
+    const base = { diagnosis: 'd', detail: 'next' };
+    const ok = (v: unknown) => parseCrewOutput('diagnose', v).ok;
+    const cause = { title: 'Keep the blank line', body: 'B', sameCauseAs: [15] };
+
+    test('causeIssue goes with every recommendation', () => {
+      const each = [
+        { recommendation: 'retry', instruction: 'rebase' },
+        { recommendation: 'leave_parked' },
+        { recommendation: 'needs_command' },
+        { recommendation: 'rerun_checks', checks: ['ci'] },
+        { recommendation: 'already_done', evidence: { pulls: [1] } },
+        { recommendation: 'wait_for', waitFor: [12] },
+      ];
+      for (const r of each) {
+        expect(ok({ ...base, ...r, causeIssue: cause }), r.recommendation).toBe(true);
+      }
+    });
+
+    test('refuses an empty sameCauseAs, 13 numbers, and a title or body over its limit', () => {
+      const r = { ...base, recommendation: 'leave_parked' };
+      const twelve = Array.from({ length: 12 }, (_, i) => i + 1);
+      expect(ok({ ...r, causeIssue: { ...cause, sameCauseAs: twelve } })).toBe(true);
+      expect(ok({ ...r, causeIssue: { ...cause, sameCauseAs: [] } })).toBe(false);
+      expect(ok({ ...r, causeIssue: { ...cause, sameCauseAs: [...twelve, 13] } })).toBe(false);
+      expect(ok({ ...r, causeIssue: { ...cause, title: 'x'.repeat(120) } })).toBe(true);
+      expect(ok({ ...r, causeIssue: { ...cause, title: 'x'.repeat(121) } })).toBe(false);
+      expect(ok({ ...r, causeIssue: { ...cause, body: 'x'.repeat(12000) } })).toBe(true);
+      expect(ok({ ...r, causeIssue: { ...cause, body: 'x'.repeat(12001) } })).toBe(false);
+      expect(ok({ ...r, causeIssue: { ...cause, sameCauseAs: [0] } })).toBe(false);
+      expect(ok({ ...r, causeIssue: { ...cause, extra: 1 } })).toBe(false);
+    });
+  });
+
   describe('TriageOutputSchema', () => {
     const child = {
       key: 'hide-gauge',
