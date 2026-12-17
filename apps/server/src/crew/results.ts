@@ -3,6 +3,7 @@ import {
   type CrewOutput,
   type DropResult,
   isCrewRole,
+  PROTECTED_PATH_REFUSAL_PREFIX,
   parseCrewOutput,
   TriageOutputSchema,
 } from '@jumpmaster/protocol';
@@ -27,7 +28,12 @@ import {
 } from '../db/repo.js';
 import { ranOnFable } from '../fable.js';
 import { chargeBudget, fingerprint } from '../flow/budgets.js';
-import { DENIED_PREFIX, type Feedback, HOLD_REASON } from '../flow/decide.js';
+import {
+  DENIED_PREFIX,
+  type Feedback,
+  HOLD_REASON,
+  PROTECTED_PATH_PARK_PREFIX,
+} from '../flow/decide.js';
 import { isMalformedReason } from '../flow/malformed.js';
 import { HAND_OPENED_PREFIX } from '../flow/reconcile.js';
 import { log as serverLog } from '../log.js';
@@ -539,8 +545,10 @@ function commandsPark({ reason, pr, healSource }: ParkFacts): boolean {
     // The repository's settings: only the owner can change them.
     reason.startsWith('unsafe branch protection: '),
     reason.startsWith(DENIED_PREFIX),
-    // A protected path is the owner's, never an agent's.
-    reason.startsWith('protected path: '),
+    // A protected path is the owner's, never an agent's: decide's `protected path: <path>`, or
+    // the push guard's refusal, `protected path <path>` (#1096).
+    reason.startsWith(PROTECTED_PATH_PARK_PREFIX),
+    reason.startsWith(PROTECTED_PATH_REFUSAL_PREFIX),
     // A gate tool change is the owner's to allow. A gate-script change is the `gate` kind: the
     // crew may only retry it to take the change out (`applyDiagnose`).
     reason.startsWith('gate tool changed: '),

@@ -278,6 +278,27 @@ describe('parked briefings and the crew retry (#396)', () => {
       'The crew already retried this 2 times, most recently on 2026-03-05. Its diagnosis: second diagnosis. It told the next attempt: second fix\n\ngate test failed',
     );
   });
+
+  test.each([
+    ['an empty', ''],
+    ['a whitespace-only', '  \n '],
+  ])(
+    'a retry with %s instruction: the why has the diagnosis and no instruction sentence (#1096)',
+    (_, instruction) => {
+      const { w, id, rowId } = retried('the CI runner timed out', instruction);
+      expect(claimCrewRetryApply(w.db, rowId, new Date('2026-03-04T05:06:07.000Z'))).toBe(true);
+      settleCrewRetry(w.db, rowId, 'retried');
+      setWorkItemState(w.db, id, 'in_flight', undefined, plus(t0, 2 * MIN));
+      syncParkBriefings(w.db, w.zone, plus(t0, 2 * MIN));
+      setWorkItemState(w.db, id, 'parked', 'gate test failed', plus(t0, 3 * MIN));
+      syncParkBriefings(w.db, w.zone, plus(t0, 3 * MIN));
+      const [b] = open(w);
+      expect(b?.why).toBe(
+        'The crew already retried this once on 2026-03-04. Its diagnosis: the CI runner timed out.\n\ngate test failed',
+      );
+      expect(b?.why).not.toContain('It told the next attempt');
+    },
+  );
 });
 
 describe("dismissing a zone's briefings", () => {

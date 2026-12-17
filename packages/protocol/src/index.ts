@@ -38,6 +38,17 @@ export function pathMatches(p: string, glob: string): boolean {
 const undot = (s: string): string => s.replace(/(^|\/)\./g, '$1\u0001');
 
 /**
+ * The words the trooper's push guard refuses a push with when it changes a protected path, and
+ * the item parks on (#1096). The server matches this prefix to keep such a park for Command, so
+ * the two always agree. It has no colon, unlike the `protected path: ` the server's own decide
+ * writes.
+ */
+export const PROTECTED_PATH_REFUSAL_PREFIX = 'protected path ';
+
+/** The push guard's refusal for a change to the protected path `p`. */
+export const protectedPathRefusal = (p: string): string => `${PROTECTED_PATH_REFUSAL_PREFIX}${p}`;
+
+/**
  * Whether a changed path falls under a protected glob. The one matcher for the trooper's push
  * check and the server's review check, so the two always agree: `pathMatches`, and the same with
  * dotfiles visible to `*` and `**`.

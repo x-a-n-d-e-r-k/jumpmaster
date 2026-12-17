@@ -1247,7 +1247,10 @@ function crewRetriedWhy(db: Db, itemId: number): string | undefined {
   if (r.kind === 'rerun') {
     return `The crew already re-ran ${checks} and retried this ${when}. Its diagnosis: ${diagnosis}.`;
   }
-  return `The crew already retried this ${when}. Its diagnosis: ${diagnosis}. It told the next attempt: ${redact(r.instruction, secrets)}`;
+  const retried = `The crew already retried this ${when}. Its diagnosis: ${diagnosis}.`;
+  // A routine park's retry may carry no instruction (#1084): then there is nothing to quote.
+  if (r.instruction.trim() === '') return retried;
+  return `${retried} It told the next attempt: ${redact(r.instruction, secrets)}`;
 }
 
 /** How many of the item's crew actions retried it (#1084). */
