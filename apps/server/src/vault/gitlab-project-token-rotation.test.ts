@@ -105,8 +105,13 @@ const stored = (vault: Vault, zoneId: string, role: 'author' | 'reviewer') =>
 
 type Call = { url: string; token: string | null; body: unknown };
 
-/** A fetch stub answering each rotation per the old token: a new token, or a status. */
-function gitlab(answers: Record<string, { token: string; expires: string } | number | 'network'>) {
+/** The id a rotation answers by default: GitLab gives the rotated token a new id. */
+const ROTATED_ID = 9002;
+
+/** A fetch stub answering each rotation per the old token: a new token (and id), or a status. */
+function gitlab(
+  answers: Record<string, { token: string; expires: string; id?: number } | number | 'network'>,
+) {
   const calls: Call[] = [];
   const fn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
     const headers = new Headers(init?.headers);
@@ -117,9 +122,12 @@ function gitlab(answers: Record<string, { token: string; expires: string } | num
     if (a === undefined) return new Response('{}', { status: 401 });
     if (a === 'network') throw new TypeError('fetch failed');
     if (typeof a === 'number') return new Response('{"message":"no"}', { status: a });
-    return new Response(JSON.stringify({ token: a.token, expires_at: a.expires, id: 7 }), {
-      status: 200,
-    });
+    return new Response(
+      JSON.stringify({ token: a.token, expires_at: a.expires, id: a.id ?? ROTATED_ID }),
+      {
+        status: 200,
+      },
+    );
   });
   return { fetch: fn as unknown as typeof fetch, calls };
 }
@@ -153,7 +161,7 @@ afterEach(() => {
 });
 
 describe('the rotation sweep', () => {
-  test('rotates an entry inside the window with an expires_at 30 days out, keeping its ids; a second sweep makes no request', async () => {
+  test('rotates an entry inside the window with an expires_at 30 days out, storing the new token id and keeping the project and bot ids; a second sweep makes no request', async () => {
     const { vault, store, logs, log } = setup();
     put(vault, 'web', 'author', entry(OLD_AUTHOR, soon));
     store.refreshSecrets();
@@ -170,7 +178,7 @@ describe('the rotation sweep', () => {
     ]);
     expect(stored(vault, 'web', 'author')).toEqual({
       token: NEW_AUTHOR,
-      id: 7,
+      id: ROTATED_ID,
       projectId: 42,
       botUserId: 907,
       expiresAt: IN_30_DAYS,
@@ -497,6 +505,98 @@ describe('redaction', () => {
     })();
     expect(r.failed).toBe(1);
     expect(l2.join('\n')).not.toContain(OLD_AUTHOR);
+  });
+});
+
+describe('the stored token id', () => {
+  test('a rotation stores the id GitLab answers, not the old one', async () => {
+    const { vault, store, log } = setup();
+    put(vault, 'web', 'author', entry(OLD_AUTHOR, soon, 7));
+    store.refreshSecrets();
+    const f = (async () =>
+      new Response(JSON.stringify({ id: 8, token: NEW_AUTHOR, expires_at: IN_30_DAYS }), {
+        status: 200,
+      })) as unknown as typeof fetch;
+    const sweep = rotatorFor(store, log, f);
+    expect(await sweep()).toEqual({ rotated: 1, failed: 0, skipped: false });
+    expect(stored(vault, 'web', 'author')).toEqual({
+      token: NEW_AUTHOR,
+      id: 8,
+      projectId: 42,
+      botUserId: 907,
+      expiresAt: IN_30_DAYS,
+    });
+    expect(store.resolvedGitlabPats().get('web')?.credentials?.author).toMatchObject({
+      kind: 'gitlab-project-token',
+      tokenId: 8,
+    });
+  });
+});
+
+describe('an entry that changes mid-sweep', () => {
+  const MINTED = glpat('m');
+  const minted = { id: 50, projectId: 42, botUserId: 950, expiresAt: IN_30_DAYS };
+
+  test('an entry replaced while its rotation is in flight is not overwritten', async () => {
+    const { vault, store, logs, log } = setup();
+    put(vault, 'web', 'author', entry(OLD_AUTHOR, soon, 7));
+    store.refreshSecrets();
+    const f = (async () => {
+      // A mint lands while the rotation request is in flight.
+      store.putGitlabProjectToken('web', 'author', MINTED, minted);
+      return new Response(JSON.stringify({ id: 8, token: NEW_AUTHOR, expires_at: IN_30_DAYS }), {
+        status: 200,
+      });
+    }) as unknown as typeof fetch;
+    const r = await rotatorFor(store, log, f)();
+    expect(r).toEqual({ rotated: 0, failed: 0, skipped: false });
+    expect(stored(vault, 'web', 'author')).toEqual({ token: MINTED, ...minted });
+    expect(store.resolvedGitlabPats().get('web')?.author).toBe(MINTED);
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toContain('zone web');
+    expect(logs[0]).toContain('author');
+    const text = JSON.stringify([logs, r]);
+    for (const t of [OLD_AUTHOR, NEW_AUTHOR, MINTED]) expect(text).not.toContain(t);
+  });
+
+  test('an entry replaced after it was listed as due, before its request, makes no request with the old token', async () => {
+    const { vault, store, logs, log } = setup();
+    put(vault, 'web', 'author', entry(OLD_AUTHOR, soon, 7));
+    put(vault, 'web', 'reviewer', entry(OLD_REVIEWER, soon, 8));
+    store.refreshSecrets();
+    const gl = gitlab({
+      [OLD_AUTHOR]: { token: NEW_AUTHOR, expires: IN_30_DAYS },
+      [OLD_REVIEWER]: { token: NEW_REVIEWER, expires: IN_30_DAYS },
+    });
+    // Both roles are listed as due; while the author rotates, a mint replaces the reviewer.
+    const f = (async (i: string | URL | Request, init?: RequestInit) => {
+      const res = await gl.fetch(i, init);
+      if (new Headers(init?.headers).get('PRIVATE-TOKEN') === OLD_AUTHOR)
+        store.putGitlabProjectToken('web', 'reviewer', MINTED, minted);
+      return res;
+    }) as unknown as typeof fetch;
+    const r = await rotatorFor(store, log, f)();
+    expect(r).toEqual({ rotated: 1, failed: 0, skipped: false });
+    expect(gl.calls.map((c) => c.token)).toEqual([OLD_AUTHOR]);
+    expect(stored(vault, 'web', 'author')?.token).toBe(NEW_AUTHOR);
+    expect(stored(vault, 'web', 'reviewer')).toEqual({ token: MINTED, ...minted });
+    const text = JSON.stringify([logs, r]);
+    for (const t of [OLD_AUTHOR, NEW_AUTHOR, OLD_REVIEWER, NEW_REVIEWER, MINTED])
+      expect(text).not.toContain(t);
+  });
+
+  test('an entry removed before its request makes no request', async () => {
+    const { vault, store, log } = setup();
+    put(vault, 'web', 'author', entry(OLD_AUTHOR, soon, 7));
+    put(vault, 'web', 'reviewer', entry(OLD_REVIEWER, soon, 8));
+    store.refreshSecrets();
+    const gl = gitlab({ [OLD_AUTHOR]: { token: NEW_AUTHOR, expires: IN_30_DAYS } });
+    const f = (async (i: string | URL | Request, init?: RequestInit) => {
+      vault.delete(gitlabProjectTokenEntryName('web', 'reviewer'));
+      return gl.fetch(i, init);
+    }) as unknown as typeof fetch;
+    expect(await rotatorFor(store, log, f)()).toEqual({ rotated: 1, failed: 0, skipped: false });
+    expect(gl.calls.map((c) => c.token)).toEqual([OLD_AUTHOR]);
   });
 });
 

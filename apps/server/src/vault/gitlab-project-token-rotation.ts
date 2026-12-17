@@ -6,6 +6,12 @@
 //
 // A failed rotation keeps the entry as it was and is tried again on the next sweep. No log line or
 // result holds a token: only the zone id, the role and an HTTP status.
+//
+// A mint (the control API's, serialized per zone) can store a new token while the sweep runs. The
+// sweep does not join that queue; its write-back is a compare-and-store on the old token instead:
+// it re-reads the entry before each request and skips it if the token is no longer the one listed
+// as due, and re-reads it again just before the put, in the same synchronous step, leaving a
+// replaced entry as it is. A mint's put is synchronous too, so none can land between the two.
 import { gitlabBasicAuth } from '@jumpmaster/protocol';
 import type { ConfigStore } from '../config/store.js';
 import { type GitlabCaDeps, gitlabFetchFor } from '../forge/gitlab-ca.js';
@@ -45,6 +51,10 @@ export type RotationDeps = {
   scrubSet?: ScrubSet;
 };
 
+/**
+ * `rotated` and `failed` count entries; an entry replaced mid-sweep is in neither. `skipped` says the
+ * whole sweep was skipped because one was already running.
+ */
 export type RotationResult = { rotated: number; failed: number; skipped: boolean };
 
 type Due = {
@@ -74,10 +84,27 @@ export function gitlabProjectTokenRotator(
   };
   let running = false;
 
-  const rotateOne = async (d: Due, nowMs: number): Promise<boolean> => {
+  /** True when the entry still holds the token the sweep listed as due. */
+  const unchanged = (d: Due): boolean => {
+    const vault = store.vault();
+    if (vault === 'disabled') return false;
+    let raw: string | undefined;
+    try {
+      raw = vault.get(gitlabProjectTokenEntryName(d.zoneId, d.role));
+    } catch (e) {
+      if (!(e instanceof VaultKeyError)) throw e;
+      return false;
+    }
+    const now = raw === undefined ? undefined : parseGitlabProjectTokenValue(raw);
+    return now?.token === d.value.token;
+  };
+
+  const rotateOne = async (d: Due, nowMs: number): Promise<'rotated' | 'failed' | 'replaced'> => {
     const where = `zone ${d.zoneId} ${d.role}`;
     pin(d.value.token);
-    let rotated: { token: string; expiresAt: string };
+    // Replaced (or removed) since it was listed: the old token may be revoked; leave it alone.
+    if (!unchanged(d)) return 'replaced';
+    let rotated: { token: string; expiresAt: string; id: number };
     try {
       rotated = await rotateSelf(
         d.baseUrl,
@@ -92,25 +119,33 @@ export function gitlabProjectTokenRotator(
       deps.log(
         `GitLab project token rotation failed for ${where}: HTTP ${status}; the entry is unchanged and will be tried again`,
       );
-      return false;
+      return 'failed';
     }
     pin(rotated.token);
     const mustMint = `GitLab project token for ${where} was rotated but could not be stored; the old token no longer works, so the entry must be minted again`;
     try {
-      const { token: _old, ...info } = d.value;
+      // Compare-and-store: no await between this check and the put.
+      if (!unchanged(d)) {
+        deps.log(
+          `GitLab project token for ${where} was replaced while it was being rotated; the replacement is kept`,
+        );
+        return 'replaced';
+      }
       const r = store.putGitlabProjectToken(d.zoneId, d.role, rotated.token, {
-        ...info,
+        id: rotated.id,
+        projectId: d.value.projectId,
+        botUserId: d.value.botUserId,
         expiresAt: rotated.expiresAt,
       });
       if (!r.ok) {
         deps.log(mustMint);
-        return false;
+        return 'failed';
       }
     } catch {
       deps.log(mustMint);
-      return false;
+      return 'failed';
     }
-    return true;
+    return 'rotated';
   };
 
   return async () => {
@@ -120,8 +155,9 @@ export function gitlabProjectTokenRotator(
     try {
       const nowMs = now();
       for (const d of dueEntries(store, nowMs, deps.log)) {
-        if (await rotateOne(d, nowMs)) result.rotated++;
-        else result.failed++;
+        const r = await rotateOne(d, nowMs);
+        if (r === 'rotated') result.rotated++;
+        else if (r === 'failed') result.failed++;
       }
     } catch {
       // Reading the config or the vault failed: said without the error, which could quote a value.
