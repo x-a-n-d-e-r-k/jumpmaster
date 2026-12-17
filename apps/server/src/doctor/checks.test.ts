@@ -51,7 +51,11 @@ import {
   serializeAppEntry,
 } from '../vault/github-app-entries.js';
 import { credentialProblems } from '../vault/problems.js';
-import { type ResolvedApps, resolveAppEntries } from '../vault/resolution.js';
+import {
+  type GitlabRoleCredential,
+  type ResolvedApps,
+  resolveAppEntries,
+} from '../vault/resolution.js';
 import { openVault } from '../vault/vault.js';
 import {
   ADD_CHAT_SERVICE,
@@ -4700,6 +4704,9 @@ describe('forge.author and forge.reviewer on a GitLab zone (issue #778)', () => 
   const glpat = (c: string) => ['glpat', c.repeat(20)].join('-');
   const A_TOKEN = glpat('A');
   const R_TOKEN = glpat('R');
+  const BOOTSTRAP = glpat('B');
+  const TOKEN_ID = 918273;
+  const PROJECT_ID = 564738;
   type UserOpts = Omit<Parameters<FakeGitLab['addUser']>[0], 'username' | 'token'>;
   let fakes: FakeGitLab[] = [];
   const seen: DoctorCheck[] = [];
@@ -4710,7 +4717,8 @@ describe('forge.author and forge.reviewer on a GitLab zone (issue #778)', () => 
       // No token in any summary or fix, of any GitLab identity check this block produced.
       for (const c of seen) {
         const text = `${c.summary}\n${c.fix ?? ''}\n${JSON.stringify(c)}`;
-        for (const t of [A_TOKEN, R_TOKEN]) expect(text).not.toContain(t);
+        for (const t of [A_TOKEN, R_TOKEN, BOOTSTRAP, String(TOKEN_ID), String(PROJECT_ID)])
+          expect(text).not.toContain(t);
         if (c.status === 'skip') continue;
         expect(text).not.toMatch(/collaborator/i);
         expect(text).not.toContain('Metadata: read');
@@ -4750,6 +4758,10 @@ describe('forge.author and forge.reviewer on a GitLab zone (issue #778)', () => 
       authorStub?: Record<string, () => Response>;
       /** The zone's gitlab.caCert. */
       caCert?: string;
+      /** Each role's resolved credential kind; absent, no `resolvedGitlabPats` at all. */
+      kinds?: Partial<
+        Record<'author' | 'reviewer', 'gitlab-pat' | 'gitlab-project-token' | 'plain'>
+      >;
     } = {},
   ) {
     const w = world({
@@ -4760,6 +4772,29 @@ describe('forge.author and forge.reviewer on a GitLab zone (issue #778)', () => 
         ...(o.starter ? { identity: 'starter' as const } : {}),
       },
     });
+    // A test may run more than once: only this run's fake answers.
+    for (const gl of fakes) gl.stop();
+    fakes = [];
+    if (o.kinds) {
+      const kinds = o.kinds;
+      const token = { author: A_TOKEN, reviewer: R_TOKEN };
+      const credentials: Partial<Record<'author' | 'reviewer', GitlabRoleCredential>> = {};
+      for (const role of ['author', 'reviewer'] as const) {
+        const kind = kinds[role];
+        if (kind === 'gitlab-pat') credentials[role] = { kind, gitlabPat: token[role] };
+        if (kind === 'gitlab-project-token')
+          credentials[role] = {
+            kind,
+            tokenId: TOKEN_ID,
+            projectId: PROJECT_ID,
+            expiresAt: '2027-01-30',
+            gitlabPat: BOOTSTRAP,
+          };
+      }
+      const anyCred = Object.keys(credentials).length > 0;
+      w.deps.resolvedGitlabPats = () =>
+        new Map([[w.zone.id, { ...token, ...(anyCred ? { credentials } : {}) }]]);
+    }
     const gl = fakeGitLab({ baseUrl: GL, project: { id: 7, path: PATH, visibility: 'private' } });
     fakes.push(gl);
     if (!o.authorUnknown)
@@ -5028,6 +5063,178 @@ describe('forge.author and forge.reviewer on a GitLab zone (issue #778)', () => 
     const { author, reviewer } = await run({ starter: true });
     expect(author.status).toBe('pass');
     expect(reviewer.status).toBe('skip');
+  });
+
+  describe('a role a project access token won (issue #1112)', () => {
+    const PT = { author: 'gitlab-project-token', reviewer: 'gitlab-project-token' } as const;
+    const days = (n: number) => new Date(NOW.getTime() + n * 86_400_000).toISOString();
+    const mint = (zone: string) => `jumpmaster ctl secrets mint gitlab-project-token/${zone}`;
+    const noPat = (c: DoctorCheck, zone: string) => {
+      const text = `${c.summary}\n${c.fix ?? ''}`;
+      expect(text).not.toContain(`gitlab-pat/${zone}/`);
+      expect(text).not.toMatch(/personal access token for the \w+ bot user/);
+      expect(c.fix ?? '').not.toMatch(/a member|Manage → Members/);
+    };
+
+    test('passes, naming the project token entry and saying it rotates itself', async () => {
+      const { author, reviewer, zone } = await run({
+        kinds: PT,
+        author: { expiresAt: days(20) },
+        reviewer: { expiresAt: days(20) },
+      });
+      for (const [c, who] of [
+        [author, 'author'],
+        [reviewer, 'reviewer'],
+      ] as const) {
+        expect(c.status).toBe('pass');
+        expect(c.summary).toContain(`gitlab-project-token/${zone}/${who}`);
+        expect(c.summary).toContain('rotates itself');
+        noPat(c, zone);
+      }
+    });
+
+    test('fails a project token GitLab rejects (401), with the mint fix', async () => {
+      const { author, zone } = await run({ kinds: PT, authorUnknown: true });
+      expect(author.status).toBe('fail');
+      expect(author.summary).toContain('GitLab rejected the author token (401)');
+      expect(`${author.summary}\n${author.fix}`).toContain(`gitlab-project-token/${zone}/author`);
+      expect(author.fix).toContain(mint(zone));
+      expect(author.fix).toContain('bootstrap');
+      noPat(author, zone);
+    });
+
+    test('fails a project token without api (403 or scopes), with the mint fix', async () => {
+      for (const scopes of [
+        ['write_repository'],
+        ['read_user', 'write_repository'],
+        ['read_api'],
+      ]) {
+        const { author, zone } = await run({ kinds: PT, author: { scopes } });
+        expect(author.status).toBe('fail');
+        expect(author.fix).toContain(mint(zone));
+        noPat(author, zone);
+      }
+    });
+
+    test('fails a project token with sudo, with the mint fix', async () => {
+      const { author, zone } = await run({ kinds: PT, author: { scopes: ['api', 'sudo'] } });
+      expect(author.status).toBe('fail');
+      expect(author.summary).toContain('sudo');
+      expect(author.fix).toContain(mint(zone));
+      expect(author.fix).toContain(`gitlab-project-token/${zone}/author`);
+      noPat(author, zone);
+    });
+
+    test('fails a project-token reviewer at Maintainer with the mint-again fix', async () => {
+      const { reviewer, zone } = await run({
+        kinds: PT,
+        reviewer: { accessLevel: ACCESS.maintainer },
+      });
+      expect(reviewer.status).toBe('fail');
+      expect(reviewer.fix).toContain('project path');
+      expect(reviewer.fix).toContain(mint(zone));
+      noPat(reviewer, zone);
+    });
+
+    test('fails a project-token author below Developer or at Owner with the mint-again fix', async () => {
+      for (const accessLevel of [ACCESS.reporter, ACCESS.owner]) {
+        const { author, zone } = await run({ kinds: PT, author: { accessLevel } });
+        expect(author.status).toBe('fail');
+        expect(author.fix).toContain('project path');
+        expect(author.fix).toContain(mint(zone));
+        noPat(author, zone);
+      }
+    });
+
+    test('fails a 404 project read with the project-path and mint-again fix, not add-member', async () => {
+      const { author, zone } = await run({ kinds: PT, authorNonMember: true });
+      expect(author.status).toBe('fail');
+      expect(author.fix).toContain(`project path (${PATH})`);
+      expect(author.fix).toContain(mint(zone));
+      expect(author.fix).not.toContain('Make jm-author a member');
+      noPat(author, zone);
+    });
+
+    test('warns about stalled rotation 3 days out; passes at 10 and 20 days', async () => {
+      const { author, reviewer, zone } = await run({
+        kinds: PT,
+        author: { expiresAt: days(3) },
+        reviewer: { expiresAt: days(10) },
+      });
+      expect(author.status).toBe('warn');
+      expect(author.summary).toContain('self-rotation has not replaced it');
+      expect(author.fix).toContain('server log');
+      expect(author.fix).toContain(mint(zone));
+      noPat(author, zone);
+      expect(reviewer.status).toBe('pass');
+      expect(reviewer.summary).toContain('rotates itself');
+      const late = await run({ kinds: PT, author: { expiresAt: days(20) } });
+      expect(late.author.status).toBe('pass');
+    });
+
+    test('a token that cannot read its scopes names the project token entry, not a PAT', async () => {
+      const { author, zone } = await run({ kinds: PT, author: { tokenSelfStatus: 404 } });
+      expect(author.status).toBe('warn');
+      expect(author.fix).toContain(`gitlab-project-token/${zone}/author`);
+      expect(author.fix).not.toMatch(/personal access token/);
+      noPat(author, zone);
+    });
+
+    test('only the role a project token won is worded for it', async () => {
+      const { author, reviewer, zone } = await run({
+        kinds: { author: 'gitlab-pat', reviewer: 'gitlab-project-token' },
+        author: { scopes: ['api', 'sudo'] },
+        reviewer: { scopes: ['api', 'sudo'] },
+      });
+      expect(author.fix).toContain(`gitlab-pat/${zone}/author`);
+      expect(author.fix).not.toContain('mint');
+      expect(reviewer.fix).toContain(mint(zone));
+    });
+  });
+
+  describe('a gitlab-pat zone keeps its wording byte for byte (issue #1112)', () => {
+    const soon = new Date(NOW.getTime() + 3 * 86_400_000).toISOString().slice(0, 10);
+    for (const kinds of [undefined, { author: 'plain' }, { author: 'gitlab-pat' }] as const)
+      test(`with ${kinds ? `credentials kind ${kinds.author}` : 'no resolved pats'}`, async () => {
+        const store = (zone: string) =>
+          `store it in the vault entry gitlab-pat/${zone}/author (under System, Credentials, or with jumpmaster ctl secrets set gitlab-pat/${zone}/author)`;
+        const rejected = await run({ ...(kinds ? { kinds } : {}), authorUnknown: true });
+        expect(rejected.author.summary).toBe(
+          'GitLab rejected the author token (401) while trying to read its own user (GET /user): it is wrong, expired or revoked',
+        );
+        expect(rejected.author.fix).toBe(
+          `Create a GitLab personal access token for the author bot user with the api scope (and neither sudo nor admin_mode), then ${store(rejected.zone)}.`,
+        );
+        const nonMember = await run({ ...(kinds ? { kinds } : {}), authorNonMember: true });
+        expect(nonMember.author.fix).toBe(
+          `Make jm-author a member of the GitLab project ${PATH} with the Developer role, and check the zone's project path (${PATH}) is the project's full path on GitLab.`,
+        );
+        const reporter = await run({
+          ...(kinds ? { kinds } : {}),
+          author: { accessLevel: ACCESS.reporter },
+        });
+        expect(reporter.author.fix).toBe(
+          `Give jm-author the Developer role on the GitLab project ${PATH} (Manage → Members).`,
+        );
+        const unread = await run({ ...(kinds ? { kinds } : {}), author: { tokenSelfStatus: 404 } });
+        expect(unread.author.summary).toBe(
+          `author user jm-author has Developer on the GitLab project ${PATH}, but the token can't read its own scopes (GET /personal_access_tokens/self), so the scope check did not run`,
+        );
+        expect(unread.author.fix).toBe(
+          `Check by hand that the token in gitlab-pat/${unread.zone}/author has the api scope and neither sudo nor admin_mode; a personal access token can read itself.`,
+        );
+        const expiring = await run({ ...(kinds ? { kinds } : {}), author: { expiresAt: soon } });
+        expect(expiring.author.status).toBe('warn');
+        expect(expiring.author.summary).toBe(
+          `author user jm-author has Developer on the GitLab project ${PATH} (token scopes: api); the token expires ${soon}`,
+        );
+        expect(expiring.author.fix).toBe(
+          `Before then, create a replacement GitLab personal access token with the api scope (and neither sudo nor admin_mode), and ${store(expiring.zone)}.`,
+        );
+        const tenDays = new Date(NOW.getTime() + 10 * 86_400_000).toISOString().slice(0, 10);
+        const ten = await run({ ...(kinds ? { kinds } : {}), author: { expiresAt: tenDays } });
+        expect(ten.author.status).toBe('warn');
+      });
   });
 });
 
