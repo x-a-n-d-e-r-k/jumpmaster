@@ -390,3 +390,105 @@ describe('install runbook: a GitLab host under a private CA (issue #950)', () =>
     expect(broken).toEqual([]);
   });
 });
+
+describe("runbooks: a GitLab zone's project access tokens (issue #1119)", () => {
+  const dir = new URL('../../../docs/runbooks/', import.meta.url);
+  const install = readFileSync(new URL('install.md', dir), 'utf8');
+  const operate = readFileSync(new URL('operate.md', dir), 'utf8');
+
+  /** The text from a heading line to the next heading of the same or a higher level. */
+  const sectionOf = (doc: string, heading: string): string => {
+    const start = doc.indexOf(`\n${heading}\n`);
+    if (start < 0) return '';
+    const level = heading.split(' ')[0] as string;
+    const rest = doc.slice(start + heading.length + 2);
+    const next = rest.search(new RegExp(`^#{1,${level.length}} `, 'm'));
+    return heading + '\n' + (next < 0 ? rest : rest.slice(0, next));
+  };
+
+  /** The text from the paragraph led by `lead` to the next bold-led one, line breaks as spaces. */
+  const paragraphOf = (doc: string, lead: string): string => {
+    const start = doc.indexOf(`\n${lead}`);
+    if (start < 0) return '';
+    const end = doc.indexOf('\n\n**', start + 1);
+    return doc.slice(start + 1, end < 0 ? undefined : end).replace(/\s+/g, ' ');
+  };
+
+  /** GitHub's heading anchors in a markdown file. */
+  const anchorsOf = (text: string): Set<string> => {
+    const out = new Set<string>();
+    for (const m of text.matchAll(/^#{1,6} (.+)$/gm)) {
+      out.add(
+        (m[1] as string)
+          .trim()
+          .toLowerCase()
+          .replace(/[^\p{L}\p{N} _-]/gu, '')
+          .replace(/ /g, '-'),
+      );
+    }
+    for (const m of text.matchAll(/<a id="([^"]+)"><\/a>/g)) out.add(m[1] as string);
+    return out;
+  };
+
+  test("operate.md's GitLab project paragraph names both kinds, when to choose which, and precedence", () => {
+    const text = paragraphOf(operate, '**A GitLab project.**');
+    expect(text).not.toBe('');
+    expect(text).toContain('`gitlab-project-token/<zone>');
+    expect(text).toContain('`gitlab-pat/<zone>');
+    expect(text).toMatch(/Premium or Ultimate/);
+    expect(text).toMatch(/self-managed/);
+    expect(text).toMatch(/GitLab\.com Free/);
+    expect(text).toMatch(/ahead of/);
+    expect(text).toContain('](#gitlab-project-access-tokens)');
+  });
+
+  test('operate.md has a subsection on minting, self-rotation and removal', () => {
+    const text = sectionOf(operate, '### GitLab project access tokens').replace(/\s+/g, ' ');
+    expect(text).not.toBe('');
+    expect(text).toContain('ctl secrets mint gitlab-project-token/');
+    expect(text).toContain('`api` scope');
+    expect(text).toMatch(/Maintainer or Owner/);
+    expect(text).toMatch(/never stored/);
+    expect(text).toMatch(/Developer/);
+    expect(text).toMatch(/hourly|every hour/);
+    expect(text).toMatch(/7 days/);
+    expect(text).toMatch(/30 days/);
+    expect(text).toMatch(/server log/);
+    expect(text).toContain('ctl secrets remove gitlab-project-token/');
+    expect(text).toContain('DELETE /api/control/secrets/gitlab-project-token/');
+    expect(text).toMatch(/no \*\*Remove\*\* button/);
+    expect(text).toMatch(/not been verified/);
+  });
+
+  test("install.md's forge.author and forge.reviewer name the project-token entry and its fixes", () => {
+    const author = sectionOf(install, '### `forge.author`').replace(/\s+/g, ' ');
+    expect(author).toContain('gitlab-project-token/<zone>/author');
+    expect(author).toMatch(/bootstrap/);
+    expect(author).toMatch(/6 days or less/);
+    expect(author).toMatch(/server log/);
+    const reviewer = sectionOf(install, '### `forge.reviewer`').replace(/\s+/g, ' ');
+    expect(reviewer).toContain('gitlab-project-token/<zone>/reviewer');
+  });
+
+  test('every in-page anchor in operate.md resolves, and its install.md anchors too', () => {
+    const own = anchorsOf(operate);
+    const other = anchorsOf(install);
+    const broken: string[] = [];
+    for (const m of operate.matchAll(/\]\((install\.md)?#([^)\s]+)\)/g)) {
+      const set = m[1] ? other : own;
+      if (!set.has(m[2] as string)) broken.push(m[0]);
+    }
+    expect(broken).toEqual([]);
+  });
+
+  test('no runbook line holds what looks like a GitLab token', () => {
+    const runbooks = readdirSync(dir).filter((f) => f.endsWith('.md'));
+    const leaks: string[] = [];
+    for (const f of runbooks) {
+      for (const line of readFileSync(new URL(f, dir), 'utf8').split('\n')) {
+        if (/glpat-[A-Za-z0-9_.-]{8,}/.test(line)) leaks.push(`${f}: ${line}`);
+      }
+    }
+    expect(leaks).toEqual([]);
+  });
+});

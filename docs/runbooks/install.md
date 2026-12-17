@@ -2028,6 +2028,29 @@ It warns when the token can't read its own scopes (`GET /personal_access_tokens/
 or 404, so the scope check did not run), when the token expires soon, and when GitLab gives no
 usable answer (a rate limit, a 5xx or no connection).
 
+When the zone's author is a project access token, in the vault entry
+`gitlab-project-token/<zone>/author` ([GitLab project access
+tokens](operate.md#gitlab-project-access-tokens)), the check reads that token instead: that entry
+is used ahead of `gitlab-pat/<zone>/author`, and the summary names it. The failures are the same,
+but there is no token to create by hand, so the fixes mint again:
+
+- a rejected token (401), a missing `api` scope, or a `sudo` or `admin_mode` scope (revoke that
+  token first): mint the zone's project access tokens again with a short-lived bootstrap personal
+  access token (`jumpmaster ctl secrets mint gitlab-project-token/<zone>`, the bootstrap token on
+  stdin); the new token replaces the one in the entry;
+- the project can't be read (404), or the bot user is below Developer or is Owner: check the
+  zone's project path is the project's full path on GitLab, then mint the token again at the
+  Developer role, the same way;
+- the token can't read its own scopes (a warn): check by hand that the project access token has
+  the `api` scope and neither `sudo` nor `admin_mode` (the project's Settings → Access tokens), or
+  mint it again.
+
+A project access token rotates itself once fewer than 7 days are left, so a far expiry passes.
+The check warns when the token's expiry is 6 days or less away: self-rotation has stalled. The fix
+is to look in the server log (`docker compose logs jumpmaster`) for the rotation failure of the
+entry and, if it persists, mint the zone's tokens again with a short-lived bootstrap personal
+access token.
+
 ### `forge.reviewer`
 
 **Action:** Open System, Credentials (`/system/credentials`).
@@ -2047,6 +2070,16 @@ On a GitLab zone it runs the same checks with `gitlab-pat/<zone>/reviewer`, and 
 reviewer is Maintainer or above (a Maintainer can edit the approval rules its own approval is
 checked against) or is the same GitLab user as the author (GitLab never counts an author's
 approval of its own merge request).
+
+When the reviewer is a project access token, in `gitlab-project-token/<zone>/reviewer` (used ahead
+of `gitlab-pat/<zone>/reviewer`), the fixes are those of `forge.author`'s project access token:
+mint again with a short-lived bootstrap personal access token
+(`jumpmaster ctl secrets mint gitlab-project-token/<zone>`, the bootstrap token on stdin), at the
+Developer role for a member-level failure. A reviewer that is Maintainer or above fails the same
+way. One that is the same GitLab user as the author is fixed by minting the zone's tokens again,
+so the reviewer token gets its own bot user. The same warning applies when its expiry is 6 days or
+less away: self-rotation has stalled; check the server log for the rotation failure, then mint
+again.
 
 ### `forge.author-reads`
 
