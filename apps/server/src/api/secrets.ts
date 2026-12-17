@@ -326,6 +326,57 @@ export function gitlabPatViews(
     );
 }
 
+/**
+ * A GitLab zone's `gitlab-project-token` entry as the Credentials tab shows it (issue #1113):
+ * never its value. `expiresAt` and `inUse` come from the role's resolved credential, present only
+ * when the project token won the role.
+ */
+export type GitlabProjectTokenView = {
+  zone: string;
+  role: GitLabPatRole;
+  name: string;
+  set: boolean;
+  undecryptable?: true;
+  fingerprint?: string;
+  setAt?: string;
+  expiresAt?: string;
+  inUse?: true;
+};
+
+/**
+ * Each GitLab zone's `gitlab-project-token` entries, in zone order: the author, and the reviewer of
+ * a two-bot zone. An entry the vault holds that resolved no project token reads as undecryptable.
+ * Never a value; no views for a GitHub zone.
+ */
+export function gitlabProjectTokenViews(
+  store: Pick<ConfigStore, 'vault' | 'current' | 'resolvedGitlabPats'>,
+): GitlabProjectTokenView[] {
+  const vault = store.vault();
+  const resolved = store.resolvedGitlabPats();
+  return store
+    .current()
+    .dropZones.filter((z) => forgeKind(z) === 'gitlab')
+    .flatMap((z) =>
+      GITLAB_PAT_ROLES.filter((role) => role === 'author' || z.identity !== 'starter').map(
+        (role): GitlabProjectTokenView => {
+          const name = gitlabProjectTokenEntryName(z.id, role);
+          const meta = vault === 'disabled' ? undefined : vault.meta(name);
+          const c = resolved.get(z.id)?.credentials?.[role];
+          const won = c?.kind === 'gitlab-project-token' ? c : undefined;
+          return {
+            zone: z.id,
+            role,
+            name,
+            set: won !== undefined,
+            ...(meta && !won ? { undecryptable: true as const } : {}),
+            ...(meta ? { fingerprint: meta.fingerprint, setAt: meta.createdAt } : {}),
+            ...(won ? { expiresAt: won.expiresAt, inUse: true as const } : {}),
+          };
+        },
+      ),
+    );
+}
+
 export function registerSecretRoutes(scope: FastifyInstance, deps: SecretRouteDeps): void {
   const { db, store, audit } = deps;
   const forge = deps.credentialForge ?? defaultForge;

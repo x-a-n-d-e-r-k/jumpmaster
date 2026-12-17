@@ -36,6 +36,7 @@ import {
 } from '../vault/gitlab-project-token-entries.js';
 import { fingerprintOf, openVault, type Vault } from '../vault/vault.js';
 import { type ControlDeps, registerControlRoutes } from './control.js';
+import { gitlabPatViews, gitlabProjectTokenViews } from './secrets.js';
 
 const TOKEN = 'o'.repeat(32);
 const HOST = '127.0.0.1:7420';
@@ -488,6 +489,71 @@ describe('GET /api/control/secrets lists gitlabPats (issue #776)', () => {
     ]);
     expect(JSON.stringify(second.json().gitlabPats)).not.toContain('"value"');
     expectNoTokens(w, [first.body, second.body]);
+  });
+});
+
+describe("gitlabProjectTokenViews: each GitLab zone's project access tokens (issue #1113)", () => {
+  test('a two-bot zone with only the author minted: author set, in use, with fingerprint and expiry; reviewer not set', () => {
+    const w = world();
+    putProjectToken(w, 'gl', 'author');
+    const views = gitlabProjectTokenViews(w.store).filter((v) => v.zone === 'gl');
+    const meta = w.vault.meta(gitlabProjectTokenEntryName('gl', 'author'));
+    expect(meta).toBeDefined();
+    expect(views).toEqual([
+      {
+        zone: 'gl',
+        role: 'author',
+        name: 'gitlab-project-token/gl/author',
+        set: true,
+        fingerprint: meta?.fingerprint,
+        setAt: t0.toISOString(),
+        expiresAt: '2027-01-31',
+        inUse: true,
+      },
+      { zone: 'gl', role: 'reviewer', name: 'gitlab-project-token/gl/reviewer', set: false },
+    ]);
+    const text = JSON.stringify(views);
+    expect(text).not.toContain(PROJECT);
+    expect(text).not.toContain('"value"');
+    expect(text).not.toContain('"token"');
+  });
+
+  test('a starter zone gets the author view only; a GitHub zone gets none; in zone order', () => {
+    const w = world();
+    const views = gitlabProjectTokenViews(w.store);
+    expect(views.map((v) => v.name)).toEqual([
+      'gitlab-project-token/gl/author',
+      'gitlab-project-token/gl/reviewer',
+      'gitlab-project-token/solo/author',
+      'gitlab-project-token/far/author',
+      'gitlab-project-token/far/reviewer',
+    ]);
+    expect(views.some((v) => v.zone === 'web')).toBe(false);
+    expect(views.every((v) => !v.set && v.inUse === undefined)).toBe(true);
+  });
+
+  test('a GitHub-only install has no views', () => {
+    const w = world({ githubOnly: true });
+    expect(gitlabProjectTokenViews(w.store)).toEqual([]);
+  });
+
+  test("an entry that resolves no project token can't be decrypted; gitlabPatViews is unchanged by a project token", () => {
+    const w = world();
+    const before = gitlabPatViews(w.store);
+    // Not a project token value: the vault keeps its meta, resolution skips it.
+    w.vault.put(gitlabProjectTokenEntryName('solo', 'author'), 'not-a-project-token', { now: t0 });
+    putProjectToken(w, 'gl', 'author');
+    const solo = gitlabProjectTokenViews(w.store).find((v) => v.zone === 'solo');
+    expect(solo).toEqual({
+      zone: 'solo',
+      role: 'author',
+      name: 'gitlab-project-token/solo/author',
+      set: false,
+      undecryptable: true,
+      fingerprint: fingerprintOf('not-a-project-token'),
+      setAt: t0.toISOString(),
+    });
+    expect(gitlabPatViews(w.store)).toEqual(before);
   });
 });
 

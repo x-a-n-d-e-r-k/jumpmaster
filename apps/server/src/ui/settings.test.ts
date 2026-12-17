@@ -2696,3 +2696,322 @@ describe("each GitLab zone's gitlab-pat entries on the Credentials tab (#821, sp
     });
   });
 });
+
+describe("each GitLab zone's project access tokens on the Credentials tab (#1113, spec §9)", () => {
+  // Made-up tokens, built at run time so no token-shaped literal sits in the tracked file.
+  const glpat = (c: string) => ['glpat', c.repeat(20)].join('-');
+  const PROJECT = glpat('P');
+  const BOOTSTRAP = glpat('B');
+  const gitlab = { forge: 'gitlab', gitlab: { baseUrl: 'https://gitlab.example.test' } };
+  const GITLAB_DOC = {
+    dropZones: [
+      { ...ZONE, id: 'gl', repo: 'acme/widgets', ...gitlab },
+      { ...ZONE, id: 'solo', repo: 'acme/solo', ...gitlab, identity: 'starter', ciRequired: true },
+    ],
+  };
+  const ptRowOf = (html: string, zone: string, role: string): string => {
+    const at = html.indexOf(`<tr data-gitlab-project-token="${zone}/${role}"`);
+    if (at < 0) throw new Error(`no project token row for ${zone}/${role}`);
+    return html.slice(at, html.indexOf('</tr>', at));
+  };
+  const mintFormOf = (html: string, zone: string): string => {
+    const at = html.indexOf(`<form class="gitlab-mint" data-zone="${zone}"`);
+    if (at < 0) throw new Error(`no mint form for ${zone}`);
+    return html.slice(at, html.indexOf('</form>', at));
+  };
+  const withoutScripts = (html: string) => html.replace(/<script>[\s\S]*?<\/script>/gi, '');
+  const mintAuthor = (w: Awaited<ReturnType<typeof world>>, zone = 'gl') => {
+    const r = w.store.putGitlabProjectToken(zone, 'author', PROJECT, {
+      id: 11,
+      projectId: 7,
+      botUserId: 99,
+      expiresAt: '2027-01-31',
+    });
+    if (!r.ok) throw new Error(JSON.stringify(r));
+    return r.meta;
+  };
+
+  test('a two-bot zone with the author minted: two rows, the author set, in use, with its expiry; never a token', async () => {
+    const w = await world({ dbMode: true, doc: GITLAB_DOC });
+    const meta = mintAuthor(w);
+    const html = (await w.get('/system/credentials')).body;
+    const markup = withoutScripts(html);
+    expect(markup).toContain('<section id="gitlab-project-tokens">');
+    const author = ptRowOf(markup, 'gl', 'author');
+    expect(author).toContain('<code>gitlab-project-token/gl/author</code>');
+    expect(author).toContain('<td data-col="zone">gl</td>');
+    expect(author).toContain('<td data-col="role">author</td>');
+    expect(author).toContain('<td data-col="set">set</td>');
+    expect(author).toContain(`<code>${meta.fingerprint}</code>`);
+    expect(author).toContain(`<td data-col="set-at">${t0.toISOString().slice(0, 10)}</td>`);
+    expect(author).toContain('<td data-col="expires">2027-01-31</td>');
+    expect(author).toContain('<td data-col="in-use">in use</td>');
+    const reviewer = ptRowOf(markup, 'gl', 'reviewer');
+    expect(reviewer).toContain('<code>gitlab-project-token/gl/reviewer</code>');
+    expect(reviewer).toContain('<td data-col="set">not set</td>');
+    expect(reviewer).toContain('<td data-col="fingerprint">-</td>');
+    expect(reviewer).toContain('<td data-col="expires">-</td>');
+    expect(reviewer).toContain('<td data-col="in-use">-</td>');
+    expect(markup.indexOf('data-gitlab-project-token="gl/author"')).toBeLessThan(
+      markup.indexOf('data-gitlab-project-token="gl/reviewer"'),
+    );
+    expect(html).not.toContain(PROJECT);
+    // The gitlab-pat section is still there, as it was.
+    expect(markup).toContain('<section id="gitlab-pats"><h3>GitLab tokens</h3>');
+  });
+
+  test('a starter zone renders its author row only', async () => {
+    const w = await world({ dbMode: true, doc: GITLAB_DOC });
+    const markup = withoutScripts((await w.get('/system/credentials')).body);
+    expect(ptRowOf(markup, 'solo', 'author')).toContain('<td data-col="set">not set</td>');
+    expect(markup).not.toContain('data-gitlab-project-token="solo/reviewer"');
+  });
+
+  test("an entry that resolves no project token can't be decrypted", async () => {
+    const w = await world({ dbMode: true, doc: GITLAB_DOC });
+    const vault = w.store.vault();
+    if (vault === 'disabled') throw new Error('expected a vault');
+    vault.put('gitlab-project-token/gl/reviewer', 'not-a-project-token', { now: t0 });
+    w.store.refreshSecrets();
+    const row = ptRowOf(
+      withoutScripts((await w.get('/system/credentials')).body),
+      'gl',
+      'reviewer',
+    );
+    expect(row).toContain('<td data-col="set">can&#39;t be decrypted</td>');
+    expect(row).toContain(`<code>${fingerprintOf('not-a-project-token')}</code>`);
+    expect(row).toContain('<td data-col="in-use">-</td>');
+  });
+
+  test('one Mint form per GitLab zone: a password field, the api scope, a short expiry, never stored', async () => {
+    const w = await world({ dbMode: true, doc: GITLAB_DOC });
+    const markup = withoutScripts((await w.get('/system/credentials')).body);
+    expect(markup.match(/<form class="gitlab-mint"/g)).toHaveLength(2);
+    for (const zone of ['gl', 'solo']) {
+      const form = mintFormOf(markup, zone);
+      expect(form).toMatch(/<input type="password" name="bootstrap" autocomplete="off"/);
+      expect(form).not.toMatch(/name="bootstrap"[^>]* value=/);
+      expect(form).toContain('<code>api</code> scope');
+      expect(form).toContain('expires within a day');
+      expect(form).toContain('never stored');
+      expect(form).toContain('<span class="gitlab-mint-out" role="status"></span>');
+      expect(form).toContain('<button>Mint</button>');
+    }
+  });
+
+  test('a GitHub-only config renders no project-token markup', async () => {
+    const w = await world();
+    const markup = withoutScripts((await w.get('/system/credentials')).body);
+    expect(markup).toContain('<section id="app-entries">');
+    expect(markup).not.toContain('gitlab-project-token');
+    expect(markup).not.toContain('gitlab-mint');
+    expect(markup).not.toContain('name="bootstrap"');
+  });
+
+  describe('the page script', () => {
+    type Answer = { status: number; body: unknown };
+    const MINTED = {
+      minted: true,
+      stored: [
+        {
+          role: 'author',
+          name: 'gitlab-project-token/gl/author',
+          fingerprint: 'f1',
+          tokenId: 11,
+          expiresAt: '2027-01-31',
+        },
+        {
+          role: 'reviewer',
+          name: 'gitlab-project-token/gl/reviewer',
+          fingerprint: 'f2',
+          tokenId: 12,
+          expiresAt: '2027-01-31',
+        },
+      ],
+      problems: [{ credential: 'PLANTED-PROBLEM', kind: 'missing' }],
+    };
+    const runMint = async (o: {
+      zone: string;
+      value: string;
+      state?: object;
+      answer?: Answer;
+      throws?: boolean;
+    }) => {
+      const calls: Call[] = [];
+      const ctx = vm.createContext({
+        document: { addEventListener: () => {}, querySelectorAll: () => [] },
+        encodeURIComponent,
+        jmFetch: async (path: string, body: unknown, method?: string) => {
+          calls.push({ method: method ?? 'POST', path, body });
+          if (path === '/api/control/sudo')
+            return { ok: true, status: 200, json: async () => ({}) };
+          if (o.throws) throw new TypeError('network down');
+          const ans = o.answer ?? { status: 200, body: MINTED };
+          return { ok: ans.status < 300, status: ans.status, json: async () => ans.body };
+        },
+      });
+      vm.runInContext(CREDENTIALS_SCRIPT.replace(/^<script>|<\/script>$/gi, ''), ctx);
+      const field = { value: o.value };
+      const status = stubStatus();
+      const state = { sudo: true, passphrase: '', ...o.state };
+      const fn = ctx.jmMintGitlab as (...a: unknown[]) => Promise<string>;
+      const run = fn({ zone: o.zone, field }, state, status);
+      return { run, calls, field, state, status };
+    };
+
+    test('posts {"bootstrap": …} to the zone mint route, encoded, and clears the field on success', async () => {
+      const r = await runMint({ zone: 'a b/c', value: BOOTSTRAP });
+      expect(await r.run).toBe('minted');
+      expect(r.calls).toEqual([
+        {
+          method: 'POST',
+          path: '/api/control/secrets/gitlab-project-token/a%20b%2Fc/mint',
+          body: { bootstrap: BOOTSTRAP },
+        },
+      ]);
+      expect(r.field.value).toBe('');
+      expect(r.status.textContent).toContain('gitlab-project-token/gl/author');
+      expect(r.status.textContent).toContain('gitlab-project-token/gl/reviewer');
+      for (const t of [BOOTSTRAP, 'PLANTED-PROBLEM', 'f1', '2027-01-31', '11'])
+        expect(r.status.textContent).not.toContain(t);
+    });
+
+    test('an error response shows failed.reason or error only, never issues or problems; the field is cleared', async () => {
+      const notStored = await runMint({
+        zone: 'gl',
+        value: BOOTSTRAP,
+        answer: {
+          status: 409,
+          body: {
+            minted: false,
+            stored: [MINTED.stored[0]],
+            failed: { role: 'reviewer', status: 0, reason: 'REASON-TEXT', tokenId: 12 },
+            issues: [{ path: '', message: 'PLANTED-ISSUE' }],
+            problems: [{ credential: 'PLANTED-PROBLEM' }],
+          },
+        },
+      });
+      expect(await notStored.run).toBe('refused');
+      expect(notStored.field.value).toBe('');
+      expect(notStored.status.textContent).toContain('REASON-TEXT');
+      expect(notStored.status.textContent).toContain('gitlab-project-token/gl/author');
+      for (const t of [BOOTSTRAP, 'PLANTED-ISSUE', 'PLANTED-PROBLEM', 'f1'])
+        expect(notStored.status.textContent).not.toContain(t);
+      const refused = await runMint({
+        zone: 'gl',
+        value: BOOTSTRAP,
+        answer: {
+          status: 502,
+          body: {
+            minted: false,
+            stored: [],
+            failed: { role: 'author', status: 401, reason: 'REASON-401' },
+            error: 'ERROR-WORDS',
+          },
+        },
+      });
+      expect(await refused.run).toBe('refused');
+      expect(refused.field.value).toBe('');
+      expect(refused.status.textContent).toContain('ERROR-WORDS');
+      const plain = await runMint({
+        zone: 'gl',
+        value: BOOTSTRAP,
+        answer: { status: 404, body: { error: 'unknown GitLab project', other: 'PLANTED-OTHER' } },
+      });
+      expect(await plain.run).toBe('refused');
+      expect(plain.field.value).toBe('');
+      expect(plain.status.textContent).toContain('unknown GitLab project');
+      expect(plain.status.textContent).not.toContain('PLANTED-OTHER');
+    });
+
+    test('a fetch that throws still clears the field', async () => {
+      const r = await runMint({ zone: 'gl', value: BOOTSTRAP, throws: true });
+      await expect(r.run).rejects.toThrow('network down');
+      expect(r.field.value).toBe('');
+      expect(r.status.textContent).not.toContain(BOOTSTRAP);
+    });
+
+    test('an empty field sends nothing; without sudo the passphrase is asked first; a lapse answers sudo', async () => {
+      const empty = await runMint({
+        zone: 'gl',
+        value: '',
+        state: { sudo: false, passphrase: PASS },
+      });
+      expect(await empty.run).toBe('empty');
+      expect(empty.calls).toEqual([]);
+      const none = await runMint({ zone: 'gl', value: BOOTSTRAP, state: { sudo: false } });
+      expect(await none.run).toBe('sudo');
+      expect(none.calls).toEqual([]);
+      const typed = await runMint({
+        zone: 'gl',
+        value: BOOTSTRAP,
+        state: { sudo: false, passphrase: PASS },
+      });
+      expect(await typed.run).toBe('minted');
+      expect(typed.calls.map((c) => `${c.method} ${c.path}`)).toEqual([
+        'POST /api/control/sudo',
+        'POST /api/control/secrets/gitlab-project-token/gl/mint',
+      ]);
+      const lapsed = await runMint({
+        zone: 'gl',
+        value: BOOTSTRAP,
+        answer: {
+          status: 403,
+          body: { error: 'minting a credential asks for your passphrase again', sudo: 'required' },
+        },
+      });
+      expect(await lapsed.run).toBe('sudo');
+      expect(lapsed.state.sudo).toBe(false);
+      expect(lapsed.field.value).toBe('');
+    });
+
+    test("the page's own jmFetch sends the CSRF header with the mint, and the page wires the forms", async () => {
+      const w = await world({ dbMode: true, doc: GITLAB_DOC });
+      const html = (await w.get('/system/credentials')).body;
+      const jmFetchScript = html.match(/<script>function jmFetch[\s\S]*?<\/script>/)?.[0];
+      expect(jmFetchScript).toBeDefined();
+      const sent: {
+        path: string;
+        init: { method: string; headers: Record<string, string>; body: string };
+      }[] = [];
+      const ctx = vm.createContext({
+        document: {
+          addEventListener: () => {},
+          querySelectorAll: () => [],
+          querySelector: (q: string) => (q === 'meta[name=jm-csrf]' ? { content: 'CSRF-1' } : null),
+        },
+        encodeURIComponent,
+        fetch: async (path: string, init: (typeof sent)[number]['init']) => {
+          sent.push({ path, init });
+          return { ok: true, status: 200, json: async () => MINTED };
+        },
+      });
+      for (const s of [jmFetchScript as string, CREDENTIALS_SCRIPT])
+        vm.runInContext(s.replace(/^<script>|<\/script>$/gi, ''), ctx);
+      const field = { value: BOOTSTRAP };
+      const fn = ctx.jmMintGitlab as (...a: unknown[]) => Promise<string>;
+      expect(await fn({ zone: 'gl', field }, { sudo: true, passphrase: '' }, stubStatus())).toBe(
+        'minted',
+      );
+      expect(sent).toHaveLength(1);
+      expect(sent[0]?.path).toBe('/api/control/secrets/gitlab-project-token/gl/mint');
+      expect(sent[0]?.init.method).toBe('POST');
+      expect(sent[0]?.init.headers['x-jm-csrf']).toBe('CSRF-1');
+      expect(JSON.parse(sent[0]?.init.body ?? '{}')).toEqual({ bootstrap: BOOTSTRAP });
+      expect(field.value).toBe('');
+      expect(CREDENTIALS_SCRIPT).toContain("querySelectorAll('form.gitlab-mint')");
+      // The page never carries a project token or a bootstrap token.
+      expect(html).not.toContain(BOOTSTRAP);
+    });
+
+    test('a planted project token and bootstrap token never appear in the rendered page', async () => {
+      const w = await world({ dbMode: true, doc: GITLAB_DOC });
+      mintAuthor(w);
+      mintAuthor(w, 'solo');
+      const html = (await w.get('/system/credentials')).body;
+      expect(html).not.toContain(PROJECT);
+      expect(html).not.toContain(BOOTSTRAP);
+      expect(CREDENTIALS_SCRIPT).not.toContain(BOOTSTRAP);
+    });
+  });
+});
