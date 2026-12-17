@@ -12,7 +12,7 @@ import { Writable } from 'node:stream';
 import { gitlabBasicAuth } from '@jumpmaster/protocol';
 import Fastify, { type FastifyInstance } from 'fastify';
 import nock from 'nock';
-import { afterAll, afterEach, beforeAll, describe, expect, test } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from 'vitest';
 import { listAudit } from '../auth/audit.js';
 import { registerGuard } from '../auth/guard.js';
 import { loadBoot } from '../config/boot.js';
@@ -372,13 +372,58 @@ describe('DELETE /api/control/secrets/gitlab-project-token/:zone/:role (issue #1
     expectNoSecrets(w, [r.body]);
   });
 
-  test('an unparseable entry the role never resolved to can be removed', async () => {
+  test("an unparseable entry that is the role's only credential: 409, the entry stays", async () => {
     const w = world();
+    putPat(w, 'gl', 'reviewer', PAT_REVIEWER);
+    putProjectToken(w, 'gl', 'author', `bare ${PT_WRONG}`);
+    const before = w.vault.snapshot('gitlab-project-token/gl/author');
+    const r = await remove('gl', 'author');
+    expect(r.statusCode).toBe(409);
+    expect(r.json().error).toBe('projects need gitlab-pat/gl/author: removing it would park them');
+    expect(r.json().problems).toEqual([
+      expect.objectContaining({ credential: 'gitlab-pat/gl/author', kind: 'missing' }),
+    ]);
+    expect(w.vault.snapshot('gitlab-project-token/gl/author')).toEqual(before);
+    expect(listAudit(w.db).filter((a) => a.action === 'secret.remove')).toEqual([]);
+    expectNoSecrets(w, [r.body]);
+  });
+
+  test('an unparseable entry is removed when the role has its gitlab-pat', async () => {
+    const w = world();
+    putPat(w, 'gl', 'author', PAT_AUTHOR);
+    putPat(w, 'gl', 'reviewer', PAT_REVIEWER);
     putProjectToken(w, 'gl', 'author', `bare ${PT_WRONG}`);
     const r = await remove('gl', 'author');
     expect(r.statusCode).toBe(200);
     expect(w.vault.meta('gitlab-project-token/gl/author')).toBeUndefined();
+    expect(w.store.resolvedGitlabPats().get('gl')?.author).toBe(PAT_AUTHOR);
     expectNoSecrets(w, [r.body]);
+  });
+
+  test('a store delete that fails: 400 with the issues, audited as refused, the entry stays', async () => {
+    const w = world();
+    putPat(w, 'gl', 'author', PAT_AUTHOR);
+    putPat(w, 'gl', 'reviewer', PAT_REVIEWER);
+    putProjectToken(w, 'gl', 'author', valueOf(PT_AUTHOR, w.authorBot.id));
+    const issues = [{ path: '', message: 'the new credentials do not load' }];
+    const spy = vi
+      .spyOn(w.store, 'deleteGitlabProjectToken')
+      .mockReturnValue({ ok: false, issues });
+    try {
+      const r = await remove('gl', 'author');
+      expect(r.statusCode).toBe(400);
+      expect(r.json()).toEqual({ issues });
+      expect(spy).toHaveBeenCalledWith('gl', 'author');
+      expect(w.vault.meta('gitlab-project-token/gl/author')).toBeDefined();
+      expect(listAudit(w.db).find((a) => a.action === 'secret.remove')?.detail).toEqual({
+        name: 'gitlab-project-token/gl/author',
+        fingerprint: fingerprintOf(PT_AUTHOR),
+        result: 'refused',
+      });
+      expectNoSecrets(w, [r.body]);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   test('409 with the vault off', async () => {
@@ -491,5 +536,86 @@ describe('the project token test is a replaceable route dependency (issue #1109)
     } finally {
       await a.close();
     }
+  });
+
+  const withDep = async (
+    w: World,
+    dep: (value: GitlabProjectTokenValue) => Promise<{
+      ok: true;
+      result: string;
+      live: boolean;
+      login?: string;
+      botUserMatches?: boolean;
+    }>,
+    run: (a: FastifyInstance) => Promise<void>,
+  ) => {
+    const audits: unknown[] = [];
+    const a = Fastify();
+    registerSecretRoutes(a, {
+      db: w.db,
+      store: w.store,
+      now: () => w.clock.now,
+      audit: (_req, action, detail) => audits.push({ action, detail }),
+      testGitlabProjectToken: dep,
+    });
+    try {
+      await run(a);
+    } finally {
+      await a.close();
+    }
+    return audits;
+  };
+
+  test('no botUserMatches in the answer when the test gives none', async () => {
+    const w = world();
+    putProjectToken(w, 'gl', 'author', valueOf(PT_AUTHOR, 5));
+    await withDep(
+      w,
+      async () => ({ ok: true, result: 'ok', live: true }),
+      async (a) => {
+        const r = await a.inject({
+          method: 'POST',
+          url: `${at('gl', 'author')}/test`,
+          payload: {},
+        });
+        expect(r.statusCode).toBe(200);
+        expect(r.json()).toMatchObject({ tested: true, result: 'ok' });
+        expect('botUserMatches' in r.json()).toBe(false);
+        expect('login' in r.json()).toBe(false);
+      },
+    );
+  });
+
+  test('an entry replaced while GitLab answers: 409, the old result is not recorded', async () => {
+    const w = world();
+    putProjectToken(w, 'gl', 'author', valueOf(PT_AUTHOR, 5));
+    const audits = await withDep(
+      w,
+      async () => {
+        // A rotation lands mid-test, outside the route's queues.
+        const put = w.store.putGitlabProjectToken('gl', 'author', PT_WRONG, {
+          id: 12,
+          projectId: 7,
+          botUserId: 5,
+          expiresAt: '2027-02-28',
+        });
+        expect(put.ok).toBe(true);
+        return { ok: true, result: 'ok', live: true, botUserMatches: true };
+      },
+      async (a) => {
+        const r = await a.inject({
+          method: 'POST',
+          url: `${at('gl', 'author')}/test`,
+          payload: {},
+        });
+        expect(r.statusCode).toBe(409);
+        expect(r.json()).toEqual({
+          error: 'the token was replaced during the test: test it again',
+        });
+        expectNoSecrets(w, [r.body]);
+      },
+    );
+    expect(w.vault.meta('gitlab-project-token/gl/author')?.testResult).toBe('minted');
+    expect(audits).toEqual([]);
   });
 });

@@ -143,6 +143,8 @@ const STARTER_NO_REVIEWER = 'a starter project has no reviewer token';
 const BAD_PROJECT_TOKEN_NAME =
   'a GitLab project access token is gitlab-project-token/<zone>/<role>: a project id, and author or reviewer';
 const PROJECT_TOKEN_UNPARSEABLE = 'the stored value is not a project access token';
+/** Said when the entry was replaced (a mint or rotation) while its test awaited GitLab. */
+const PROJECT_TOKEN_CHANGED = 'the token was replaced during the test: test it again';
 /** Said after a project access token is removed: the vault forgets it, GitLab does not. */
 export const PROJECT_TOKEN_NOT_REVOKED =
   "The token was removed from the vault but not revoked on GitLab: revoke it under the project's Settings, Access tokens.";
@@ -948,40 +950,47 @@ export function registerSecretRoutes(scope: FastifyInstance, deps: SecretRouteDe
       const target = projectTokenTarget(req, reply);
       if (!target) return reply;
       const { zone, name } = target;
-      return serialized(name, async () => {
-        const vault = store.vault();
-        if (vault === 'disabled') return reply.code(409).send({ error: VAULT_DISABLED });
-        if (target.starterReviewer) return reply.code(409).send({ error: STARTER_NO_REVIEWER });
-        const meta = vault.meta(name);
-        if (!meta) return reply.code(409).send({ error: 'the token is not set' });
-        const { value, undecryptable } = readProjectToken(vault, name);
-        if (!value)
-          return reply.code(409).send({
-            error: undecryptable
-              ? 'the token does not decrypt with this vault key'
-              : PROJECT_TOKEN_UNPARSEABLE,
+      // Queued with the mint, which holds the zone's key, as well as on the entry's own name.
+      return serialized(`gitlab-project-token/${zone.id}`, () =>
+        serialized(name, async () => {
+          const vault = store.vault();
+          if (vault === 'disabled') return reply.code(409).send({ error: VAULT_DISABLED });
+          if (target.starterReviewer) return reply.code(409).send({ error: STARTER_NO_REVIEWER });
+          const meta = vault.meta(name);
+          if (!meta) return reply.code(409).send({ error: 'the token is not set' });
+          const { value, undecryptable } = readProjectToken(vault, name);
+          if (!value)
+            return reply.code(409).send({
+              error: undecryptable
+                ? 'the token does not decrypt with this vault key'
+                : PROJECT_TOKEN_UNPARSEABLE,
+            });
+          const fingerprint = fingerprintOf(value.token);
+          const t = await testGitlabProjectToken(value, zone);
+          // A rotation runs outside these queues: when the entry changed while GitLab answered, the
+          // result is the old token's, so it is neither recorded nor answered.
+          if (vault.meta(name)?.fingerprint !== meta.fingerprint)
+            return reply.code(409).send({ error: PROJECT_TOKEN_CHANGED });
+          const words = t.ok ? t.result : `failed (${t.status ?? 'no answer'})`;
+          vault.recordTest(name, {
+            at: deps.now(),
+            result: words,
+            ...(t.ok && t.login ? { login: t.login } : {}),
           });
-        const fingerprint = fingerprintOf(value.token);
-        const t = await testGitlabProjectToken(value, zone);
-        const words = t.ok ? t.result : `failed (${t.status ?? 'no answer'})`;
-        vault.recordTest(name, {
-          at: deps.now(),
-          result: words,
-          ...(t.ok && t.login ? { login: t.login } : {}),
-        });
-        store.refreshSecrets();
-        audit(req, 'secret.test', { name, fingerprint, result: words });
-        if (!t.ok) return gitlabRefusal(t);
-        return {
-          name,
-          tested: true,
-          result: t.result,
-          ...(t.login ? { login: t.login } : {}),
-          ...(t.botUserMatches !== undefined ? { botUserMatches: t.botUserMatches } : {}),
-          fingerprint,
-          expiresAt: value.expiresAt,
-        };
-      });
+          store.refreshSecrets();
+          audit(req, 'secret.test', { name, fingerprint, result: words });
+          if (!t.ok) return gitlabRefusal(t);
+          return {
+            name,
+            tested: true,
+            result: t.result,
+            ...(t.login ? { login: t.login } : {}),
+            ...(t.botUserMatches !== undefined ? { botUserMatches: t.botUserMatches } : {}),
+            fingerprint,
+            expiresAt: value.expiresAt,
+          };
+        }),
+      );
     },
   );
 
@@ -1001,19 +1010,14 @@ export function registerSecretRoutes(scope: FastifyInstance, deps: SecretRouteDe
         // decrypt or parse.
         const { value } = readProjectToken(vault, name);
         const fingerprint = value ? fingerprintOf(value.token) : entry.fingerprint;
-        // Refused when the role would go missing: judged on the resolution without the token,
-        // where the role's own gitlab-pat still covers it. A starter zone's reviewer is never
-        // needed, and a problem the zone already has (an unparseable entry) is not made by this.
+        // Refused whenever removal would leave the role missing: judged on the resolution without
+        // the token, where the role's own gitlab-pat still covers it. A starter zone's reviewer is
+        // never needed. An entry that won't decrypt or parse is refused too when it is the role's
+        // only credential: a wrong vault key must not cost the role its token.
         const pats = store.resolvedGitlabPats();
         const credential = gitlabPatEntryName(zone.id, role);
         const missingNow = (p: { credential: string; kind: string }) =>
           p.credential === credential && p.kind === 'missing';
-        const before = credentialProblems(
-          zone,
-          store.resolved(),
-          store.resolvedApps(),
-          pats,
-        ).filter(missingNow);
         const without = new Map(pats).set(
           zone.id,
           withoutGitlabProjectToken(pats.get(zone.id) ?? {}, role),
@@ -1024,7 +1028,7 @@ export function registerSecretRoutes(scope: FastifyInstance, deps: SecretRouteDe
           store.resolvedApps(),
           without,
         ).filter(missingNow);
-        if (created.length > before.length)
+        if (created.length > 0)
           return reply.code(409).send({
             error: neededCredentialError(credential),
             problems: created,
