@@ -918,6 +918,56 @@ describe('ctl secrets (Task 4)', () => {
       expect(SECRETS_USAGE).toContain(form);
   });
 
+  test('secrets mint gitlab-project-token/<zone> sends the bootstrap token from stdin, never argv, and prints no token (issue #1105)', async () => {
+    const BOOT = ['glpat', 'B'.repeat(20)].join('-');
+    const MINTED = ['glpat', 'M'.repeat(20)].join('-');
+    const fromStdin = await run(
+      ['secrets', 'mint', 'gitlab-project-token/web'],
+      `${BOOT}\n`,
+      fakeFetch(200, { minted: true, stored: [{ role: 'author', fingerprint: 'abcd1234' }] }),
+    );
+    expect(fromStdin.code).toBe(0);
+    expect(fromStdin.calls[0]).toMatchObject({
+      url: 'http://127.0.0.1:7420/api/control/secrets/gitlab-project-token/web/mint',
+      init: { method: 'POST' },
+    });
+    expect(bodyOf(fromStdin)).toEqual({ bootstrap: BOOT });
+    expect(ctlRequest(['secrets', 'mint', 'gitlab-project-token/a b'])).toEqual({
+      path: '/api/control/secrets/gitlab-project-token/a%20b/mint',
+      method: 'POST',
+    });
+    // A token in argv is refused before any call, and so is a missing one.
+    const argv = await run(['secrets', 'mint', 'gitlab-project-token/web', BOOT]);
+    expect(argv.code).toBe(2);
+    expect(argv.calls).toHaveLength(0);
+    expect(argv.err.join('\n')).toMatch(/stdin/);
+    const empty = await run(['secrets', 'mint', 'gitlab-project-token/web'], '\n');
+    expect(empty.code).toBe(2);
+    expect(empty.calls).toHaveLength(0);
+    // Only gitlab-project-token/<zone> mints.
+    for (const name of [
+      'gitlab-pat/web/author',
+      'gitlab-project-token/web/author',
+      'claudeToken',
+    ]) {
+      const r = await run(['secrets', 'mint', name], `${BOOT}\n`);
+      expect([name, r.code, r.calls.length]).toEqual([name, 2, 0]);
+    }
+    // A failure is printed as the server answers it, with a non-zero exit.
+    const failed = await run(
+      ['secrets', 'mint', 'gitlab-project-token/web'],
+      `${BOOT}\n`,
+      fakeFetch(502, { minted: false, stored: [], error: 'refused' }),
+    );
+    expect(failed.code).toBe(1);
+    for (const r of [fromStdin, argv, empty, failed]) {
+      const text = `${r.out.join('\n')}${r.err.join('\n')}${r.calls[0]?.url ?? ''}`;
+      expect(text).not.toContain(BOOT);
+      expect(text).not.toContain(MINTED);
+    }
+    expect(SECRETS_USAGE).toContain('ctl secrets mint gitlab-project-token/<zone>');
+  });
+
   test('secrets set, test and remove gitlab-pat/<zone>/read reach the read deploy token routes (issue #866)', async () => {
     const VALUE = ['gitlab+deploy-token-7:gldt', 'C'.repeat(20)].join('-');
     const fromStdin = await run(['secrets', 'set', 'gitlab-pat/web/read'], `${VALUE}\n`);

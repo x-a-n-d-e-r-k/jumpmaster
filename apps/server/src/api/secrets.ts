@@ -2,9 +2,18 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { AuditDetail } from '../auth/audit.js';
 import { type ConfigStore, VAULT_DISABLED } from '../config/store.js';
+import { ZONE_ID } from '../config.js';
 import type { Db } from '../db/open.js';
 import { ACTIVE_STATES_SQL } from '../db/repo.js';
 import { GitHubForge } from '../forge/github.js';
+import { gitlabFetchFor } from '../forge/gitlab-ca.js';
+import {
+  type GitLabRole,
+  GitLabTokenError,
+  GitLabTokenRefusedError,
+  mintProjectToken,
+  resolveProjectId,
+} from '../forge/gitlab-tokens.js';
 import { forgeKind } from '../forge/kind.js';
 import { serverScrubSet } from '../forge/scrub-set.js';
 import { MAX_SECRET_FILE_BYTES } from '../secrets.js';
@@ -45,6 +54,7 @@ import {
   testGitlabPatEntry,
   testGitlabReadEntry,
 } from '../vault/gitlab-pat-entries.js';
+import { gitlabProjectTokenEntryName } from '../vault/gitlab-project-token-entries.js';
 import { credentialProblems } from '../vault/problems.js';
 import { gitlabPatValueOf, withoutGitlabPat } from '../vault/resolution.js';
 import { fingerprintOf } from '../vault/vault.js';
@@ -114,6 +124,28 @@ const UNKNOWN_GITLAB_ZONE = 'unknown GitLab project';
 const STARTER_NO_REVIEWER = 'a starter project has no reviewer token';
 /** A GitLab token's body: one line, the token only. */
 const GitlabPatBody = z.strictObject({ value: z.string().min(1).max(MAX_SECRET_FILE_BYTES) });
+
+/** The mint's body (issue #1105): the bootstrap PAT, one line. */
+const MintBody = z.strictObject({ bootstrap: z.string().min(1).max(MAX_SECRET_FILE_BYTES) });
+/** A 401 or 403 on the project lookup or the mint. */
+export const MINT_AUTH_WORDS =
+  'GitLab refused the bootstrap token: it needs the api scope and the Maintainer or Owner role on the project';
+/** A 404 on the project lookup. */
+export const MINT_LOOKUP_NOT_FOUND_WORDS =
+  'GitLab says the project was not found, or the bootstrap token cannot see it';
+/** A 404 on the mint itself. */
+export const MINT_NOT_AVAILABLE_WORDS =
+  'project access tokens are not available on this GitLab instance or tier (GitLab.com Free): store a gitlab-pat token instead';
+/** A minted token the vault would not take; its id is answered so it can be revoked. */
+const MINT_NOT_STORED = 'the minted token could not be stored: revoke it on GitLab';
+
+/** The words for a failed lookup or mint: fixed text, or the error's own (status and ids only). */
+function mintFailureWords(e: GitLabTokenError, phase: 'lookup' | 'mint'): string {
+  if (e.status === 401 || e.status === 403) return MINT_AUTH_WORDS;
+  if (e.status === 404)
+    return phase === 'lookup' ? MINT_LOOKUP_NOT_FOUND_WORDS : MINT_NOT_AVAILABLE_WORDS;
+  return e.message;
+}
 
 const PreferBody = z.strictObject({ prefer: z.boolean() });
 /** The queue the vault switches share (no credential is named this). */
@@ -839,6 +871,112 @@ export function registerSecretRoutes(scope: FastifyInstance, deps: SecretRouteDe
       return { removed: done.deleted, name, problems: store.problems() };
     });
   });
+
+  /**
+   * Mints a GitLab zone's project access tokens with a pasted bootstrap PAT (issue #1105, spec §9)
+   * and stores each as `gitlab-project-token/<zone>/<role>`: the author, then the reviewer of a
+   * two-bot zone (a starter zone has no reviewer). The bootstrap token lives in this handler's
+   * locals only: it is put in the scrub set before the first request and never stored, logged,
+   * audited or answered; neither is a minted token. It stops at the first failure; a role stored
+   * before it stays stored and is listed.
+   */
+  scope.post<{ Params: { zone: string } }>(
+    '/api/control/secrets/gitlab-project-token/:zone/mint',
+    async (req, reply) => {
+      if (sudoRefused(req, reply, 'minting a credential')) return reply;
+      const zoneId = req.params.zone;
+      const zone = ZONE_ID.test(zoneId)
+        ? store.current().dropZones.find((z) => z.id === zoneId)
+        : undefined;
+      if (!zone || forgeKind(zone) !== 'gitlab')
+        return reply.code(404).send({ error: UNKNOWN_GITLAB_ZONE });
+      const body = MintBody.safeParse(req.body ?? {});
+      // The message is ours: a zod issue could quote the token.
+      if (!body.success)
+        return reply.code(400).send({ error: 'invalid body: {"bootstrap": "<one line>"}' });
+      const { bootstrap } = body.data;
+      if (/\s/.test(bootstrap))
+        return reply.code(400).send({ error: 'a bootstrap token is one line with no whitespace' });
+      serverScrubSet.add(bootstrap);
+      return serialized(`gitlab-project-token/${zone.id}`, async () => {
+        if (store.vault() === 'disabled') return reply.code(409).send({ error: VAULT_DISABLED });
+        const baseUrl = zone.gitlab?.baseUrl ?? '';
+        const opts = { fetch: gitlabFetchFor(zone.gitlab?.caCert) };
+        const roles: GitLabRole[] =
+          zone.identity === 'starter' ? ['author'] : ['author', 'reviewer'];
+        const stored: {
+          role: GitLabRole;
+          name: string;
+          fingerprint: string;
+          tokenId: number;
+          expiresAt: string;
+        }[] = [];
+        let projectId: number | undefined;
+        for (const role of roles) {
+          const name = gitlabProjectTokenEntryName(zone.id, role);
+          let phase: 'lookup' | 'mint' = 'lookup';
+          try {
+            projectId ??= await resolveProjectId(baseUrl, bootstrap, zone.repo, opts);
+            phase = 'mint';
+            const minted = await mintProjectToken(baseUrl, bootstrap, projectId, role, opts);
+            const fingerprint = fingerprintOf(minted.token);
+            const put = store.putGitlabProjectToken(zone.id, role, minted.token, {
+              id: minted.id,
+              projectId,
+              botUserId: minted.botUserId,
+              expiresAt: minted.expiresAt,
+            });
+            if (!put.ok) {
+              audit(req, 'secret.mint', { name, result: 'not stored', tokenId: minted.id });
+              return reply.code(409).send({
+                minted: false,
+                stored,
+                failed: { role, status: 0, reason: MINT_NOT_STORED, tokenId: minted.id },
+                error: MINT_NOT_STORED,
+                issues: put.issues,
+              });
+            }
+            audit(req, 'secret.mint', { name, result: 'stored', fingerprint, tokenId: minted.id });
+            stored.push({
+              role,
+              name,
+              fingerprint,
+              tokenId: minted.id,
+              expiresAt: minted.expiresAt,
+            });
+          } catch (e) {
+            // Only a GitLabTokenError's status and message (an HTTP status and numeric ids) leave.
+            const known = e instanceof GitLabTokenError;
+            const status = known ? e.status : 0;
+            const reason = known ? e.message : 'unexpected error';
+            const refused = e instanceof GitLabTokenRefusedError ? e.tokenId : undefined;
+            audit(req, 'secret.mint', {
+              name,
+              result:
+                refused !== undefined
+                  ? 'refused'
+                  : status > 0
+                    ? `failed (HTTP ${status})`
+                    : 'failed',
+              ...(refused !== undefined ? { tokenId: refused } : {}),
+            });
+            return reply.code(502).send({
+              minted: false,
+              stored,
+              failed: {
+                role,
+                status,
+                reason,
+                ...(refused !== undefined ? { tokenId: refused } : {}),
+              },
+              error: known ? mintFailureWords(e, phase) : reason,
+            });
+          }
+        }
+        return { minted: true, stored, problems: store.problems() };
+      });
+    },
+  );
 
   scope.delete<{ Params: { name: string } }>('/api/control/secrets/:name', async (req, reply) => {
     const name = nameOf(req, reply);
