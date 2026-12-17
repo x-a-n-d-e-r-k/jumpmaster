@@ -94,6 +94,7 @@ import {
 } from '../vault/credentials.js';
 import type { GitHubAppEntry } from '../vault/github-app-entries.js';
 import { GITLAB_TLS_UNTRUSTED, testGitlabReadEntry } from '../vault/gitlab-pat-entries.js';
+import { gitlabProjectTokenEntryName } from '../vault/gitlab-project-token-entries.js';
 import type { CredentialProblem } from '../vault/problems.js';
 import {
   credentialFor,
@@ -306,6 +307,11 @@ export { STICK_GONE_MS };
 const TOKEN_WARN_DAYS = 330;
 const TOKEN_LIFE_DAYS = 365;
 const TOKEN_EXPIRY_WARN_MS = 14 * 86_400_000;
+/**
+ * A GitLab project access token rotates itself once fewer than 7 days are left (issue #1107): one
+ * that reaches 6 days or less has not been replaced, so its rotation has stalled (issue #1112).
+ */
+const PROJECT_TOKEN_STALL_MS = 6 * 86_400_000;
 /** An app key imported longer ago than this is due for rotation. */
 const APP_KEY_LIFE_DAYS = 365;
 /** How long `zone.egress` waits for a GitLab host's lookup: well inside the check's own deadline. */
@@ -1407,10 +1413,21 @@ async function gitlabIdentityCheck(
   who: 'author' | 'reviewer',
   base: { id: string; zoneId: string; doc: string },
 ): Promise<DoctorCheck> {
-  const entry = `gitlab-pat/${zone.id}/${who}`;
+  // Which kind won the role (issue #1112): a project access token is minted again, not created.
+  const projectToken =
+    d.resolvedGitlabPats?.().get(zone.id)?.credentials?.[who]?.kind === 'gitlab-project-token';
+  const entry = projectToken
+    ? gitlabProjectTokenEntryName(zone.id, who)
+    : `gitlab-pat/${zone.id}/${who}`;
   const project = `GitLab project ${zone.repo}`;
   const store = `store it in the vault entry ${entry} (under System, Credentials, or with jumpmaster ctl secrets set ${entry})`;
-  const newToken = `Create a GitLab personal access token for the ${who} bot user with the api scope (and neither sudo nor admin_mode), then ${store}.`;
+  const mint = `jumpmaster ctl secrets mint gitlab-project-token/${zone.id}`;
+  const newToken = projectToken
+    ? `Mint the zone's project access tokens again with a short-lived bootstrap personal access token (${mint}, the bootstrap token on stdin); the new ${who} token replaces the one in ${entry}.`
+    : `Create a GitLab personal access token for the ${who} bot user with the api scope (and neither sudo nor admin_mode), then ${store}.`;
+  /** A member-level fix: a project token's bot user is a member only at the level it was minted at. */
+  const remint = (role: string): string =>
+    `Check the zone's project path (${zone.repo}) is the project's full path on GitLab, then mint the ${who} token in ${entry} again at the ${role} role (${mint}, with a short-lived bootstrap personal access token on stdin).`;
   const unreachable = (what: string, f: Failed): DoctorCheck =>
     f.tls
       ? { ...base, ...gitlabTlsUntrusted(who, what, gitlabTarget(zone)) }
@@ -1459,7 +1476,9 @@ async function gitlabIdentityCheck(
         ...base,
         status: 'fail',
         summary: `the ${who} token (user ${user}) can't read the ${project} (HTTP ${access.status}): GitLab answers so when the user is not a member of a private project, or the project path is wrong`,
-        fix: `Make ${user} a member of the ${project} with the Developer role, and check the zone's project path (${zone.repo}) is the project's full path on GitLab.`,
+        fix: projectToken
+          ? remint('Developer')
+          : `Make ${user} a member of the ${project} with the Developer role, and check the zone's project path (${zone.repo}) is the project's full path on GitLab.`,
       };
     return unreachable(what, access);
   }
@@ -1480,7 +1499,9 @@ async function gitlabIdentityCheck(
         ...base,
         status: 'fail',
         summary: `the reviewer token is the same GitLab user as the author (${user}): GitLab never counts an author's approval of its own merge request`,
-        fix: `Create a second GitLab user (the reviewer bot), make it a Developer on the ${project}, and store its token in ${entry}.`,
+        fix: projectToken
+          ? `Mint the zone's project access tokens again (${mint}, with a short-lived bootstrap personal access token on stdin), so the reviewer token in ${entry} gets its own bot user.`
+          : `Create a second GitLab user (the reviewer bot), make it a Developer on the ${project}, and store its token in ${entry}.`,
       };
   }
   if (!a.permissions.push)
@@ -1488,21 +1509,27 @@ async function gitlabIdentityCheck(
       ...base,
       status: 'fail',
       summary: `the ${who} user ${user} has ${level} access to the ${project}, below Developer`,
-      fix: `Give ${user} the Developer role on the ${project} (Manage → Members).`,
+      fix: projectToken
+        ? remint('Developer')
+        : `Give ${user} the Developer role on the ${project} (Manage → Members).`,
     };
   if (who === 'reviewer' && a.permissions.maintain)
     return {
       ...base,
       status: 'fail',
       summary: `the reviewer user ${user} is ${level} on the ${project}: a Maintainer can edit the approval rules its own approval is checked against`,
-      fix: `Give ${user} the Developer role instead of ${level} on the ${project}.`,
+      fix: projectToken
+        ? remint('Developer')
+        : `Give ${user} the Developer role instead of ${level} on the ${project}.`,
     };
   if (who === 'author' && a.permissions.admin)
     return {
       ...base,
       status: 'fail',
       summary: `the author user ${user} is Owner of the ${project}: no GitLab token Jumpmaster uses may be above Maintainer`,
-      fix: `Give ${user} the Developer or Maintainer role instead of Owner on the ${project}.`,
+      fix: projectToken
+        ? remint('Developer')
+        : `Give ${user} the Developer or Maintainer role instead of Owner on the ${project}.`,
     };
   if (a.scopes !== null && !a.scopes.includes('api'))
     return {
@@ -1516,8 +1543,16 @@ async function gitlabIdentityCheck(
       ...base,
       status: 'warn',
       summary: `${who} user ${user} has ${level} on the ${project}, but the token can't read its own scopes (GET /personal_access_tokens/self), so the scope check did not run`,
-      fix: `Check by hand that the token in ${entry} has the api scope and neither sudo nor admin_mode; a personal access token can read itself.`,
+      fix: projectToken
+        ? `Check by hand that the project access token in ${entry} has the api scope and neither sudo nor admin_mode (the project's Settings → Access tokens), or mint it again (${mint}).`
+        : `Check by hand that the token in ${entry} has the api scope and neither sudo nor admin_mode; a personal access token can read itself.`,
     };
+  if (projectToken)
+    return gitlabProjectTokenExpiry(d, base, a.tokenExpiresAt, {
+      head: `${who} user ${user} has ${level} on the ${project} (token scopes: ${a.scopes.join(', ')})`,
+      entry,
+      mint,
+    });
   const exp = expiryNote(a.tokenExpiresAt, d.now());
   const summary = `${who} user ${user} has ${level} on the ${project} (token scopes: ${a.scopes.join(', ')})${exp.note}`;
   if (exp.soon)
@@ -1528,6 +1563,33 @@ async function gitlabIdentityCheck(
       fix: `Before then, create a replacement GitLab personal access token with the api scope (and neither sudo nor admin_mode), and ${store}.`,
     };
   return { ...base, status: 'pass', summary };
+}
+
+/**
+ * A project access token's expiry (issue #1112): it rotates itself, so a far expiry passes and one
+ * 6 days away or less means self-rotation has stalled. The expiry is the one the token reports.
+ */
+function gitlabProjectTokenExpiry(
+  d: DoctorDeps,
+  base: { id: string; zoneId: string; doc: string },
+  expiresAt: string | null,
+  o: { head: string; entry: string; mint: string },
+): DoctorCheck {
+  const note = expiresAt === null ? '' : `; the token expires ${expiresAt}`;
+  const stalled =
+    expiresAt !== null && Date.parse(expiresAt) - d.now().getTime() <= PROJECT_TOKEN_STALL_MS;
+  if (stalled)
+    return {
+      ...base,
+      status: 'warn',
+      summary: `${o.head}${note}; it is the project access token in ${o.entry}, and self-rotation has not replaced it though it is 6 days or less from expiry`,
+      fix: `Look in the server log for the rotation failure of ${o.entry}; if it persists, mint the zone's tokens again with a short-lived bootstrap personal access token (${o.mint}, the bootstrap token on stdin).`,
+    };
+  return {
+    ...base,
+    status: 'pass',
+    summary: `${o.head}${note}; it is the project access token in ${o.entry}, which rotates itself before it expires`,
+  };
 }
 
 /** The repository role GitHub reports for an identity. */
