@@ -1,11 +1,23 @@
 import type { DropResult } from '@jumpmaster/protocol';
 import { describe, expect, test } from 'vitest';
-import { listBriefings, syncParkBriefings } from '../briefings.js';
+import {
+  dismissZoneBriefings,
+  listBriefings,
+  ruleBriefing,
+  syncParkBriefings,
+} from '../briefings.js';
 import type { DropZoneConfig } from '../config.js';
 import { listWorkItems, setWorkItemReason } from '../db/repo.js';
 import { crewOn } from '../test/crew.js';
 import { type Harness, harness } from '../test/flowHarness.js';
-import { MAX_WAIT_MS, passItemWaits, WAIT_REFUSED, waitingReason, wakeLine } from './item-waits.js';
+import {
+  MAX_WAIT_MS,
+  MAX_WOKEN_WAITS,
+  passItemWaits,
+  WAIT_REFUSED,
+  waitingReason,
+  wakeLine,
+} from './item-waits.js';
 import { insertItemWait, listItemWaits, moveItemWait } from './store.js';
 
 const completed = (crew: unknown): DropResult => ({ status: 'completed', crew, gates: [] });
@@ -336,4 +348,99 @@ describe('an item blocked on another issue waits for it (#1088)', () => {
     expect(waits(command)).toEqual([]);
     expect(openBriefing(command)?.diagnosis).toBe(DIAGNOSIS);
   });
+});
+
+describe('a wait never retries an item without limit, nor against Command (#1100)', () => {
+  /** Issue 1 woken by its wait for `n`, its retry failed the same way, parked again. */
+  async function wokenAndParkedAgain(h: Harness, n: number): Promise<void> {
+    await diagnose(h, waitFor([n]));
+    await h.reconcile();
+    expect(waits(h).at(-1)?.state).toBe('waiting');
+    h.forge.state.closeIssue(n, 'completed');
+    await h.reconcile();
+    expect(waits(h).at(-1)).toMatchObject({ state: 'ended', outcome: 'woken' });
+    expect(await h.finishDrop('implement', implementFailed)).toBe(204);
+    await h.reconcile();
+    expect(item(h)?.state).toBe('parked');
+  }
+
+  test('a second wait_for after a woken wait on the same closed issue is not retried again', async () => {
+    const h = await waiting([12]);
+    h.forge.state.closeIssue(12, 'completed');
+    await h.reconcile();
+    expect(waits(h)[0]).toMatchObject({ state: 'ended', outcome: 'woken' });
+    // The retried run fails the same way, and the item parks again.
+    expect(await h.finishDrop('implement', implementFailed)).toBe(204);
+    await h.reconcile();
+    expect(item(h)?.state).toBe('parked');
+    const before = implementDrops(h);
+    await diagnose(h, waitFor([12]));
+    await h.reconcile();
+    await h.reconcile();
+    expect(implementDrops(h)).toBe(before);
+    expect(item(h)?.state).toBe('parked');
+    expect(item(h)?.reason).toBe(PARK);
+    expect(waits(h)[1]).toMatchObject({ state: 'ended', outcome: 'refused' });
+    expect(openBriefing(h)?.diagnosis).toBe(DIAGNOSIS);
+    expect(openBriefing(h)?.recommendation).toContain(WAIT_REFUSED);
+  });
+
+  test(`past ${MAX_WOKEN_WAITS} woken waits, a further wait_for is refused`, async () => {
+    const h = await parked();
+    const others = Array.from({ length: MAX_WOKEN_WAITS + 1 }, (_, i) => 20 + i);
+    for (const n of others) h.forge.state.addIssue({ number: n, author: 'stranger' });
+    for (const n of others.slice(0, MAX_WOKEN_WAITS)) await wokenAndParkedAgain(h, n);
+    const before = implementDrops(h);
+    await diagnose(h, waitFor([others[MAX_WOKEN_WAITS] as number]));
+    await h.reconcile();
+    await h.reconcile();
+    expect(waits(h).filter((w) => w.state === 'waiting')).toEqual([]);
+    expect(waits(h).filter((w) => w.outcome === 'woken')).toHaveLength(MAX_WOKEN_WAITS);
+    expect(implementDrops(h)).toBe(before);
+    expect(item(h)).toMatchObject({ state: 'parked', reason: PARK });
+    expect(openBriefing(h)?.diagnosis).toBe(DIAGNOSIS);
+    expect(openBriefing(h)?.recommendation).toContain(WAIT_REFUSED);
+  });
+
+  test('a first wait_for on an issue closed as completed before the check: retried exactly once', async () => {
+    const h = await parked();
+    await diagnose(h, waitFor([12]));
+    h.forge.state.closeIssue(12, 'completed');
+    await h.reconcile();
+    expect(waits(h)).toMatchObject([{ state: 'ended', outcome: 'woken' }]);
+    expect(h.queuedRoles()).toEqual(['implement']);
+    await h.reconcile();
+    await h.reconcile();
+    expect(implementDrops(h)).toBe(2);
+    expect(waits(h)).toHaveLength(1);
+  });
+
+  const endedBy: [string, (h: Harness, id: number) => void][] = [
+    [
+      'ruled Leave parked',
+      (h, id) => expect(ruleBriefing(h.db, id, 'leave', '', h.now())).toMatchObject({ ok: true }),
+    ],
+    [
+      'dismissed',
+      (h, id) => expect(dismissZoneBriefings(h.db, 'main', [id], h.now())).toEqual([id]),
+    ],
+  ];
+  for (const [name, end] of endedBy) {
+    test(`a pending wait whose briefing Command ${name}: it ends, and the issue closing retries nothing`, async () => {
+      const h = await parked();
+      await diagnose(h, waitFor([12]));
+      const b = openBriefing(h);
+      expect(b).toBeDefined();
+      end(h, b?.id as number);
+      await h.reconcile();
+      expect(waits(h)[0]).toMatchObject({ state: 'ended', outcome: 'ended' });
+      expect(waits(h)[0]?.reason).toContain('briefing');
+      expect(item(h)).toMatchObject({ state: 'parked', reason: PARK });
+      h.forge.state.closeIssue(12, 'completed');
+      await h.reconcile();
+      await h.reconcile();
+      expect(implementDrops(h)).toBe(1);
+      expect(item(h)).toMatchObject({ state: 'parked', reason: PARK });
+    });
+  }
 });

@@ -24,6 +24,14 @@ import {
 /** How long a wait may last: one older than this ends, and Command is briefed. */
 export const MAX_WAIT_MS = 14 * 24 * 60 * 60_000;
 
+/**
+ * How many of an item's waits may have woken it (#1100): past this, a `wait_for` is refused and
+ * Command is briefed. Each wake costs an implement run and a diagnose run, and a wait is not one of
+ * the crew's own retries (`MAX_CREW_ACTIONS`), so this is what bounds them. Three wakes is one per
+ * issue an item plausibly depends on in turn; a fourth means the diagnosis is not converging.
+ */
+export const MAX_WOKEN_WAITS = 3;
+
 /** How long a `waking` wait may stay claimed before a later pass takes it back to `waiting`. */
 const STUCK_WAKE_MS = 10 * 60_000;
 
@@ -54,7 +62,8 @@ type WaitDeps = {
  * Records a `wait_for` diagnosis as a `pending` wait, in the diagnosis's transaction, for an item
  * the crew may act on (`mayAct`, which the caller reads: `crew.autoRetry` on and a park that is not
  * Command's). Nothing is withdrawn yet: the next active pass reads the named issues first. An item
- * whose earlier wait ended without coming true, or with a wait already open, gets none. Returns
+ * whose earlier wait ended without coming true, whose waits already woke it `MAX_WOKEN_WAITS`
+ * times, or with a wait already open, gets none. Returns
  * what the crew does, or why nothing was recorded.
  */
 export function recordItemWait(
@@ -75,6 +84,11 @@ export function recordItemWait(
   );
   if (earlier) {
     const why = 'an earlier wait of this item ended without its issues being completed';
+    noteRefusal(db, a.briefingId, why, now);
+    return `wait not recorded: ${why}`;
+  }
+  if (wokenWaits(db, a.itemId) >= MAX_WOKEN_WAITS) {
+    const why = `waits of this item already woke it ${MAX_WOKEN_WAITS} times`;
     noteRefusal(db, a.briefingId, why, now);
     return `wait not recorded: ${why}`;
   }
@@ -100,6 +114,19 @@ export function recordItemWait(
     throw e;
   }
   return `the item waits for ${numbers(issues)}; the server checks them first`;
+}
+
+/** How many of the item's waits ended by waking it, from its `item_waits` rows. */
+function wokenWaits(db: Db, itemId: number): number {
+  return listItemWaits(db, itemId).filter((w) => w.outcome === 'woken').length;
+}
+
+/** Whether the wait's briefing is still open: once Command ruled or it was dismissed, it is not. */
+function briefingOpen(db: Db, briefingId: number): boolean {
+  const b = db.prepare('SELECT state FROM briefings WHERE id = ?').get(briefingId) as
+    | { state: string }
+    | undefined;
+  return b?.state === 'open';
 }
 
 /** Adds why a wait was refused to its briefing's recommendation, beside the diagnosis. */
@@ -168,6 +195,13 @@ function refusal(db: Db, w: ItemWait, item: WorkItem, reads: Read[]): string | u
     if (r.facts === null) return `#${r.n} does not exist in this repository`;
     if (r.facts.pullRequest) return `#${r.n} is a pull request, not an issue`;
   }
+  // After a wake, a wait that would wake at once is the same retry again: Command decides.
+  const done = reads.every(
+    (r) => r.facts?.state === 'closed' && r.facts.stateReason === 'completed',
+  );
+  if (done && wokenWaits(db, item.id) > 0) {
+    return `${numbers(w.issues)} ${w.issues.length === 1 ? 'is' : 'are'} already closed as completed, and an earlier wait of this item already woke it`;
+  }
   const back = leadsBack(db, w, item.issueNumber);
   if (back !== undefined) return `#${back} waits, directly or through others, for this item`;
   return undefined;
@@ -202,10 +236,12 @@ const closedHow = (f: IssueFacts): string =>
 
 /**
  * A `pending` wait's first check: the named issues are read. One that is a pull request, does not
- * exist, or is the item's own issue, or a wait that leads back to the item through the zone's
+ * exist, or is the item's own issue, every named issue already closed as completed after an
+ * earlier wait woke the item (#1100), or a wait that leads back to the item through the zone's
  * other waits, is refused: the briefing stays open with the diagnosis and why. Otherwise the wait
  * is `waiting`: the briefing is withdrawn and the item's reason is `waitingReason`. A failed read
- * leaves it `pending` for the next pass.
+ * leaves it `pending` for the next pass. A wait whose briefing is no longer open (ruled, dismissed,
+ * withdrawn) ends, changing nothing else: Command has decided the item (#1100).
  */
 async function checkPending(db: Db, deps: WaitDeps, w: ItemWait, now: Date): Promise<void> {
   const item = getWorkItem(db, w.itemId);
@@ -214,6 +250,15 @@ async function checkPending(db: Db, deps: WaitDeps, w: ItemWait, now: Date): Pro
       outcome: 'ended',
       reason: 'the item left parked',
     });
+    return;
+  }
+  const leftOpen = () =>
+    moveItemWait(db, w.id, 'pending', 'ended', now, {
+      outcome: 'ended',
+      reason: 'its briefing is no longer open: Command ruled or dismissed it, or it was withdrawn',
+    });
+  if (!briefingOpen(db, w.briefingId)) {
+    leftOpen();
     return;
   }
   const refuse = (why: string) =>
@@ -232,6 +277,10 @@ async function checkPending(db: Db, deps: WaitDeps, w: ItemWait, now: Date): Pro
   db.transaction(() => {
     const current = getWorkItem(db, w.itemId);
     if (current?.state !== 'parked') return;
+    if (!briefingOpen(db, w.briefingId)) {
+      leftOpen();
+      return;
+    }
     if (!moveItemWait(db, w.id, 'pending', 'waiting', now)) return;
     db.prepare(
       `UPDATE briefings SET state = 'withdrawn', updated_at = ? WHERE id = ? AND state = 'open'`,
