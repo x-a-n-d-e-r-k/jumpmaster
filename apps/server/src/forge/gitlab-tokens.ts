@@ -252,14 +252,17 @@ export async function mintProjectToken(
   };
 }
 
-/** Rotates a project access token with itself; the old token stops working. */
+/**
+ * Rotates a project access token with itself; the old token stops working. Returns the new token,
+ * its expiry and its id, which differs from the old token's.
+ */
 export async function rotateSelf(
   baseUrl: string,
   projectToken: string,
   projectId: number,
   expiresAt?: Date | string,
   opts: GitLabCallOptions = {},
-): Promise<{ token: string; expiresAt: string }> {
+): Promise<{ token: string; expiresAt: string; id: number }> {
   scrubAdd(projectToken);
   if (!Number.isInteger(projectId) || projectId <= 0)
     throw new GitLabTokenRequestError('project id must be a positive integer');
@@ -280,7 +283,10 @@ export async function rotateSelf(
   scrubAdd(j.token);
   if (typeof j.token !== 'string' || j.token === '' || typeof j.expires_at !== 'string')
     throw new GitLabTokenError(`${what} failed: response has no token or expiry`);
-  return { token: j.token, expiresAt: j.expires_at };
+  // A rotation makes a new token with a new id: the one later rotations address.
+  if (typeof j.id !== 'number' || !Number.isInteger(j.id))
+    throw new GitLabTokenError(`${what} failed: response has no token id`);
+  return { token: j.token, expiresAt: j.expires_at, id: j.id };
 }
 
 /** True when strictly fewer than 7 days remain before `expiresAt`, or it has passed. */
