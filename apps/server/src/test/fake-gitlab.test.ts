@@ -2409,3 +2409,62 @@ describe('POST /projects/:id/access_tokens (issue #1105)', () => {
     expect(plain.body.scopes).toEqual(['api', 'self_rotate']);
   });
 });
+
+describe('DELETE /personal_access_tokens/self (issue #1132)', () => {
+  const SELF = '/personal_access_tokens/self';
+
+  test('a 204 revokes the calling token: every route then answers 401 for it, others still work', async () => {
+    const { gl, call } = setup();
+    const r = await call('DELETE', SELF, { token: DEVELOPER });
+    expect(r.status).toBe(204);
+    expect(r.text).toBe('');
+    for (const [method, path] of [
+      ['GET', '/user'],
+      ['GET', SELF],
+      ['DELETE', SELF],
+      ['GET', `/projects/${PROJECT.id}`],
+      ['GET', '/no/such/route'],
+    ] as const)
+      expect([method, path, (await call(method, path, { token: DEVELOPER })).status]).toEqual([
+        method,
+        path,
+        401,
+      ]);
+    expect((await call('GET', '/user', { token: REPORTER })).status).toBe(200);
+    expect(gl.revokedTokens()).toBe(1);
+    expect(gl.unknown).toEqual([]);
+  });
+
+  test('no token or an unknown token: 401; a token without api: 403, not revoked', async () => {
+    const { gl, call } = setup();
+    expect((await call('DELETE', SELF, { token: null })).status).toBe(401);
+    expect((await call('DELETE', SELF, { token: WRONG })).status).toBe(401);
+    const ro = glpat('Y');
+    gl.addUser({ username: 'ro', token: ro, scopes: ['read_api'] });
+    expect((await call('DELETE', SELF, { token: ro })).status).toBe(403);
+    expect((await call('GET', '/user', { token: ro })).status).toBe(200);
+    expect(gl.revokedTokens()).toBe(0);
+    expect(JSON.stringify(gl.requests)).not.toContain(ro);
+  });
+
+  test('setSelfRevokeStatus answers a chosen status instead, a 3xx included, and revokes nothing', async () => {
+    const { gl, call } = setup();
+    for (const status of [403, 404, 500]) {
+      gl.setSelfRevokeStatus(status);
+      expect((await call('DELETE', SELF, { token: DEVELOPER })).status).toBe(status);
+    }
+    gl.setSelfRevokeStatus(302);
+    const res = await fetch(`${GITLAB}/api/v4${SELF}`, {
+      method: 'DELETE',
+      headers: { 'PRIVATE-TOKEN': DEVELOPER },
+      redirect: 'manual',
+    });
+    expect(res.status).toBe(302);
+    expect(res.headers.get('location')).toBeTruthy();
+    await res.text();
+    expect((await call('GET', '/user', { token: DEVELOPER })).status).toBe(200);
+    gl.setSelfRevokeStatus(undefined);
+    expect((await call('DELETE', SELF, { token: DEVELOPER })).status).toBe(204);
+    expect(gl.revokedTokens()).toBe(1);
+  });
+});

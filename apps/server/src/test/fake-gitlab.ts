@@ -1649,6 +1649,13 @@ export function fakeGitLab(opts: {
     return [201, { ...t, revoked: false, active: true, created_at: now() }];
   });
 
+  // --- Self-revoke (issue #1132) ------------------------------------------------------------
+
+  /** Tokens revoked through `DELETE /personal_access_tokens/self`: each answers 401 everywhere. */
+  const revoked = new Set<string>();
+  /** What `DELETE /personal_access_tokens/self` answers instead of 204 (default: 204). */
+  let selfRevokeStatus: number | undefined;
+
   // --- Dispatch -----------------------------------------------------------------------------
 
   /** The project route for `rest` (the path after `/projects/:id`), if the fake knows it. */
@@ -1682,11 +1689,14 @@ export function fakeGitLab(opts: {
       user: token === null ? null : (user?.username ?? '<unknown>'),
     });
 
+    // A revoked token is dead on every route, as GitLab answers it.
+    if (token !== null && revoked.has(token)) return UNAUTHORIZED;
     const rel = url.pathname.slice(prefix.length);
     const seg = /^\/projects\/([^/]+)(\/.*)?$/.exec(rel);
     const projectRoute = seg ? matchProjectRoute(req.method, seg[2] ?? '') : undefined;
     const own = req.method === 'GET' && OWN_ROUTES.has(rel);
-    const known = own || projectRoute !== undefined;
+    const selfRevoke = req.method === 'DELETE' && rel === '/personal_access_tokens/self';
+    const known = own || selfRevoke || projectRoute !== undefined;
     if (!known) {
       unknown.push(`${req.method} ${redact(url.pathname, secrets)}`);
       return NOT_FOUND;
@@ -1699,6 +1709,16 @@ export function fakeGitLab(opts: {
     if (!scopes.includes('api') && (write || !readScopes.some((s) => scopes.includes(s))))
       return INSUFFICIENT_SCOPE;
 
+    // Self-revoke: the calling token is revoked and answers 204 with no body; a test may choose
+    // another status (a 3xx with a Location), which revokes nothing.
+    if (selfRevoke) {
+      if (selfRevokeStatus !== undefined)
+        return selfRevokeStatus >= 300 && selfRevokeStatus < 400
+          ? [selfRevokeStatus, '', { location: `${base.origin}/elsewhere` }]
+          : err(selfRevokeStatus, `${selfRevokeStatus} Refused by the test`);
+      if (token !== null) revoked.add(token);
+      return [204, ''];
+    }
     if (own && rel === '/user') return [200, publicUser(user)];
     if (own && rel === '/personal_access_tokens/self' && user.tokenSelfStatus === 401)
       return UNAUTHORIZED;
@@ -1990,6 +2010,15 @@ export function fakeGitLab(opts: {
       const { name = '*', ...rest } = o;
       mintOptions.set(name, rest);
     },
+    /**
+     * Opt-in: `DELETE /personal_access_tokens/self` answers `status` (a 3xx with a Location)
+     * instead of revoking with 204; undefined restores the revoke.
+     */
+    setSelfRevokeStatus(status: number | undefined) {
+      selfRevokeStatus = status;
+    },
+    /** How many tokens `DELETE /personal_access_tokens/self` has revoked. */
+    revokedTokens: () => revoked.size,
     /** Remove the fake's interceptors. */
     stop() {
       for (const i of interceptors) nock.removeInterceptor(i);

@@ -331,6 +331,17 @@ function mintPath(name: string): string | undefined {
     : undefined;
 }
 
+/**
+ * The retire route of `gitlab-project-token/<zone>/reviewer` (issue #1132), the zone encoded, or
+ * undefined for any other name: only a leftover reviewer entry is retired.
+ */
+function retirePath(name: string): string | undefined {
+  const m = /^gitlab-project-token\/([^/]+)\/reviewer$/.exec(name);
+  return m
+    ? `/api/control/secrets/gitlab-project-token/${encodeURIComponent(m[1] ?? '')}/reviewer/retire`
+    : undefined;
+}
+
 /** Whether `name` is a project access token entry, which the server mints (issue #1109). */
 const isGitlabProjectTokenName = (name: string) =>
   /^gitlab-project-token\/[^/]+\/[^/]+$/.test(name);
@@ -371,6 +382,8 @@ function secretsRequest(args: string[]): Raw | null {
     return isGitlabProjectTokenName(name) ? null : { path: secretSetPath(name), method: 'PUT' };
   const mint = verb === 'mint' && rest.length === 0 ? mintPath(name) : undefined;
   if (mint) return { path: mint, method: 'POST' };
+  const retire = verb === 'retire' && rest.length === 0 ? retirePath(name) : undefined;
+  if (retire) return { path: retire, method: 'POST', body: {} };
   return null;
 }
 
@@ -1299,6 +1312,14 @@ async function runSecrets(
     return show(await call('POST', secretTestPath(name), {}));
   if (verb === 'remove' && rest.length === 0) return show(await call('DELETE', secretPath(name)));
   if (verb === 'mint') return runMint(name, rest, call, show, err, readStdin);
+  if (verb === 'retire') {
+    const path = rest.length === 0 ? retirePath(name) : undefined;
+    if (!path) {
+      err(`ctl secrets retire takes gitlab-project-token/<zone>/reviewer only. ${SECRETS_USAGE}`);
+      return 2;
+    }
+    return show(await call('POST', path, {}));
+  }
   if (verb !== 'set') return usage();
   // Refused before stdin is read and before any request.
   if (isGitlabProjectTokenName(name)) {

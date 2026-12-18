@@ -59,7 +59,7 @@ afterEach(async () => {
  * Four zones: `gl` (GitLab, two-bot), `solo` (GitLab, starter), `far` (GitLab on an instance
  * nothing answers for) and `web` (GitHub). The fake GitLab knows the two project bots.
  */
-function world(o: { vaultOff?: boolean } = {}) {
+function world(o: { vaultOff?: boolean; caCert?: string } = {}) {
   const db = openDb(tmpDbFile());
   const dir = mkdtempSync(join(tmpdir(), 'jm-secrets-gitlab-pt-'));
   const keyFile = join(dir, 'vault_key');
@@ -81,9 +81,12 @@ function world(o: { vaultOff?: boolean } = {}) {
     image: 'jm-trooper:dev',
     ...extra,
   });
-  const gitlab = (baseUrl: string) => ({ forge: 'gitlab', gitlab: { baseUrl } });
+  const gitlab = (baseUrl: string, caCert?: string) => ({
+    forge: 'gitlab',
+    gitlab: { baseUrl, ...(caCert ? { caCert } : {}) },
+  });
   const zones = [
-    zone('gl', REPO, gitlab(BASE)),
+    zone('gl', REPO, gitlab(BASE, o.caCert)),
     zone('solo', 'acme/solo', { ...gitlab(BASE), identity: 'starter', ciRequired: true }),
     zone('far', 'acme/far', gitlab('https://gitlab-far.example.test')),
     zone('web', 'octo/web'),
@@ -152,6 +155,8 @@ const testRoute = (zone: string, role: string, headers?: Record<string, string>)
   inject('POST', `${at(zone, role)}/test`, headers);
 const remove = (zone: string, role: string, headers?: Record<string, string>) =>
   inject('DELETE', at(zone, role), headers);
+const retire = (zone: string, role: string, headers?: Record<string, string>) =>
+  inject('POST', `${at(zone, role)}/retire`, headers);
 
 const valueOf = (token: string, botUserId: number): GitlabProjectTokenValue => ({
   token,
@@ -466,6 +471,7 @@ describe('gitlab-project-token refusals and sudo (issue #1109)', () => {
   const calls = (zone: string, role: string, headers?: Record<string, string>) => [
     () => testRoute(zone, role, headers),
     () => remove(zone, role, headers),
+    () => retire(zone, role, headers),
   ];
 
   test('an unknown zone or a GitHub zone: 404; a bad zone id or role: 400; never the input', async () => {
@@ -730,5 +736,352 @@ describe('gitlabProjectTokenViews: a two-bot reviewer entry is a leftover (issue
       },
     ]);
     expectNoSecrets(w, [JSON.stringify(views)]);
+  });
+});
+
+// A self-signed EC CA certificate (issue #918's fixture; valid to 2126).
+const PEM = `-----BEGIN CERTIFICATE-----
+MIIBwzCCAWmgAwIBAgIUILMx4bVcG+WvdctPjeXv0Eu/YNowCgYIKoZIzj0EAwIw
+NjEdMBsGA1UEAwwURXhhbXBsZSBDb3JwIFJvb3QgQ0ExFTATBgNVBAoMDEV4YW1w
+bGUgQ29ycDAgFw0yNjExMjYwMjU4NDFaGA8yMTI2MTEwMjAyNTg0MVowNjEdMBsG
+A1UEAwwURXhhbXBsZSBDb3JwIFJvb3QgQ0ExFTATBgNVBAoMDEV4YW1wbGUgQ29y
+cDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABMD6pEjaSigANOJXH2RyquEdbgMv
+peHIVW4M9Zv7iJZlZ/iYPDt19M4jh35B98KBtjlIwvS4nvte3YlPNvn60H+jUzBR
+MB0GA1UdDgQWBBQbCzyPB/LpJ5XDnLfHkQ2OMHkHujAfBgNVHSMEGDAWgBQbCzyP
+B/LpJ5XDnLfHkQ2OMHkHujAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gA
+MEUCID860/NNCLvX0Z9lTyo95NzC1PxzWtxQrHpGa+0uaKQHAiEA1Se40cae7n4e
+xiaS8DF4pg0jHIDpfqMNJ1+nX9Qrk7s=
+-----END CERTIFICATE-----
+`;
+
+describe('POST /api/control/secrets/gitlab-project-token/:zone/:role/retire (issue #1132)', () => {
+  const REVIEWER = 'gitlab-project-token/gl/reviewer';
+  const SELF = '/api/v4/personal_access_tokens/self';
+  const retireAudits = (w: World) =>
+    listAudit(w.db)
+      .filter((a) => a.action === 'secret.revoke' || a.action === 'secret.remove')
+      .map((a) => ({ action: a.action, detail: a.detail }))
+      .reverse();
+  /** A leftover reviewer entry on the two-bot zone, its gitlab-pat set. */
+  const leftover = () => {
+    const w = world();
+    putPat(w, 'gl', 'author', PAT_AUTHOR);
+    putPat(w, 'gl', 'reviewer', PAT_REVIEWER);
+    putProjectToken(w, 'gl', 'reviewer', valueOf(PT_REVIEWER, w.reviewerBot.id));
+    return w;
+  };
+
+  test('a two-bot leftover reviewer entry is revoked on GitLab with itself, then removed from the vault', async () => {
+    const w = leftover();
+    const r = await retire('gl', 'reviewer');
+    expect(r.statusCode).toBe(200);
+    expect(r.json()).toMatchObject({
+      retired: true,
+      name: REVIEWER,
+      gitlab: 'revoked',
+      removed: true,
+    });
+    expect(r.json().note).toMatch(/GitLab revoked the token/);
+    expect(w.fake.requests.map((q) => `${q.method} ${q.path} ${q.user}`)).toEqual([
+      `DELETE ${SELF} project_7_bot_r`,
+    ]);
+    expect(w.fake.revokedTokens()).toBe(1);
+    expect(w.vault.meta(REVIEWER)).toBeUndefined();
+    expect(w.store.resolvedGitlabPats().get('gl')?.reviewer).toBe(PAT_REVIEWER);
+    expect(retireAudits(w)).toEqual([
+      {
+        action: 'secret.revoke',
+        detail: { name: REVIEWER, fingerprint: fingerprintOf(PT_REVIEWER), result: 'revoked' },
+      },
+      {
+        action: 'secret.remove',
+        detail: { name: REVIEWER, fingerprint: fingerprintOf(PT_REVIEWER), result: 'removed' },
+      },
+    ]);
+    // Retired once: nothing is left to retire.
+    const again = await retire('gl', 'reviewer');
+    expect(again.statusCode).toBe(409);
+    expect(again.json()).toEqual({ error: 'the vault holds no such token' });
+    expect(w.fake.requests).toHaveLength(1);
+    expectNoSecrets(w, [r.body, again.body]);
+  });
+
+  test("a starter zone's leftover reviewer entry is retired the same way", async () => {
+    const w = world();
+    putProjectToken(w, 'solo', 'reviewer', valueOf(PT_REVIEWER, w.reviewerBot.id));
+    const r = await retire('solo', 'reviewer');
+    expect(r.statusCode).toBe(200);
+    expect(r.json()).toMatchObject({
+      retired: true,
+      name: 'gitlab-project-token/solo/reviewer',
+      gitlab: 'revoked',
+      removed: true,
+    });
+    expect(w.fake.revokedTokens()).toBe(1);
+    expect(w.vault.meta('gitlab-project-token/solo/reviewer')).toBeUndefined();
+    expectNoSecrets(w, [r.body]);
+  });
+
+  test('a token GitLab reports dead (401) is still removed, and the answer says so', async () => {
+    const w = world();
+    putProjectToken(w, 'gl', 'reviewer', valueOf(PT_WRONG, 1));
+    const r = await retire('gl', 'reviewer');
+    expect(r.statusCode).toBe(200);
+    expect(r.json()).toMatchObject({ retired: true, gitlab: 'already dead', removed: true });
+    expect(r.json().note).toMatch(/already dead/);
+    expect(w.vault.meta(REVIEWER)).toBeUndefined();
+    expect(retireAudits(w).map((a) => [a.action, a.detail.result])).toEqual([
+      ['secret.revoke', 'already dead'],
+      ['secret.remove', 'removed'],
+    ]);
+    expectNoSecrets(w, [r.body]);
+  });
+
+  test.each([403, 404, 500, 302])(
+    'GitLab answers %i: the entry stays with no vault write; the answer gives the status and the by-hand advice',
+    async (status) => {
+      const w = leftover();
+      w.fake.setSelfRevokeStatus(status);
+      const before = w.vault.snapshot(REVIEWER);
+      const del = vi.spyOn(w.store, 'deleteGitlabProjectToken');
+      try {
+        const r = await retire('gl', 'reviewer');
+        expect(r.statusCode).toBe(502);
+        expect(r.json()).toMatchObject({ retired: false, name: REVIEWER, status });
+        const error = r.json().error as string;
+        expect(error).toContain(`HTTP ${status}`);
+        expect(error).toContain('revoke the token on GitLab by hand');
+        expect(error).toContain(`jumpmaster ctl secrets remove ${REVIEWER}`);
+        expect(error).not.toContain('Refused by the test');
+        expect(del).not.toHaveBeenCalled();
+        expect(w.vault.snapshot(REVIEWER)).toEqual(before);
+        expect(retireAudits(w)).toEqual([
+          {
+            action: 'secret.revoke',
+            detail: {
+              name: REVIEWER,
+              fingerprint: fingerprintOf(PT_REVIEWER),
+              result: `failed (HTTP ${status})`,
+            },
+          },
+        ]);
+        expectNoSecrets(w, [r.body]);
+      } finally {
+        del.mockRestore();
+      }
+    },
+  );
+
+  test('no answer from GitLab: the entry stays; the answer says no answer', async () => {
+    const w = world();
+    putProjectToken(w, 'far', 'reviewer', valueOf(PT_REVIEWER, 1));
+    const before = w.vault.snapshot('gitlab-project-token/far/reviewer');
+    const r = await retire('far', 'reviewer');
+    expect(r.statusCode).toBe(502);
+    expect(r.json()).toMatchObject({ retired: false, status: null });
+    expect(r.json().error).toContain('no answer');
+    expect(r.json().error).toContain('revoke the token on GitLab by hand');
+    expect(w.vault.snapshot('gitlab-project-token/far/reviewer')).toEqual(before);
+    expect(retireAudits(w).map((a) => a.detail.result)).toEqual(['failed (no answer)']);
+    expectNoSecrets(w, [r.body]);
+  });
+
+  test('revoked, but the vault delete fails: the token is dead, the entry remains, audited as refused', async () => {
+    const w = leftover();
+    const issues = [{ path: '', message: 'the new credentials do not load' }];
+    const spy = vi
+      .spyOn(w.store, 'deleteGitlabProjectToken')
+      .mockReturnValue({ ok: false, issues });
+    try {
+      const r = await retire('gl', 'reviewer');
+      expect(r.statusCode).toBe(409);
+      expect(r.json()).toMatchObject({
+        retired: false,
+        name: REVIEWER,
+        gitlab: 'revoked',
+        removed: false,
+        issues,
+      });
+      expect(r.json().error).toMatch(/dead on GitLab/);
+      expect(r.json().error).toMatch(/still in the vault/);
+      expect(r.json().error).toContain(`jumpmaster ctl secrets remove ${REVIEWER}`);
+      expect(spy).toHaveBeenCalledWith('gl', 'reviewer');
+      expect(w.vault.meta(REVIEWER)).toBeDefined();
+      expect(w.fake.revokedTokens()).toBe(1);
+      expect(retireAudits(w)).toEqual([
+        {
+          action: 'secret.revoke',
+          detail: { name: REVIEWER, fingerprint: fingerprintOf(PT_REVIEWER), result: 'revoked' },
+        },
+        {
+          action: 'secret.remove',
+          detail: { name: REVIEWER, fingerprint: fingerprintOf(PT_REVIEWER), result: 'refused' },
+        },
+      ]);
+      expectNoSecrets(w, [r.body]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  test('an undecryptable or unparseable entry: refused, no GitLab call, no vault write, the by-hand advice', async () => {
+    const w = world();
+    putPat(w, 'gl', 'reviewer', PAT_REVIEWER);
+    putProjectToken(w, 'gl', 'reviewer', `bare ${PT_WRONG}`);
+    putProjectToken(w, 'solo', 'reviewer', valueOf(PT_REVIEWER, w.reviewerBot.id));
+    w.db
+      .prepare('UPDATE vault SET nonce = ? WHERE name = ?')
+      .run(randomBytes(12), 'gitlab-project-token/solo/reviewer');
+    const before = [
+      w.vault.snapshot(REVIEWER),
+      w.vault.snapshot('gitlab-project-token/solo/reviewer'),
+    ];
+    const bodies: string[] = [];
+    for (const zone of ['gl', 'solo']) {
+      const r = await retire(zone, 'reviewer');
+      bodies.push(r.body);
+      expect(r.statusCode).toBe(409);
+      const error = r.json().error as string;
+      expect(error).toMatch(/can't be read to revoke it/);
+      expect(error).toContain('revoke the token on GitLab by hand');
+      expect(error).toContain(
+        `jumpmaster ctl secrets remove gitlab-project-token/${zone}/reviewer`,
+      );
+    }
+    expect(JSON.parse(bodies[0] ?? '{}').error).toMatch(/not a project access token/);
+    expect(JSON.parse(bodies[1] ?? '{}').error).toMatch(/does not decrypt/);
+    expect(w.fake.requests).toHaveLength(0);
+    expect([
+      w.vault.snapshot(REVIEWER),
+      w.vault.snapshot('gitlab-project-token/solo/reviewer'),
+    ]).toEqual(before);
+    expect(retireAudits(w)).toEqual([]);
+    expectNoSecrets(w, bodies);
+    expect(bodies.join('\n')).not.toContain('bare');
+  });
+
+  test('refused with fixed text, no GitLab call, no vault write: author, missing, malformed, unknown zone, GitHub zone', async () => {
+    const w = world();
+    putPat(w, 'gl', 'author', PAT_AUTHOR);
+    putProjectToken(w, 'gl', 'author', valueOf(PT_AUTHOR, w.authorBot.id));
+    const before = w.vault.snapshot('gitlab-project-token/gl/author');
+    const count = w.vault.count();
+    const cases = [
+      [
+        'gl',
+        'author',
+        400,
+        'only a leftover gitlab-project-token/<zone>/reviewer entry is retired',
+      ],
+      ['solo', 'reviewer', 409, 'the vault holds no such token'],
+      ['bad_zone', 'reviewer', 400, null],
+      ['gl', 'maintainer', 400, null],
+      [encodeURIComponent(`x${PT_REVIEWER}`), 'reviewer', 400, null],
+      ['nowhere', 'reviewer', 404, 'unknown GitLab project'],
+      ['web', 'reviewer', 404, 'unknown GitLab project'],
+    ] as const;
+    const bodies: string[] = [];
+    for (const [zone, role, code, error] of cases) {
+      const r = await retire(zone, role);
+      bodies.push(r.body);
+      expect([zone, role, r.statusCode]).toEqual([zone, role, code]);
+      if (error) expect(r.json()).toEqual({ error });
+      else expect(r.json().error).toMatch(/^a GitLab project access token is/);
+    }
+    expect(w.fake.requests).toHaveLength(0);
+    expect(w.vault.snapshot('gitlab-project-token/gl/author')).toEqual(before);
+    expect(w.vault.count()).toBe(count);
+    expect(retireAudits(w)).toEqual([]);
+    // The bodies and the audit only: the request log holds the malformed URL as sent.
+    for (const b of bodies) for (const t of ALL) expect(b.includes(t)).toBe(false);
+    const audit = JSON.stringify(listAudit(w.db));
+    for (const t of ALL) expect(audit.includes(t)).toBe(false);
+    await app?.close();
+    w.fake.stop();
+    const off = world({ vaultOff: true });
+    const r = await retire('gl', 'reviewer');
+    expect(r.statusCode).toBe(409);
+    expect(r.json()).toEqual({ error: VAULT_DISABLED });
+    expect(off.fake.requests).toHaveLength(0);
+  });
+
+  test("auth, CSRF and sudo match the remove route's; with sudo it proceeds", async () => {
+    const w = world();
+    putProjectToken(w, 'solo', 'reviewer', valueOf(PT_REVIEWER, w.reviewerBot.id));
+    const none = await retire('solo', 'reviewer', { host: HOST });
+    expect(none.statusCode).toBe(401);
+    const del = await remove('solo', 'reviewer', { host: HOST });
+    expect(del.statusCode).toBe(401);
+    const noSudo = await retire('solo', 'reviewer', w.asSession);
+    expect(noSudo.statusCode).toBe(403);
+    expect(noSudo.json()).toEqual({
+      error: 'removing a credential asks for your passphrase again',
+      sudo: 'required',
+    });
+    const noCsrf = await retire('solo', 'reviewer', { cookie: w.asSession.cookie, host: HOST });
+    expect(noCsrf.statusCode).toBe(403);
+    expect(
+      (await remove('solo', 'reviewer', { cookie: w.asSession.cookie, host: HOST })).statusCode,
+    ).toBe(403);
+    expect(w.vault.meta('gitlab-project-token/solo/reviewer')).toBeDefined();
+    expect(w.fake.requests).toHaveLength(0);
+    w.db.prepare('UPDATE sessions SET sudo_until = ?').run(plus(t0, 60_000).toISOString());
+    const ok = await retire('solo', 'reviewer', w.asSession);
+    expect(ok.statusCode).toBe(200);
+    expect(w.vault.meta('gitlab-project-token/solo/reviewer')).toBeUndefined();
+    expectNoSecrets(w, [none.body, noSudo.body, noCsrf.body, ok.body]);
+  });
+
+  test("the revoke is a route dependency: it gets the stored token and the zone; the default sends through the zone's CA fetch", async () => {
+    const w = leftover();
+    const seen: { token: string; zone: string }[] = [];
+    const a = Fastify();
+    registerSecretRoutes(a, {
+      db: w.db,
+      store: w.store,
+      now: () => w.clock.now,
+      audit: () => {},
+      revokeGitlabProjectToken: async (token, zone) => {
+        seen.push({ token, zone: zone.id });
+        return 'already dead';
+      },
+    });
+    try {
+      const r = await a.inject({ method: 'POST', url: `${at('gl', 'reviewer')}/retire` });
+      expect(r.statusCode).toBe(200);
+      expect(r.json()).toMatchObject({ retired: true, gitlab: 'already dead' });
+      expect(seen).toEqual([{ token: PT_REVIEWER, zone: 'gl' }]);
+      expect(w.fake.requests).toHaveLength(0);
+    } finally {
+      await a.close();
+    }
+
+    await app?.close();
+    w.fake.stop();
+    const c = world({ caCert: PEM });
+    putPat(c, 'gl', 'reviewer', PAT_REVIEWER);
+    putProjectToken(c, 'gl', 'reviewer', valueOf(PT_REVIEWER, c.reviewerBot.id));
+    const cas: (string | undefined)[] = [];
+    const b = Fastify();
+    registerSecretRoutes(b, {
+      db: c.db,
+      store: c.store,
+      now: () => c.clock.now,
+      audit: () => {},
+      gitlabFetchFor: (caCert) => {
+        cas.push(caCert);
+        return globalThis.fetch;
+      },
+    });
+    try {
+      const r = await b.inject({ method: 'POST', url: `${at('gl', 'reviewer')}/retire` });
+      expect(r.statusCode).toBe(200);
+      expect(r.json()).toMatchObject({ retired: true, gitlab: 'revoked' });
+      expect(cas).toEqual([PEM]);
+      expect(c.fake.revokedTokens()).toBe(1);
+      expectNoSecrets(c, [r.body]);
+    } finally {
+      await b.close();
+    }
   });
 });

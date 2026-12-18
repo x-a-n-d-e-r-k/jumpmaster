@@ -12,7 +12,9 @@ import {
   GitLabTokenError,
   GitLabTokenRefusedError,
   mintProjectToken,
+  type RevokeOutcome,
   resolveProjectId,
+  revokeSelf,
 } from '../forge/gitlab-tokens.js';
 import { forgeKind } from '../forge/kind.js';
 import { serverScrubSet } from '../forge/scrub-set.js';
@@ -102,6 +104,13 @@ export type SecretRouteDeps = {
     value: GitlabProjectTokenValue,
     zone: GitLabPatZone,
   ) => ReturnType<typeof testGitlabProjectTokenEntry>;
+  /**
+   * The revoke of a leftover reviewer project access token with itself (issue #1132; default:
+   * `revokeSelf` against the zone's base URL, through `gitlabFetchFor` of its CA).
+   */
+  revokeGitlabProjectToken?: (token: string, zone: GitLabPatZone) => Promise<RevokeOutcome>;
+  /** The fetch for a zone's `gitlab.caCert`, as the rotation job takes it (default: `gitlabFetchFor`). */
+  gitlabFetchFor?: (caCert: string | undefined) => typeof fetch;
 };
 
 const TEST_TIMEOUT_MS = 30_000;
@@ -148,6 +157,17 @@ const PROJECT_TOKEN_CHANGED = 'the token was replaced during the test: test it a
 /** Said after a project access token is removed: the vault forgets it, GitLab does not. */
 export const PROJECT_TOKEN_NOT_REVOKED =
   "The token was removed from the vault but not revoked on GitLab: revoke it under the project's Settings, Access tokens.";
+/** `retire` takes a reviewer entry only: an author's project token is the author's own. */
+const RETIRE_REVIEWER_ONLY =
+  'only a leftover gitlab-project-token/<zone>/reviewer entry is retired';
+/** The manual way to retire `name`: revoke on GitLab, then remove the entry. */
+const retireByHand = (name: string) =>
+  `revoke the token on GitLab by hand, under the project's Settings, Access tokens, then run jumpmaster ctl secrets remove ${name}`;
+const RETIRED_NOTE: Record<RevokeOutcome, string> = {
+  revoked: 'GitLab revoked the token, and its entry was removed from the vault.',
+  'already dead':
+    'GitLab reported the token already dead (revoked or expired), and its entry was removed from the vault.',
+};
 /** A GitLab token's body: one line, the token only. */
 const GitlabPatBody = z.strictObject({ value: z.string().min(1).max(MAX_SECRET_FILE_BYTES) });
 
@@ -1128,6 +1148,84 @@ export function registerSecretRoutes(scope: FastifyInstance, deps: SecretRouteDe
           problems: store.problems(),
         };
       });
+    },
+  );
+
+  /**
+   * Retires a leftover `gitlab-project-token/<zone>/reviewer` entry (issue #1132): revokes the token
+   * on GitLab with itself, then removes the entry only once GitLab has revoked it or reports it
+   * already dead (401). The reviewer bot is Developer, so it uses the self-revoke route. On any
+   * other outcome, or when the stored value can't be read, the entry stays and nothing is written.
+   */
+  const fetchForCa = deps.gitlabFetchFor ?? ((ca: string | undefined) => gitlabFetchFor(ca));
+  const revokeProjectToken =
+    deps.revokeGitlabProjectToken ??
+    ((token: string, zone: GitLabPatZone) =>
+      revokeSelf(zone.gitlab?.baseUrl ?? '', token, { fetch: fetchForCa(zone.gitlab?.caCert) }));
+  scope.post<GitlabParams>(
+    '/api/control/secrets/gitlab-project-token/:zone/:role/retire',
+    async (req, reply) => {
+      if (sudoRefused(req, reply, 'removing a credential')) return reply;
+      const target = projectTokenTarget(req, reply);
+      if (!target) return reply;
+      const { zone, role, name } = target;
+      if (role !== 'reviewer') return reply.code(400).send({ error: RETIRE_REVIEWER_ONLY });
+      // Queued with the mint and the test, on the zone, as well as with a remove, on the name.
+      return serialized(`gitlab-project-token/${zone.id}`, () =>
+        serialized(name, async () => {
+          const vault = store.vault();
+          if (vault === 'disabled') return reply.code(409).send({ error: VAULT_DISABLED });
+          const entry = vault.meta(name);
+          if (!entry) return reply.code(409).send({ error: 'the vault holds no such token' });
+          const { value, undecryptable } = readProjectToken(vault, name);
+          if (!value)
+            return reply.code(409).send({
+              error: `the token can't be read to revoke it (${
+                undecryptable
+                  ? 'it does not decrypt with this vault key'
+                  : 'the stored value is not a project access token'
+              }): ${retireByHand(name)}`,
+            });
+          const fingerprint = fingerprintOf(value.token);
+          let outcome: RevokeOutcome;
+          try {
+            outcome = await revokeProjectToken(value.token, zone);
+          } catch (e) {
+            // Only a GitLabTokenError's status leaves: a seam's message could hold anything.
+            const status = e instanceof GitLabTokenError && e.status > 0 ? e.status : null;
+            const words = status === null ? 'no answer' : `HTTP ${status}`;
+            audit(req, 'secret.revoke', { name, fingerprint, result: `failed (${words})` });
+            return reply.code(502).send({
+              retired: false,
+              name,
+              status,
+              error: `GitLab did not revoke the token (${words}), so its entry stays in the vault: ${retireByHand(name)}`,
+            });
+          }
+          audit(req, 'secret.revoke', { name, fingerprint, result: outcome });
+          const done = store.deleteGitlabProjectToken(zone.id, role);
+          if (!done.ok) {
+            audit(req, 'secret.remove', { name, fingerprint, result: 'refused' });
+            return reply.code(409).send({
+              retired: false,
+              name,
+              gitlab: outcome,
+              removed: false,
+              error: `The token is dead on GitLab, but its entry is still in the vault: run jumpmaster ctl secrets remove ${name}`,
+              issues: done.issues,
+            });
+          }
+          audit(req, 'secret.remove', { name, fingerprint, result: 'removed' });
+          return {
+            retired: true,
+            name,
+            gitlab: outcome,
+            removed: done.deleted,
+            note: RETIRED_NOTE[outcome],
+            problems: store.problems(),
+          };
+        }),
+      );
     },
   );
 

@@ -2803,6 +2803,10 @@ describe("each GitLab zone's project access tokens on the Credentials tab (#1113
       '<code>jumpmaster ctl secrets remove gitlab-project-token/gl/reviewer</code>',
     );
     expect(row).toContain('revoke the token on GitLab');
+    // The one-step way first (#1132): revoke on GitLab, then remove.
+    expect(row).toContain(
+      '<code>jumpmaster ctl secrets retire gitlab-project-token/gl/reviewer</code>',
+    );
     expect(ptRowOf(markup, 'gl', 'author')).toContain('<td data-col="in-use">in use</td>');
     expect(markup.indexOf('data-gitlab-project-token="gl/author"')).toBeLessThan(
       markup.indexOf('data-gitlab-project-token="gl/reviewer"'),
@@ -2818,6 +2822,14 @@ describe("each GitLab zone's project access tokens on the Credentials tab (#1113
     const intro = markup.slice(at, markup.indexOf('</p>', at));
     expect(intro).toContain('serve the author only');
     expect(intro).toContain('<code>gitlab-pat/&lt;zone&gt;/reviewer</code>');
+    // A leftover reviewer entry: retire in one step, or remove and revoke by hand (#1132).
+    expect(intro).toContain(
+      '<code>jumpmaster ctl secrets retire gitlab-project-token/&lt;zone&gt;/reviewer</code>',
+    );
+    expect(intro).toContain(
+      '<code>jumpmaster ctl secrets remove gitlab-project-token/&lt;zone&gt;/reviewer</code>',
+    );
+    expect(intro).toContain('revoke the token on GitLab');
     expect(intro).not.toContain('the reviewer for two bots');
     expect(intro).not.toContain("the role's token in use");
   });
@@ -2852,6 +2864,10 @@ describe("each GitLab zone's project access tokens on the Credentials tab (#1113
       '<code>jumpmaster ctl secrets remove gitlab-project-token/solo/reviewer</code>',
     );
     expect(row).toContain('revoke the token on GitLab');
+    // The one-step way first (#1132): revoke on GitLab, then remove.
+    expect(row).toContain(
+      '<code>jumpmaster ctl secrets retire gitlab-project-token/solo/reviewer</code>',
+    );
     expect(ptRowOf(markup, 'gl', 'author')).toContain('<td data-col="set">not set</td>');
     expect(markup).not.toContain('data-gitlab-project-token="gl/reviewer"');
     expect(html).not.toContain(LEFTOVER);
