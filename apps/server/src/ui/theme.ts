@@ -191,8 +191,8 @@ const FLOOR = `
 .card table tr:first-child>th{background:var(--bg-weak-50)}
 @media (max-width:720px){.card table{display:block;overflow-x:auto}}
 .card{position:relative}
-.card.attention{box-shadow:var(--shadow-xs),inset 0 0 0 1px var(--warning-light)}
-.card.attention::before{content:"";position:absolute;z-index:1;left:0;top:0;bottom:0;width:4px;border-radius:16px 0 0 16px;background:var(--warning-base)}
+.card+.card{margin-top:1.5rem}
+.card.attention{box-shadow:var(--shadow-xs),inset 0 0 0 1px var(--warning-light),inset 4px 0 0 var(--warning-base)}
 .card.attention ul{list-style:none;padding:0;margin:.5rem 0 0}
 .card.attention li{padding:.5rem 0;border-top:1px solid var(--stroke-soft-200)}
 .slot{display:flex;flex-direction:column;gap:.375rem}
