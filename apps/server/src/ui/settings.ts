@@ -345,8 +345,8 @@ function gitlabPatsSection(store: ConfigStore): string {
 /**
  * One `gitlab-project-token/<zone>/<role>` entry's row (#1113): its name, zone, role, state,
  * fingerprint, set date, expiry and whether it is the role's token now. An unused reviewer entry
- * (#1124) reads `not used`, with the command that removes it and the advice to revoke the token on
- * GitLab. Never its value.
+ * (#1124) reads `not used`, with the command that retires it in one step (#1132), and the manual
+ * way: the command that removes it and the advice to revoke the token on GitLab. Never its value.
  */
 function gitlabProjectTokenRow(v: GitlabProjectTokenView): string {
   const zone = escapeHtml(v.zone);
@@ -361,7 +361,7 @@ function gitlabProjectTokenRow(v: GitlabProjectTokenView): string {
   const use = v.inUse
     ? 'in use'
     : v.unused
-      ? `nothing uses it: remove it with <code>jumpmaster ctl secrets remove ${escapeHtml(v.name)}</code> and revoke the token on GitLab`
+      ? `nothing uses it: <code>jumpmaster ctl secrets retire ${escapeHtml(v.name)}</code> revokes the token on GitLab, then removes the entry; or remove it with <code>jumpmaster ctl secrets remove ${escapeHtml(v.name)}</code> and revoke the token on GitLab by hand`
       : '-';
   return `<tr data-gitlab-project-token="${zone}/${role}"><td><code>${escapeHtml(v.name)}</code></td><td data-col="zone">${zone}</td><td data-col="role">${role}</td><td data-col="set">${escapeHtml(state)}</td><td data-col="fingerprint">${v.fingerprint ? `<code>${escapeHtml(v.fingerprint)}</code>` : '-'}</td><td data-col="set-at">${day(v.setAt)}</td><td data-col="expires">${day(v.expiresAt)}</td><td data-col="in-use">${use}</td></tr>`;
 }
@@ -393,7 +393,7 @@ function gitlabProjectTokensSection(store: ConfigStore): string {
     )
     .join('');
   return `
-<section id="gitlab-project-tokens"><h3>GitLab project access tokens</h3><p>The project access token the server mints for each GitLab project's author and rotates itself before it expires. Minting makes the author bot's token only; the reviewer bot uses its <code>gitlab-pat</code> token. Project tokens serve the author only: when one is set it is the author's token in use, ahead of the author's <code>gitlab-pat</code> token. A two-bot project's reviewer is always its bot-user token in <code>gitlab-pat/&lt;zone&gt;/reviewer</code>; a leftover <code>gitlab-project-token/&lt;zone&gt;/reviewer</code> entry is not used: remove it with <code>jumpmaster ctl secrets remove gitlab-project-token/&lt;zone&gt;/reviewer</code> and revoke the token on GitLab. <code>jumpmaster ctl secrets mint gitlab-project-token/&lt;zone&gt;</code> mints the author's token from a terminal.</p>${blocks}</section>`;
+<section id="gitlab-project-tokens"><h3>GitLab project access tokens</h3><p>The project access token the server mints for each GitLab project's author and rotates itself before it expires. Minting makes the author bot's token only; the reviewer bot uses its <code>gitlab-pat</code> token. Project tokens serve the author only: when one is set it is the author's token in use, ahead of the author's <code>gitlab-pat</code> token. A two-bot project's reviewer is always its bot-user token in <code>gitlab-pat/&lt;zone&gt;/reviewer</code>; a leftover <code>gitlab-project-token/&lt;zone&gt;/reviewer</code> entry is not used: <code>jumpmaster ctl secrets retire gitlab-project-token/&lt;zone&gt;/reviewer</code> revokes the token on GitLab, then removes the entry, in one step; or remove it with <code>jumpmaster ctl secrets remove gitlab-project-token/&lt;zone&gt;/reviewer</code> and revoke the token on GitLab by hand. <code>jumpmaster ctl secrets mint gitlab-project-token/&lt;zone&gt;</code> mints the author's token from a terminal.</p>${blocks}</section>`;
 }
 
 /**

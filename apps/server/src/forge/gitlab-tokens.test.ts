@@ -1,6 +1,7 @@
 import nock from 'nock';
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'vitest';
 import { scrub } from '../scrub.js';
+import { type FakeGitLab, fakeGitLab } from '../test/fake-gitlab.js';
 import {
   GitLabAuthError,
   GitLabNotFoundError,
@@ -10,6 +11,7 @@ import {
   mintProjectToken,
   needsRotation,
   resolveProjectId,
+  revokeSelf,
   rotateSelf,
 } from './gitlab-tokens.js';
 import { serverScrubSet } from './scrub-set.js';
@@ -411,5 +413,99 @@ describe('redirects', () => {
       expectClean(err);
       expect((err as Error).message).not.toContain(location);
     });
+  });
+});
+
+describe('revokeSelf (issue #1132)', () => {
+  const SELF = '/api/v4/personal_access_tokens/self';
+  let fakes: FakeGitLab[] = [];
+  afterEach(() => {
+    for (const f of fakes) f.stop();
+    fakes = [];
+  });
+  /** The fake GitLab, which knows MINTED as a reviewer project bot's token with `api`. */
+  const fake = (baseUrl = GITLAB) => {
+    const gl = fakeGitLab({ baseUrl, project: { id: 4242, path: 'group/project' } });
+    fakes.push(gl);
+    gl.addUser({ username: 'project_4242_bot_r', token: MINTED, scopes: ['api', 'self_rotate'] });
+    return gl;
+  };
+
+  test('a 204 revokes; a later call with the same token reads as already dead', async () => {
+    const gl = fake(`${SELF_MANAGED}/`);
+    expect(await revokeSelf(`${SELF_MANAGED}/`, MINTED)).toBe('revoked');
+    expect(serverScrubSet.values()).toContain(MINTED);
+    expect(gl.requests.map((r) => `${r.method} ${r.path} ${r.user}`)).toEqual([
+      `DELETE ${SELF} project_4242_bot_r`,
+    ]);
+    expect(gl.revokedTokens()).toBe(1);
+    expect(await revokeSelf(SELF_MANAGED, MINTED)).toBe('already dead');
+  });
+
+  test('a 401 reads as already dead', async () => {
+    fake();
+    expect(await revokeSelf(GITLAB, ROTATED)).toBe('already dead');
+  });
+
+  test('a 2xx with a non-JSON body counts as revoked; PRIVATE-TOKEN is sent, no redirect followed', async () => {
+    const inits: RequestInit[] = [];
+    const urls: string[] = [];
+    const f: typeof fetch = async (input, init) => {
+      urls.push(String(input));
+      inits.push(init ?? {});
+      return new Response('gone, not json', { status: 200 });
+    };
+    expect(await revokeSelf(GITLAB, MINTED, { fetch: f })).toBe('revoked');
+    expect(urls).toEqual([`${GITLAB}${SELF}`]);
+    expect(inits[0]?.method).toBe('DELETE');
+    expect((inits[0]?.headers as Record<string, string>)['PRIVATE-TOKEN']).toBe(MINTED);
+    expect(inits[0]?.redirect).toBe('manual');
+  });
+
+  test.each([403, 404, 500, 503])('a %i throws with its status, never the body', async (status) => {
+    const gl = fake();
+    gl.setSelfRevokeStatus(status);
+    const err = await caught(revokeSelf(GITLAB, MINTED));
+    expect(err).toBeInstanceOf(GitLabTokenError);
+    expect((err as GitLabTokenError).status).toBe(status);
+    expect((err as Error).message).toContain(`HTTP ${status}`);
+    expect((err as Error).message).not.toContain('Refused by the test');
+    expectClean(err);
+    expect(gl.revokedTokens()).toBe(0);
+  });
+
+  test('a redirect is not followed and throws with its status', async () => {
+    const gl = fake();
+    gl.setSelfRevokeStatus(302);
+    const elsewhere = nock(GITLAB).intercept('/elsewhere', 'DELETE').reply(204);
+    const err = await caught(revokeSelf(GITLAB, MINTED));
+    expect(err).toBeInstanceOf(GitLabTokenError);
+    expect((err as GitLabTokenError).status).toBe(302);
+    expect((err as Error).message).toMatch(/HTTP 302.*redirect/);
+    expect((err as Error).message).not.toContain('elsewhere');
+    expect(elsewhere.isDone()).toBe(false);
+    expectClean(err);
+  });
+
+  test('a network error from an injected fetch throws with no status and no token', async () => {
+    const f: typeof fetch = async () => {
+      throw new TypeError(`fetch failed for ${MINTED}`);
+    };
+    const err = await caught(revokeSelf(GITLAB, MINTED, { fetch: f }));
+    expect(err).toBeInstanceOf(GitLabTokenError);
+    expect((err as GitLabTokenError).status).toBe(0);
+    expect((err as Error).message).toMatch(/network error/);
+    expectClean(err);
+    expect(serverScrubSet.values()).toContain(MINTED);
+  });
+
+  test('the token is in the scrub set before the request is sent', async () => {
+    let seen = false;
+    const f: typeof fetch = async () => {
+      seen = serverScrubSet.values().includes(MINTED);
+      return new Response(null, { status: 204 });
+    };
+    expect(await revokeSelf(GITLAB, MINTED, { fetch: f })).toBe('revoked');
+    expect(seen).toBe(true);
   });
 });
