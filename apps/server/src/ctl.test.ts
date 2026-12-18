@@ -1035,6 +1035,41 @@ describe('ctl secrets (Task 4)', () => {
       expect(SECRETS_USAGE).toContain(form);
   });
 
+  test('secrets retire gitlab-project-token/<zone>/reviewer reaches the retire route; any other name is refused (issue #1132)', async () => {
+    const retired = await run(
+      ['secrets', 'retire', 'gitlab-project-token/web/reviewer'],
+      '',
+      fakeFetch(200, { retired: true, gitlab: 'revoked', removed: true }),
+    );
+    expect(retired.code).toBe(0);
+    expect(retired.calls).toHaveLength(1);
+    expect(retired.calls[0]).toMatchObject({
+      url: 'http://127.0.0.1:7420/api/control/secrets/gitlab-project-token/web/reviewer/retire',
+      init: { method: 'POST' },
+    });
+    expect(ctlRequest(['secrets', 'retire', 'gitlab-project-token/a b?/reviewer'])).toEqual({
+      path: '/api/control/secrets/gitlab-project-token/a%20b%3F/reviewer/retire',
+      method: 'POST',
+      body: {},
+    });
+    for (const name of [
+      'gitlab-project-token/web/author',
+      'gitlab-project-token/web',
+      'gitlab-project-token/web/reviewer/x',
+      'gitlab-pat/web/reviewer',
+      'gitlab-pat/web/author',
+      'github-app/octo/reviewer',
+      'JM_GITHUB_TOKEN',
+    ]) {
+      expect([name, ctlRequest(['secrets', 'retire', name])]).toEqual([name, null]);
+      const r = await run(['secrets', 'retire', name]);
+      expect([name, r.code, r.calls.length]).toEqual([name, 2, 0]);
+      expect(r.err.join('\n')).toContain('ctl secrets retire gitlab-project-token/<zone>/reviewer');
+    }
+    expect(ctlRequest(['secrets', 'retire', 'gitlab-project-token/web/reviewer', 'x'])).toBeNull();
+    expect(SECRETS_USAGE).toContain('ctl secrets retire gitlab-project-token/<zone>/reviewer');
+  });
+
   test('secrets set, test and remove gitlab-pat/<zone>/read reach the read deploy token routes (issue #866)', async () => {
     const VALUE = ['gitlab+deploy-token-7:gldt', 'C'.repeat(20)].join('-');
     const fromStdin = await run(['secrets', 'set', 'gitlab-pat/web/read'], `${VALUE}\n`);

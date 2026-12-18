@@ -2,7 +2,8 @@
 // §13 item 12). With one short-lived bootstrap personal access token (`api` scope, from a
 // Maintainer or Owner) the server's mint flow mints a zone's author project access token only,
 // carrying `self_rotate`, which later rotates itself before it expires. This client still accepts
-// the reviewer role (`ROLE_DEFAULTS`, `mintProjectToken`), which that flow does not use.
+// the reviewer role (`ROLE_DEFAULTS`, `mintProjectToken`), which that flow does not use. A leftover
+// reviewer token is retired by revoking it with itself (`revokeSelf`, issue #1132).
 //
 // Standalone and unwired: no vault entry is read, nothing is stored. Every token passed in or
 // received is added to the server scrub set before a function returns or throws, and no error
@@ -288,6 +289,48 @@ export async function rotateSelf(
   if (typeof j.id !== 'number' || !Number.isInteger(j.id))
     throw new GitLabTokenError(`${what} failed: response has no token id`);
   return { token: j.token, expiresAt: j.expires_at, id: j.id };
+}
+
+/** What a self-revoke found: GitLab revoked the token, or reported it already dead (401). */
+export type RevokeOutcome = 'revoked' | 'already dead';
+
+/**
+ * Revokes a token with itself, `DELETE /personal_access_tokens/self` (issue #1132): the route a
+ * Developer-level project bot can use on its own token, where `DELETE /projects/:id/access_tokens/:id`
+ * needs Maintainer. A 2xx, whatever its body (GitLab answers 204), is `revoked`; a 401 is
+ * `already dead`. A 403, a 404, a redirect (never followed) or any other status throws a
+ * `GitLabTokenError` with that status; a network or TLS error throws one with no status. No error
+ * holds the token or GitLab's body.
+ */
+export async function revokeSelf(
+  baseUrl: string,
+  token: string,
+  opts: Pick<GitLabCallOptions, 'fetch'> = {},
+): Promise<RevokeOutcome> {
+  scrubAdd(token);
+  const what = 'revoking the token';
+  const f = opts.fetch ?? fetch;
+  let res: Response;
+  try {
+    res = await f(`${apiBase(baseUrl)}/personal_access_tokens/self`, {
+      method: 'DELETE',
+      headers: { 'PRIVATE-TOKEN': token, accept: 'application/json' },
+      // As in call(): the token goes only to the base URL's host.
+      redirect: 'manual',
+    });
+  } catch {
+    throw new GitLabTokenError(`${what} failed: network error`);
+  }
+  // The body is drained and never read: it may be empty, not JSON, or GitLab's own words.
+  await res.body?.cancel().catch(() => undefined);
+  if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400))
+    throw new GitLabTokenError(
+      `${what} failed: HTTP ${res.status} (redirect not followed)`,
+      res.status,
+    );
+  if (res.status >= 200 && res.status < 300) return 'revoked';
+  if (res.status === 401) return 'already dead';
+  throw new GitLabTokenError(`${what} failed: HTTP ${res.status}`, res.status);
 }
 
 /** True when strictly fewer than 7 days remain before `expiresAt`, or it has passed. */
