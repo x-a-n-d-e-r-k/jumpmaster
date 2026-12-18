@@ -8,6 +8,7 @@ import {
   dismissZoneBriefings,
   effectText,
   getBriefing,
+  hasPendingRuling,
   listBriefings,
   listRulings,
   raiseBriefing,
@@ -1177,5 +1178,47 @@ describe('retry_triage: Try again on a failed triage request (#1087)', () => {
     await expect(
       applyEffect(w.db, deps(w), 'main', 'triage:#179', 'retry_triage', t0, { rulingId: 1 }),
     ).rejects.toThrow(/only through a ruling/);
+  });
+});
+
+describe('hasPendingRuling (#1138)', () => {
+  const promoteBriefing = (zoneId: string, subject: string) => ({
+    zoneId,
+    kind: 'refute_exhausted' as const,
+    subject,
+    decision: 'Promote it, or reject it?',
+    why: 'Out of reviews.',
+    options: [
+      { id: 'promote', label: 'Promote', effect: 'promote_issue' as const },
+      { id: 'reject', label: 'Reject', effect: 'reject_issue' as const },
+    ],
+    source: 'server' as const,
+  });
+
+  function ruled(): { w: ZoneWorld; rulingId: number } {
+    const w = zoneWorld({ crew: crewOn });
+    const id = raiseBriefing(w.db, promoteBriefing('main', 'issue:1'), t0);
+    const r = ruleBriefing(w.db, id, 'promote', '', plus(t0, MIN));
+    if (!r.ok) throw new Error('not ruled');
+    return { w, rulingId: r.rulingId };
+  }
+
+  test('a recorded ruling is pending on its subject in its zone only', () => {
+    const { w } = ruled();
+    expect(hasPendingRuling(w.db, 'main', 'issue:1')).toBe(true);
+    expect(hasPendingRuling(w.db, 'main', 'issue:2')).toBe(false);
+    expect(hasPendingRuling(w.db, 'other', 'issue:1')).toBe(false);
+  });
+
+  test('an applied ruling is not pending', () => {
+    const { w, rulingId } = ruled();
+    w.db.prepare('UPDATE rulings SET applied_at = ? WHERE id = ?').run(t0.toISOString(), rulingId);
+    expect(hasPendingRuling(w.db, 'main', 'issue:1')).toBe(false);
+  });
+
+  test('a ruling with an apply_error is not pending', () => {
+    const { w, rulingId } = ruled();
+    w.db.prepare(`UPDATE rulings SET apply_error = 'boom' WHERE id = ?`).run(rulingId);
+    expect(hasPendingRuling(w.db, 'main', 'issue:1')).toBe(false);
   });
 });
