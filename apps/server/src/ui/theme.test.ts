@@ -69,3 +69,30 @@ describe('STYLE cards (#1135)', () => {
     expect(declarations(spacing[0]?.body ?? '').get('margin-top')).toBe('1.5rem');
   });
 });
+
+describe('STYLE Pipeline on Home (#1139)', () => {
+  test('a top-level #pipeline rule leaves 1.5rem below it', () => {
+    const pipeline = rules(STYLE).filter((r) => r.selector === '#pipeline');
+    expect(pipeline).toHaveLength(1);
+    expect(declarations(pipeline[0]?.body ?? '').get('margin')).toBe('0 0 1.5rem');
+  });
+
+  test('on a phone the tiles are three per row, in the 720px @media block only', () => {
+    expect(rules(STYLE).filter((r) => r.selector === '#pipeline .totals')).toEqual([]);
+    const phone = [...STYLE.matchAll(/@media \(max-width:720px\)\{/g)].flatMap((m) => {
+      const open = (m.index ?? 0) + m[0].length;
+      let depth = 1;
+      let j = open;
+      while (j < STYLE.length && depth > 0) {
+        if (STYLE[j] === '{') depth++;
+        else if (STYLE[j] === '}') depth--;
+        j++;
+      }
+      return rules(STYLE.slice(open, j - 1)).filter((r) => r.selector === '#pipeline .totals');
+    });
+    expect(phone).toHaveLength(1);
+    expect(declarations(phone[0]?.body ?? '').get('grid-template-columns')).toBe(
+      'repeat(3,minmax(0,1fr))',
+    );
+  });
+});

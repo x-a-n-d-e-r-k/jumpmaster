@@ -120,6 +120,17 @@ const drop: Drop = {
   finishedAt: '2026-01-01T00:01:05.000Z',
 };
 
+/** Home's Capacity section, from its id to its close; a slice that comes out empty fails the test. */
+function capacityOf(html: string): string {
+  const at = html.indexOf('id="capacity"');
+  const end = html.indexOf('</section>', at);
+  expect(at, 'no Capacity section').toBeGreaterThan(-1);
+  expect(end, 'Capacity section not closed').toBeGreaterThan(at);
+  const capacity = html.slice(at, end);
+  expect(capacity.trim()).not.toBe('');
+  return capacity;
+}
+
 describe('renderHome', () => {
   test('with a Needs you row, Needs you and Projects are adjacent .card sections (#1135)', () => {
     const html = renderHome({
@@ -169,7 +180,7 @@ describe('renderHome', () => {
         },
       ],
     });
-    const capacity = html.slice(html.indexOf('id="capacity"'), html.indexOf('id="pipeline"'));
+    const capacity = capacityOf(html);
     // Each stick names a project it cannot run and what it lacks.
     expect(capacity).toContain(
       'old&lt;stick&gt;: 2 of 3 troopers busy <small class="cannot-run">cannot run locked: lacks egress-v1</small></li>',
@@ -587,7 +598,7 @@ describe('renderHome loop state', () => {
       now: new Date('2026-01-01T00:00:00.000Z'),
       usage: { gate: 'closed', state: usageState, plan: 'pro', windows: [] },
     });
-    const capacity = html.slice(html.indexOf('id="capacity"'), html.indexOf('id="pipeline"'));
+    const capacity = capacityOf(html);
     expect(capacity).toContain('<h2>Capacity</h2>');
     expect(capacity).toContain('Dispatch paused until');
     expect(capacity).toContain('datetime="2026-01-01T05:00:00.000Z"');
@@ -608,7 +619,7 @@ describe('renderHome loop state', () => {
         now: new Date('2026-01-01T00:00:00.000Z'),
         usage: { gate: 'closed', state, plan: 'pro', windows: [] },
       });
-      return html.slice(html.indexOf('id="capacity"'), html.indexOf('id="pipeline"'));
+      return capacityOf(html);
     };
     const later = '2026-01-01T07:00:00.000Z';
     // The probe time is later than the pause: it is the one shown.
@@ -727,7 +738,7 @@ describe('renderHome loop state', () => {
           ...(warning !== undefined ? { warning } : {}),
         },
       });
-      return html.slice(html.indexOf('id="capacity"'), html.indexOf('id="pipeline"'));
+      return capacityOf(html);
     };
     const line = (c: string) => /<p class="usage-warning">(.*?)<\/p>/.exec(c)?.[1] ?? null;
     const w = (window: string | null, resetsAt: string | null = reset) => ({

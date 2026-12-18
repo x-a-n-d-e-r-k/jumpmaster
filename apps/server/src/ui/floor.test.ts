@@ -882,13 +882,40 @@ describe('Home (#625)', () => {
     expect(html).not.toContain('<form id="kill">');
     expect(html.slice(html.indexOf('<main'))).not.toContain('id="kill-open"');
     expect(html.slice(0, html.indexOf('<main'))).toContain('id="kill-open"');
-    // Top to bottom: Needs you, Projects, Capacity, Pipeline.
-    const order = ['id="waiting-on-you"', 'id="projects"', 'id="capacity"', 'id="pipeline"'].map(
-      (x) => html.indexOf(x),
-    );
+    // Top to bottom: the heading, Pipeline, the status banner, Needs you, Projects, Capacity.
+    const order = [
+      '<h2 class="page-h">Home</h2>',
+      'id="pipeline"',
+      'class="floor-head"',
+      'id="waiting-on-you"',
+      'id="projects"',
+      'id="capacity"',
+    ].map((x) => html.indexOf(x));
     expect(order.every((x) => x > -1)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
+    expect(html.match(/id="pipeline"/g)).toHaveLength(1);
     expect(html).toContain('<title>Jumpmaster: Home</title>');
+  });
+
+  test('Pipeline comes directly after the heading, before the setup, starter and token warnings', () => {
+    const html = renderHome(
+      home({
+        zones: [{ ...zone('A'), identity: 'starter' }],
+        setup: { active: true, addProject: false },
+        claudeTokenDays: 400,
+      }),
+    );
+    const heading = '<h2 class="page-h">Home</h2>';
+    const at = html.indexOf(heading) + heading.length;
+    expect(html.slice(at).startsWith('<section id="pipeline" class="card">')).toBe(true);
+    const end = html.indexOf('</section>', at);
+    const warnings = ['class="warn token-age"', 'class="warn setup-frame"', 'Starter mode in'].map(
+      (x) => html.indexOf(x),
+    );
+    for (const w of warnings) expect(w).toBeGreaterThan(end);
+    expect(html.indexOf('class="floor-head"')).toBeGreaterThan(end);
+    expect(html.indexOf('class="floor-head"')).toBeLessThan(Math.min(...warnings));
+    expect(html.indexOf('id="waiting-on-you"')).toBeGreaterThan(Math.max(...warnings));
   });
 
   test('no zones: "No project yet", and the Add a project link', () => {
