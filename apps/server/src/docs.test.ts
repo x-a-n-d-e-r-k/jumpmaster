@@ -472,6 +472,18 @@ describe("runbooks: a GitLab zone's project access tokens (issue #1119)", () => 
     expect(text).toContain('DELETE /api/control/secrets/gitlab-project-token/<zone>/reviewer');
   });
 
+  test("operate.md's Self-rotation names forge.author alone and minting the author token again (#1129)", () => {
+    const text = sectionOf(operate, '### GitLab project access tokens');
+    const start = text.indexOf('**Self-rotation.**');
+    const end = text.indexOf('**Removal.**');
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const rotation = text.slice(start, end).replace(/\s+/g, ' ');
+    expect(rotation).toContain('`forge.author`');
+    expect(rotation).not.toContain('forge.reviewer');
+    expect(rotation).toMatch(/mint the zone's author token again/);
+  });
+
   test("install.md's forge.author names the project-token entry and its fixes; forge.reviewer its gitlab-pat", () => {
     const author = sectionOf(install, '### `forge.author`').replace(/\s+/g, ' ');
     expect(author).toContain('gitlab-project-token/<zone>/author');

@@ -566,7 +566,7 @@ async function jmSetGitlabRead(c, state, status) {
 }
 function jmTestGitlabPat(c, state, status) { return jmGitlabPat('test', c, state, status); }
 function jmRemoveGitlabPat(c, state, status) { return jmGitlabPat('remove', c, state, status); }
-// Mint a GitLab zone's project access tokens (#1113): sudo first, the bootstrap token in the POST
+// Mint a GitLab zone's author project access token (#1113, author only since #1123): sudo first, the bootstrap token in the POST
 // body only, the field cleared once the request is made, whatever comes back or if it throws. The
 // status is built from the stored entries' names and the failure's words only, nothing else.
 async function jmMintGitlab(c, state, status) {

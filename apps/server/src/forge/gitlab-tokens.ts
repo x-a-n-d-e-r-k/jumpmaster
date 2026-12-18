@@ -1,7 +1,8 @@
 // GitLab project access tokens (spec docs/superpowers/specs/2026-11-13-github-app-auth.md, §9 and
 // §13 item 12). With one short-lived bootstrap personal access token (`api` scope, from a
-// Maintainer or Owner) the server mints a zone's author and reviewer project access tokens, each
-// carrying `self_rotate`, and each later rotates itself before it expires.
+// Maintainer or Owner) the server's mint flow mints a zone's author project access token only,
+// carrying `self_rotate`, which later rotates itself before it expires. This client still accepts
+// the reviewer role (`ROLE_DEFAULTS`, `mintProjectToken`), which that flow does not use.
 //
 // Standalone and unwired: no vault entry is read, nothing is stored. Every token passed in or
 // received is added to the server scrub set before a function returns or throws, and no error
