@@ -357,8 +357,36 @@ describe('DELETE /api/control/secrets/gitlab-project-token/:zone/:role (issue #1
       expect.objectContaining({ credential: 'gitlab-pat/gl/reviewer', kind: 'missing' }),
     ]);
     expect(w.vault.snapshot('gitlab-project-token/gl/reviewer')).toEqual(before);
-    expect(w.store.resolvedGitlabPats().get('gl')?.reviewer).toBe(PT_REVIEWER);
+    // A leftover reviewer project token never covers the reviewer (issue #1123).
+    expect(w.store.resolvedGitlabPats().get('gl')?.reviewer).toBeUndefined();
     expect(listAudit(w.db).filter((a) => a.action === 'secret.remove')).toEqual([]);
+    expectNoSecrets(w, [r.body]);
+  });
+
+  test("a leftover two-bot reviewer entry is removed when the reviewer's gitlab-pat is set (issue #1123)", async () => {
+    const w = world();
+    putPat(w, 'gl', 'author', PAT_AUTHOR);
+    putPat(w, 'gl', 'reviewer', PAT_REVIEWER);
+    putProjectToken(w, 'gl', 'reviewer', valueOf(PT_REVIEWER, w.reviewerBot.id));
+    expect(w.store.resolvedGitlabPats().get('gl')?.reviewer).toBe(PAT_REVIEWER);
+    const r = await remove('gl', 'reviewer');
+    expect(r.statusCode).toBe(200);
+    expect(r.json()).toMatchObject({
+      removed: true,
+      name: 'gitlab-project-token/gl/reviewer',
+      revoked: false,
+    });
+    expect(w.vault.meta('gitlab-project-token/gl/reviewer')).toBeUndefined();
+    expect(w.store.resolvedGitlabPats().get('gl')).toEqual({
+      author: PAT_AUTHOR,
+      reviewer: PAT_REVIEWER,
+    });
+    expect(listAudit(w.db).find((a) => a.action === 'secret.remove')?.detail).toEqual({
+      name: 'gitlab-project-token/gl/reviewer',
+      fingerprint: fingerprintOf(PT_REVIEWER),
+      result: 'removed',
+    });
+    expect(w.fake.requests).toHaveLength(0);
     expectNoSecrets(w, [r.body]);
   });
 

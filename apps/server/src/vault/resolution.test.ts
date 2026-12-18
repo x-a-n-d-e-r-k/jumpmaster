@@ -540,7 +540,7 @@ describe('resolveGitlabPatEntries (§9, issue #719)', () => {
       expect(gitlabPatValueOf(pats, 'reviewer')).toBe(REVIEWER);
     });
 
-    test('a project token resolves with no gitlab-pat; an expired one still resolves', () => {
+    test('an author project token resolves with no gitlab-pat; an expired one still resolves', () => {
       const { vault } = setup();
       putToken(
         vault,
@@ -552,7 +552,9 @@ describe('resolveGitlabPatEntries (§9, issue #719)', () => {
       const r = resolveGitlabPatEntries([gitlab('web')], { vault, scrubSet: new ScrubSet() });
       const pats = r.get('web') ?? {};
       expect(pats.author).toBe(PT_AUTHOR);
-      expect(pats.reviewer).toBe(PT_REVIEWER);
+      // The reviewer never resolves from a project token (issue #1123).
+      expect(pats.reviewer).toBeUndefined();
+      expect(pats.credentials?.reviewer).toBeUndefined();
       expect(pats.credentials?.author).toEqual({
         kind: 'gitlab-project-token',
         tokenId: 7,
@@ -568,7 +570,8 @@ describe('resolveGitlabPatEntries (§9, issue #719)', () => {
       putParsed(vault, 'web', 'reviewer', PT_REVIEWER, 8);
       const r = resolveGitlabPatEntries([gitlab('web')], { vault, scrubSet: new ScrubSet() });
       expect(r.get('web')?.author).toBe(AUTHOR);
-      expect(r.get('web')?.credentials?.author).toEqual({ kind: 'gitlab-pat', gitlabPat: AUTHOR });
+      // No project token won a role (a reviewer one never does), so no credentials field.
+      expect([...r]).toEqual([['web', { author: AUTHOR, reviewer: REVIEWER }]]);
     });
 
     test('an unparseable project token falls back to the gitlab-pat, and its raw value is pinned', () => {
@@ -665,6 +668,79 @@ describe('resolveGitlabPatEntries (§9, issue #719)', () => {
         reviewer: REVIEWER,
       });
     });
+
+    describe('a leftover reviewer project token (issue #1123)', () => {
+      test('a two-bot zone with both reviewer entries resolves the reviewer to its gitlab-pat', () => {
+        const { vault } = setup();
+        putBoth(vault, 'web');
+        putParsed(vault, 'web', 'reviewer', PT_REVIEWER, 8);
+        const r = resolveGitlabPatEntries([gitlab('web', 'two-bot')], {
+          vault,
+          scrubSet: new ScrubSet(),
+        });
+        const pats = r.get('web') ?? {};
+        expect(pats.reviewer).toBe(REVIEWER);
+        expect(pats.credentials?.reviewer?.kind ?? 'gitlab-pat').toBe('gitlab-pat');
+        expect(gitlabPatValueOf(pats, 'reviewer')).toBe(REVIEWER);
+      });
+
+      test('with an author project token too, the reviewer credential is a gitlab-pat', () => {
+        const { vault } = setup();
+        putBoth(vault, 'web');
+        putParsed(vault, 'web', 'author', PT_AUTHOR, 7);
+        putParsed(vault, 'web', 'reviewer', PT_REVIEWER, 8);
+        const pats =
+          resolveGitlabPatEntries([gitlab('web')], { vault, scrubSet: new ScrubSet() }).get(
+            'web',
+          ) ?? {};
+        expect(pats.author).toBe(PT_AUTHOR);
+        expect(pats.credentials?.author?.kind).toBe('gitlab-project-token');
+        expect(pats.reviewer).toBe(REVIEWER);
+        expect(pats.credentials?.reviewer).toEqual({ kind: 'gitlab-pat', gitlabPat: REVIEWER });
+      });
+
+      test('with only the reviewer project token, the reviewer and credentials are absent', () => {
+        const { vault } = setup();
+        vault.put(gitlabPatEntryName('web', 'author'), AUTHOR, { now: t0 });
+        putParsed(vault, 'web', 'reviewer', PT_REVIEWER, 8);
+        const r = resolveGitlabPatEntries([gitlab('web')], { vault, scrubSet: new ScrubSet() });
+        expect([...r]).toEqual([['web', { author: AUTHOR }]]);
+        // Exactly as a zone with no project tokens.
+        const { vault: plain } = setup();
+        plain.put(gitlabPatEntryName('web', 'author'), AUTHOR, { now: t0 });
+        expect(
+          resolveGitlabPatEntries([gitlab('web')], { vault: plain, scrubSet: new ScrubSet() }),
+        ).toEqual(r);
+      });
+
+      test("the leftover entry's raw value and its secret forms stay pinned", () => {
+        const { vault } = setup();
+        putParsed(vault, 'web', 'reviewer', PT_REVIEWER, 8);
+        const raw = formatGitlabProjectTokenValue(info(PT_REVIEWER, 8));
+        const set = new ScrubSet(2, () => {});
+        resolveGitlabPatEntries([gitlab('web')], { vault, scrubSet: set });
+        for (let i = 0; i < 5; i += 1) set.add(`minted-token-value-${i}-0000000000`);
+        const basic = gitlabBasicAuth(PT_REVIEWER);
+        expect(set.values()).toEqual(expect.arrayContaining([raw, PT_REVIEWER, basic]));
+        expect(scrub(`r ${raw} t ${PT_REVIEWER} b ${basic}`, undefined, [], set)).toBe(
+          'r [redacted] t [redacted] b [redacted]',
+        );
+      });
+
+      test('the author project token still wins over its gitlab-pat', () => {
+        const { vault } = setup();
+        putBoth(vault, 'web');
+        putParsed(vault, 'web', 'author', PT_AUTHOR, 7);
+        putParsed(vault, 'web', 'reviewer', PT_REVIEWER, 8);
+        const pats =
+          resolveGitlabPatEntries([gitlab('web')], { vault, scrubSet: new ScrubSet() }).get(
+            'web',
+          ) ?? {};
+        expect(pats.author).toBe(PT_AUTHOR);
+        expect(gitlabPatValueOf(pats, 'author')).toBe(AUTHOR);
+      });
+    });
+
     describe('withoutGitlabProjectToken (issue #1109)', () => {
       const resolve = (vault: Vault, identity?: 'starter') =>
         resolveGitlabPatEntries([gitlab('web', identity)], {
@@ -672,7 +748,7 @@ describe('resolveGitlabPatEntries (§9, issue #719)', () => {
           scrubSet: new ScrubSet(),
         }).get('web') ?? {};
 
-      test('a role with its own gitlab-pat value falls back to it as a gitlab-pat credential', () => {
+      test('a role with its own gitlab-pat value falls back to it', () => {
         const { vault } = setup();
         putBoth(vault, 'web');
         putParsed(vault, 'web', 'author', PT_AUTHOR, 7);
@@ -680,9 +756,10 @@ describe('resolveGitlabPatEntries (§9, issue #719)', () => {
         const pats = resolve(vault);
         const without = withoutGitlabProjectToken(pats, 'author');
         expect(without.author).toBe(AUTHOR);
-        expect(without.reviewer).toBe(PT_REVIEWER);
-        expect(without.credentials?.author).toEqual({ kind: 'gitlab-pat', gitlabPat: AUTHOR });
-        expect(without.credentials?.reviewer).toEqual(pats.credentials?.reviewer);
+        expect(without.reviewer).toBe(REVIEWER);
+        // A leftover reviewer project token was never in use; with the author's gone, no project
+        // token is, so the credentials field is dropped.
+        expect(without.credentials).toBeUndefined();
         expect(gitlabPatValueOf(without, 'author')).toBe(AUTHOR);
         // The input is left as it was.
         expect(pats.author).toBe(PT_AUTHOR);
@@ -695,7 +772,7 @@ describe('resolveGitlabPatEntries (§9, issue #719)', () => {
         const without = withoutGitlabProjectToken(resolve(vault), 'author');
         expect(without.author).toBeUndefined();
         expect(without.credentials?.author).toBeUndefined();
-        expect(without.reviewer).toBe(PT_REVIEWER);
+        expect(without.reviewer).toBeUndefined();
       });
 
       test('a zone left with no project token reads as it did before them, with no credentials field', () => {

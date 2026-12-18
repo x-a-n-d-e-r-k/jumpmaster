@@ -50,11 +50,13 @@ import {
   readAppEntry,
   serializeAppEntry,
 } from '../vault/github-app-entries.js';
+import { formatGitlabProjectTokenValue } from '../vault/gitlab-project-token-entries.js';
 import { credentialProblems } from '../vault/problems.js';
 import {
   type GitlabRoleCredential,
   type ResolvedApps,
   resolveAppEntries,
+  resolveGitlabPatEntries,
 } from '../vault/resolution.js';
 import { openVault } from '../vault/vault.js';
 import {
@@ -4762,6 +4764,11 @@ describe('forge.author and forge.reviewer on a GitLab zone (issue #778)', () => 
       kinds?: Partial<
         Record<'author' | 'reviewer', 'gitlab-pat' | 'gitlab-project-token' | 'plain'>
       >;
+      /**
+       * Vault entries, by name: the zone's GitLab tokens are resolved from them as the store does,
+       * and its credential problems judged on that resolution.
+       */
+      vault?: Record<string, string>;
     } = {},
   ) {
     const w = world({
@@ -4795,6 +4802,31 @@ describe('forge.author and forge.reviewer on a GitLab zone (issue #778)', () => 
       w.deps.resolvedGitlabPats = () =>
         new Map([[w.zone.id, { ...token, ...(anyCred ? { credentials } : {}) }]]);
     }
+    if (o.vault) {
+      const keyFile = join(mkdtempSync(join(tmpdir(), 'jm-key-')), 'vault_key');
+      writeFileSync(keyFile, randomBytes(32).toString('base64url'), { mode: 0o600 });
+      const v = openVault(keyFile, openDb(tmpDbFile()));
+      if (v === 'disabled') throw new Error('no vault');
+      for (const [name, value] of Object.entries(o.vault)) v.put(name, value, { now: NOW });
+      const resolved = resolveGitlabPatEntries([w.zone], { vault: v, scrubSet: new ScrubSet() });
+      w.deps.resolvedGitlabPats = () => resolved;
+      w.deps.credentials = {
+        problems: credentialProblems(
+          w.zone,
+          // A Claude token and no GitHub token: a GitLab zone needs none.
+          {
+            claudeToken: { value: 'sk-ant-oat01-x', source: 'vault', fingerprint: 'fp' },
+            githubAuthorToken: { source: 'missing' },
+            githubReviewerToken: { source: 'missing' },
+            githubReadToken: { source: 'missing' },
+          } as Resolved,
+          new Map(),
+          resolved,
+        ),
+        shadowed: [],
+        vaultKey: { status: 'empty' as const },
+      };
+    }
     const gl = fakeGitLab({ baseUrl: GL, project: { id: 7, path: PATH, visibility: 'private' } });
     fakes.push(gl);
     if (!o.authorUnknown)
@@ -4827,7 +4859,9 @@ describe('forge.author and forge.reviewer on a GitLab zone (issue #778)', () => 
     const author = one(checks, 'forge.author');
     const reviewer = one(checks, 'forge.reviewer');
     seen.push(author, reviewer);
-    return { author, reviewer, zone: w.zone.id };
+    // The credential checks run over every zone, outside zoneChecks.
+    const all = o.vault ? await w.run() : checks;
+    return { author, reviewer, zone: w.zone.id, checks: all };
   }
 
   test('passes a Developer author and reviewer whose tokens have the api scope', async () => {
@@ -5189,6 +5223,80 @@ describe('forge.author and forge.reviewer on a GitLab zone (issue #778)', () => 
       expect(author.fix).toContain(`gitlab-pat/${zone}/author`);
       expect(author.fix).not.toContain('mint');
       expect(reviewer.fix).toContain(mint(zone));
+    });
+  });
+
+  describe('a leftover reviewer project token (issue #1123)', () => {
+    const mint = (zone: string) => `jumpmaster ctl secrets mint gitlab-project-token/${zone}`;
+    const leftover = (zone: string) => ({
+      [`gitlab-project-token/${zone}/reviewer`]: formatGitlabProjectTokenValue({
+        token: R_TOKEN,
+        id: TOKEN_ID,
+        projectId: PROJECT_ID,
+        botUserId: 901,
+        expiresAt: '2027-01-30',
+      }),
+    });
+
+    test('forge.reviewer names gitlab-pat/<zone>/reviewer in its fixes, never the mint command', async () => {
+      const zone = 'main';
+      for (const reviewer of [{ scopes: ['api', 'sudo'] }, { scopes: ['read_api'] }]) {
+        const r = await run({
+          reviewer,
+          vault: {
+            [`gitlab-pat/${zone}/author`]: A_TOKEN,
+            [`gitlab-pat/${zone}/reviewer`]: R_TOKEN,
+            ...leftover(zone),
+          },
+        });
+        expect(r.zone).toBe(zone);
+        expect(r.reviewer.status).toBe('fail');
+        expect(r.reviewer.fix).toContain(`gitlab-pat/${zone}/reviewer`);
+        expect(`${r.reviewer.summary}\n${r.reviewer.fix}`).not.toContain(mint(zone));
+        expect(`${r.reviewer.summary}\n${r.reviewer.fix}`).not.toContain('gitlab-project-token');
+        expect(one(r.checks, 'credential.missing').status).toBe('pass');
+      }
+      // A member-level fix speaks of the bot user, never of minting again.
+      const maint = await run({
+        reviewer: { accessLevel: ACCESS.maintainer },
+        vault: {
+          [`gitlab-pat/${zone}/author`]: A_TOKEN,
+          [`gitlab-pat/${zone}/reviewer`]: R_TOKEN,
+          ...leftover(zone),
+        },
+      });
+      expect(maint.reviewer.status).toBe('fail');
+      expect(maint.reviewer.fix).toContain('jm-reviewer');
+      expect(`${maint.reviewer.summary}\n${maint.reviewer.fix}`).not.toContain(mint(zone));
+      expect(maint.reviewer.fix).not.toContain('project path');
+    });
+
+    test('a passing reviewer is not worded as a project token', async () => {
+      const zone = 'main';
+      const { reviewer } = await run({
+        vault: {
+          [`gitlab-pat/${zone}/author`]: A_TOKEN,
+          [`gitlab-pat/${zone}/reviewer`]: R_TOKEN,
+          ...leftover(zone),
+        },
+      });
+      expect(reviewer.status).toBe('pass');
+      expect(reviewer.summary).not.toContain('rotates itself');
+      expect(reviewer.summary).not.toContain('gitlab-project-token');
+    });
+
+    test('with no gitlab-pat/<zone>/reviewer, the reviewer is reported missing', async () => {
+      const zone = 'main';
+      const { checks, reviewer } = await run({
+        vault: { [`gitlab-pat/${zone}/author`]: A_TOKEN, ...leftover(zone) },
+      });
+      const missing = one(checks, 'credential.missing');
+      seen.push(missing);
+      expect(missing).toMatchObject({
+        status: 'fail',
+        credentials: [`gitlab-pat/${zone}/reviewer`],
+      });
+      expect(`${reviewer.summary}\n${reviewer.fix ?? ''}`).not.toContain(mint(zone));
     });
   });
 
