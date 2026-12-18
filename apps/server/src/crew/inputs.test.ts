@@ -39,6 +39,7 @@ import { PROTECTED_PATH_FIX } from './results.js';
 import { enqueueCrew } from './schedule.js';
 import {
   insertArbitration,
+  insertCrewIssue,
   recordTriageRequest,
   setCrewIssue,
   setTriageRequest,
@@ -1359,5 +1360,193 @@ describe('diagnose input: recent parks in this zone (#1089)', () => {
     const item = w.item(1, 'ready');
     setWorkItemState(w.db, item, 'parked', 'gate test failed', t0);
     expect(section(diagnoseInput(w.db, w.zone, item, DROP, [], t0))).toBe('\nNone.\n');
+  });
+});
+
+describe('issues the current objective names in the crew-lead input (#1121)', () => {
+  const DAY = 24 * 3600_000;
+  const NOW = plus(t0, 40 * DAY);
+  const begin = `<<<jm-data:${DROP}:begin named-issues>>>`;
+  const end = `<<<jm-data:${DROP}:end named-issues>>>`;
+  const section = (input: string) => input.slice(input.indexOf(begin), input.indexOf(end));
+  const openIssues = (input: string) =>
+    input.slice(input.indexOf(`<<<jm-data:${DROP}:begin open-issues>>>`));
+
+  const goalNaming = (body: string, title = 'Fix the parser') => `# Goals
+
+## Lighthouse
+
+Every endpoint is documented, LIGHTHOUSE-TEXT.
+
+## Objectives
+
+### ${title}
+
+${body}
+`;
+
+  const withGoal = async (goal: string) => {
+    w.f.state.files.set('main:GOAL.md', goal);
+    await refreshGoals(w.db, w.f.author, w.zone, 'main', t0);
+  };
+
+  const inputAt = async () =>
+    crewLeadInput(w.db, w.forges, w.zone, await zonePass(w.forges, w.zone, 'main'), NOW, DROP);
+
+  test('a named issue body reaches the input even when open-issues is cut', async () => {
+    await withGoal(goalNaming('Close out #7 first.'));
+    w.f.state.addIssue({ number: 7, title: 'Parser bug', body: 'NAMED-SEVEN-BODY' });
+    for (let n = 100; n < 400; n++) {
+      w.f.state.addIssue({ number: n, title: `Filler ${n}`, body: 'x'.repeat(1000) });
+    }
+    const input = await inputAt();
+    expect(section(input)).toContain('NAMED-SEVEN-BODY');
+    expect(input).toContain('Truncation note');
+    expect(input).toMatch(/(Cut short|Left out): .*open-issues/);
+    // The section sits after goal-changes and before ruled-briefings.
+    const at = (name: string) => input.indexOf(`<<<jm-data:${DROP}:begin ${name}>>>`);
+    expect(at('goal-changes')).toBeLessThan(at('named-issues'));
+    expect(at('named-issues')).toBeLessThan(at('ruled-briefings'));
+    expect(input).toContain('## Issues the current objective names (data)');
+  });
+
+  test('a named closed issue appears, marked closed', async () => {
+    await withGoal(goalNaming('Follow up on #7.'));
+    w.f.state.addIssue({ number: 7, title: 'Old parser bug', body: 'CLOSED-BODY' });
+    w.f.state.closeIssue(7);
+    const s = section(await inputAt());
+    expect(s).toContain('Issue #7 (closed): Old parser bug');
+    expect(s).toContain('CLOSED-BODY');
+  });
+
+  test("an untrusted author's named issue shows neither title nor body", async () => {
+    await withGoal(goalNaming('Look at #7.'));
+    w.f.state.addIssue({
+      number: 7,
+      title: 'STRANGER-TITLE',
+      body: 'STRANGER-BODY',
+      author: 'stranger',
+    });
+    const input = await inputAt();
+    expect(input).not.toContain('STRANGER-TITLE');
+    expect(input).not.toContain('STRANGER-BODY');
+    expect(section(input)).toContain('Issue #7: Not shown: opened by an untrusted author.');
+  });
+
+  test('a named issue whose trust lookup throws shows neither title nor body', async () => {
+    await withGoal(goalNaming('Look at #7.'));
+    w.f.state.addIssue({ number: 7, title: 'HUMAN-TITLE', body: 'HUMAN-BODY' });
+    // The named-issues section looks the author up first; the failure counts as untrusted.
+    w.f.author.failNext('isTrusted', 'throw');
+    const input = await inputAt();
+    expect(input).not.toContain('HUMAN-TITLE');
+    expect(input).not.toContain('HUMAN-BODY');
+    expect(section(input)).toContain('Issue #7: Not shown: opened by an untrusted author.');
+  });
+
+  test('a read that throws for one named issue leaves the rest intact', async () => {
+    await withGoal(goalNaming('Do #7 and #8.'));
+    w.f.state.addIssue({ number: 7, title: 'Seven', body: 'SEVEN-BODY' });
+    w.f.state.addIssue({ number: 8, title: 'Eight', body: 'EIGHT-BODY' });
+    w.f.author.failNext('getIssue', 'throw');
+    const input = await inputAt();
+    const s = section(input);
+    expect(s).toContain('Issue #7: Could not be read');
+    expect(s).not.toContain('SEVEN-BODY');
+    expect(s).toContain('EIGHT-BODY');
+    expect(input).toContain('LIGHTHOUSE-TEXT');
+    expect(input).toContain(`<<<jm-data:${DROP}:begin open-issues>>>`);
+  });
+
+  test('a pull request and an unknown number each show one line', async () => {
+    await withGoal(goalNaming('See #40 and #41.'));
+    w.f.state.addPull({ number: 40, headRef: 'b', headSha: 's', author: 'human' });
+    const s = section(await inputAt());
+    expect(s).toContain('Issue #40: A pull request, not an issue.');
+    expect(s).toContain('Issue #41: Not found on the forge.');
+  });
+
+  test('a rejected crew issue filed while triaging a named issue shows its reason at any age', async () => {
+    await withGoal(goalNaming('Do #7.'));
+    w.f.state.addIssue({ number: 7, title: 'Seven', body: 'SEVEN-BODY' });
+    const insert = (key: string, objective: string, title: string, body = ISSUE_BODY) => {
+      const id = insertCrewIssue(w.db, {
+        zoneId: 'main',
+        key,
+        source: 'triage',
+        objective,
+        title,
+        body,
+        priority: null,
+        createdAt: t0.toISOString(),
+      });
+      setCrewIssue(
+        w.db,
+        id,
+        { state: 'rejected', number: 900 + id, findingsJson: JSON.stringify([`WHY-${key}`]) },
+        plus(NOW, -30 * DAY),
+      );
+    };
+    insert('triaged-seven', 'triage:#7', 'Split of seven');
+    insert('triaged-nine', 'triage:#9', 'Split of nine');
+    const s = section(await inputAt());
+    expect(s).toContain('- triaged-seven: Split of seven');
+    expect(s).toContain('WHY-triaged-seven');
+    expect(s).not.toContain('triaged-nine');
+    expect(s).not.toContain('WHY-triaged-nine');
+  });
+
+  test('a number named twice gives one entry, in order of first appearance', async () => {
+    await withGoal(goalNaming('Do #7, then #8, then #7 again.'));
+    w.f.state.addIssue({ number: 7, title: 'Seven' });
+    w.f.state.addIssue({ number: 8, title: 'Eight' });
+    const s = section(await inputAt());
+    const entries = [...s.matchAll(/^Issue #(\d+) \(/gm)].map((m) => m[1]);
+    expect(entries).toEqual(['7', '8']);
+  });
+
+  test('eleven numbers named give ten entries', async () => {
+    const nums = Array.from({ length: 11 }, (_, i) => 70 + i);
+    await withGoal(goalNaming(nums.map((n) => `#${n}`).join(' ')));
+    for (const n of nums) w.f.state.addIssue({ number: n, title: `T${n}` });
+    w.f.author.calls.length = 0;
+    const s = section(await inputAt());
+    expect([...s.matchAll(/^Issue #(\d+) \(/gm)]).toHaveLength(10);
+    expect(s).not.toContain('Issue #80');
+    expect(w.f.author.calls.filter((c) => c.method === 'getIssue')).toHaveLength(10);
+  });
+
+  test('a body over 4000 characters is cut with a line saying so', async () => {
+    await withGoal(goalNaming('Do #7.'));
+    w.f.state.addIssue({ number: 7, title: 'Seven', body: `${'a'.repeat(5999)}Z` });
+    const s = section(await inputAt());
+    expect(s).toContain('a'.repeat(4000));
+    expect(s).not.toContain('a'.repeat(4001));
+    expect(s).not.toContain('aZ');
+    expect(s).toContain('[body cut to 4000 characters]');
+  });
+
+  test('a named open issue appears in named-issues and not in open-issues', async () => {
+    await withGoal(goalNaming('Do #3.'));
+    const input = await inputAt();
+    expect(section(input)).toContain('Issue #3 (open): Issue 3');
+    expect(openIssues(input)).not.toContain('#3: Issue 3');
+    expect(openIssues(input)).toContain('#2: Issue 2');
+  });
+
+  test('no objective: the section says so and no issue is read', async () => {
+    w.f.state.files.set('main:GOAL.md', '# Goals\n\n## Lighthouse\n\nX\n\n## Objectives\n');
+    await refreshGoals(w.db, w.f.author, w.zone, 'main', t0);
+    w.f.author.calls.length = 0;
+    const input = await inputAt();
+    expect(section(input)).toContain('No objective is open.');
+    expect(w.f.author.calls.filter((c) => c.method === 'getIssue')).toHaveLength(0);
+  });
+
+  test('an objective that names no issue: the section says so and no issue is read', async () => {
+    w.f.author.calls.length = 0;
+    const input = await inputAt();
+    expect(section(input)).toContain('The current objective names no issues.');
+    expect(w.f.author.calls.filter((c) => c.method === 'getIssue')).toHaveLength(0);
   });
 });

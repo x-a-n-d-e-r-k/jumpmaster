@@ -445,6 +445,7 @@ function forgeFor(
       const e = state.issues.get(n);
       if (e)
         return {
+          ...(e.issue ? { title: e.issue.title } : {}),
           body: e.issue?.body ?? '',
           state: e.state,
           ...(e.stateReason ? { stateReason: e.stateReason } : {}),
@@ -455,6 +456,7 @@ function forgeFor(
       const p = state.pulls.get(n);
       return p
         ? {
+            title: p.title,
             body: p.body,
             state: p.state,
             labels: [...p.labels],
