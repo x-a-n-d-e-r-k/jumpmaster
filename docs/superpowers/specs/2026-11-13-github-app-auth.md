@@ -782,6 +782,11 @@ Proposed shape for M5 [call]:
   is not verified here; approval rules are themselves a paid GitLab feature. M5's plan must settle
   it for GitLab two-bot mode.
 
+Settled for M5 (Command ruling 228): `ctl` mints a project access token for the author role
+only. The reviewer keeps a bot-user `gitlab-pat` until someone confirms on a live GitLab that an
+approval rule counts a project token's approval. A reviewer `gitlab-project-token` entry is
+ignored by resolution.
+
 **Fit with M5's per-zone forge credentials.** M5 already moves forge credentials from install-wide
 to per zone (M4.5 plan, deferrals). This design gives that change its shape: a zone's credential for
 each role is a reference of one kind, `github-app` (by owner, §4.4), `github-pat`,
