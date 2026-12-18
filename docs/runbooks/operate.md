@@ -383,8 +383,8 @@ server uses the bootstrap token once, to mint the zone's author token only, for 
 two-bot zones alike, at the Developer role with the `api` and `self_rotate` scopes. It stores the
 minted token in `gitlab-project-token/<zone>/author` and forgets the bootstrap token: it is never
 stored. You may revoke the bootstrap token on GitLab afterwards. Minting again replaces the
-author's entry with a new token. Minting never makes a reviewer token: a two-bot zone still needs
-`gitlab-pat/<zone>/reviewer`.
+author's entry with a new token. The reviewer gets nothing from minting: a two-bot zone still
+needs `gitlab-pat/<zone>/reviewer`.
 
 **Self-rotation.** The server checks every project-token entry hourly. Once fewer than 7 days are
 left before a token expires, the token rotates itself on GitLab, asking for a new expiry 30 days
@@ -408,11 +408,12 @@ A `gitlab-project-token/<zone>/reviewer` entry left from an earlier mint is not 
 Credentials page shows it as not used and removable. Remove it with `jumpmaster ctl secrets remove
 gitlab-project-token/<zone>/reviewer`, or `DELETE
 /api/control/secrets/gitlab-project-token/<zone>/reviewer`, once `gitlab-pat/<zone>/reviewer` is
-set, and revoke its token on GitLab.
+set, then revoke its token on GitLab (the project's Settings → Access tokens).
 
 **Approval rules.** It has not been verified whether a GitLab approval rule counts the approval
-of a project access token's bot user (spec §9). This runbook makes no recommendation either way
-for the reviewer.
+of a project access token's bot user (spec §9). That is why the reviewer bot is not given a
+project access token: it stays a bot-user personal access token in `gitlab-pat/<zone>/reviewer`,
+whose approvals the rules do count.
 
 ### Install settings
 
