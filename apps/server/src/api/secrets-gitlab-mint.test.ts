@@ -282,7 +282,10 @@ describe('POST /api/control/secrets/gitlab-project-token/:zone/mint (issue #1105
     });
     expect(w.vault.count()).toBe(0);
     expect(w.fake.requests.filter((q) => q.method === 'POST')).toHaveLength(1);
-    expect(mints(w)).toHaveLength(1);
+    expect(mints(w).map((a) => a.detail)).toEqual([
+      { name: 'gitlab-project-token/gl/author', result: 'failed (HTTP 500)' },
+    ]);
+    expectNoTokens(w, [r.body]);
   });
 
   test('a token GitLab grants without self_rotate is refused, named by its id, and not stored', async () => {
