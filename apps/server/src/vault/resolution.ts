@@ -184,9 +184,10 @@ export type ZoneForGitlabPats = Pick<ZoneForCredentials, 'identity'> & {
 };
 
 /**
- * Which entry a GitLab role's token came from (issue #1104). A `gitlab-project-token` wins over a
- * `gitlab-pat` for the same role; `gitlabPat` is the role's own `gitlab-pat` value when that entry
- * decrypts, whichever kind won. Expiry is recorded, never judged here.
+ * Which entry a GitLab role's token came from (issue #1104). For the author, a
+ * `gitlab-project-token` wins over its `gitlab-pat`; the reviewer is always a `gitlab-pat`
+ * (issue #1123). `gitlabPat` is the role's own `gitlab-pat` value when that entry decrypts,
+ * whichever kind won. Expiry is recorded, never judged here.
  */
 export type GitlabRoleCredential =
   | { kind: 'gitlab-pat'; gitlabPat: string }
@@ -199,15 +200,18 @@ export type GitlabRoleCredential =
     };
 
 /**
- * Each GitLab zone's present tokens, by zone id; a missing role is absent. `author` and `reviewer`
- * are the winning token per role: a `gitlab-project-token` entry's token, else the `gitlab-pat`
- * value. `read` is the zone's parsed read deploy token (`gitlab-pat/<zoneId>/read`, issue #831),
- * for the clone container only: everything that iterates the author and reviewer roles ignores it.
+ * Each GitLab zone's present tokens, by zone id; a missing role is absent. `author` is the winning
+ * token: its `gitlab-project-token` entry's token, else its `gitlab-pat` value. `reviewer` is only
+ * ever its `gitlab-pat` value, never a project token (issue #1123): until GitLab approval rules are
+ * confirmed to count a project-token bot's approval, the reviewer keeps a bot-user PAT. `read` is
+ * the zone's parsed read deploy token (`gitlab-pat/<zoneId>/read`, issue #831), for the clone
+ * container only: everything that iterates the author and reviewer roles ignores it.
  *
  * `credentials` says, per resolved role, which kind won and holds the role's own `gitlab-pat`
- * value. It is present only when a project token won some role: absent, every role's token is its
- * `gitlab-pat` value, so a zone without project tokens resolves exactly as it did before them.
- * Read the `gitlab-pat` value with `gitlabPatValueOf`, not from this field.
+ * value; a present `credentials.reviewer` is always of kind `gitlab-pat`. It is present only when
+ * the author's project token won: absent, every role's token is its `gitlab-pat` value, so a zone
+ * without project tokens resolves exactly as it did before them. Read the `gitlab-pat` value with
+ * `gitlabPatValueOf`, not from this field.
  */
 export type GitlabPats = {
   author?: string;
@@ -275,9 +279,12 @@ export function withoutGitlabProjectToken(
 }
 
 /**
- * The GitLab token entries of every GitLab zone (§9): per role, `gitlab-project-token/<zone>/<role>`
- * first, then `gitlab-pat/<zone>/<role>`; the author always, the reviewer for a two-bot zone only,
- * and the read deploy token in either mode. A disabled vault, an absent entry, one that won't
+ * The GitLab token entries of every GitLab zone (§9): the author's `gitlab-project-token/<zone>/author`
+ * first, then its `gitlab-pat/<zone>/author`; the reviewer of a two-bot zone from
+ * `gitlab-pat/<zone>/reviewer` only, never from a project token (issue #1123), so a two-bot zone
+ * without that entry has no reviewer; and the read deploy token in either mode. A leftover
+ * `gitlab-project-token/<zone>/reviewer` is read so its values are pinned, and is otherwise
+ * ignored: a zone whose only project token it is resolves as one with none. A disabled vault, an absent entry, one that won't
  * decrypt and an unparseable project token all read as missing, without a throw or a log line.
  * Each present value, every project token's raw value (even unparseable), and for the author and
  * reviewer the git basic-auth form of each token, is pinned in the scrub set before resolution
@@ -308,7 +315,9 @@ export function resolveGitlabPatEntries(
         set.pin(v);
         set.pin(gitlabBasicAuth(v));
       }
-      if (pt) {
+      // Project tokens serve the author alone (issue #1123): a reviewer entry is pinned above,
+      // never used, so the reviewer is always its bot-user `gitlab-pat`.
+      if (pt && role === 'author') {
         projectTokenWon = true;
         roles[role] = pt.token;
         credentials[role] = {

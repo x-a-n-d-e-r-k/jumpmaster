@@ -389,7 +389,13 @@ describe('a GitLab zone is judged by its gitlab-pat entries (issue #764)', () =>
     const ps = of(gl(), new Map(resolve(gl())));
     expect(ps.map((p) => [p.kind, p.credential])).toEqual([['missing', 'gitlab-pat/web/reviewer']]);
     noValues(ps);
+    // A leftover reviewer project token never covers the reviewer (issue #1123): still missing,
+    // named by its gitlab-pat entry.
     put('reviewer', REVIEWER, 2);
-    expect(of(gl(), new Map(resolve(gl())))).toEqual([]);
+    const left = of(gl(), new Map(resolve(gl())));
+    expect(left.map((p) => [p.kind, p.credential])).toEqual([
+      ['missing', 'gitlab-pat/web/reviewer'],
+    ]);
+    noValues(left);
   });
 });

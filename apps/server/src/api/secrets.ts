@@ -1102,12 +1102,13 @@ export function registerSecretRoutes(scope: FastifyInstance, deps: SecretRouteDe
   );
 
   /**
-   * Mints a GitLab zone's project access tokens with a pasted bootstrap PAT (issue #1105, spec §9)
-   * and stores each as `gitlab-project-token/<zone>/<role>`: the author, then the reviewer of a
-   * two-bot zone (a starter zone has no reviewer). The bootstrap token lives in this handler's
-   * locals only: it is put in the scrub set before the first request and never stored, logged,
-   * audited or answered; neither is a minted token. It stops at the first failure; a role stored
-   * before it stays stored and is listed.
+   * Mints a GitLab zone's author project access token with a pasted bootstrap PAT (issue #1105,
+   * spec §9) and stores it as `gitlab-project-token/<zone>/author`, for starter and two-bot zones
+   * alike. Project tokens serve the author alone (issue #1123): until GitLab approval rules are
+   * confirmed to count a project-token bot's approval, a two-bot zone's reviewer keeps its bot-user
+   * PAT in `gitlab-pat/<zone>/reviewer`. The bootstrap token lives in this handler's locals only:
+   * it is put in the scrub set before the first request and never stored, logged, audited or
+   * answered; neither is the minted token.
    */
   scope.post<{ Params: { zone: string } }>(
     '/api/control/secrets/gitlab-project-token/:zone/mint',
@@ -1131,8 +1132,7 @@ export function registerSecretRoutes(scope: FastifyInstance, deps: SecretRouteDe
         if (store.vault() === 'disabled') return reply.code(409).send({ error: VAULT_DISABLED });
         const baseUrl = zone.gitlab?.baseUrl ?? '';
         const opts = { fetch: gitlabFetchFor(zone.gitlab?.caCert) };
-        const roles: GitLabRole[] =
-          zone.identity === 'starter' ? ['author'] : ['author', 'reviewer'];
+        const roles: GitLabRole[] = ['author'];
         const stored: {
           role: GitLabRole;
           name: string;

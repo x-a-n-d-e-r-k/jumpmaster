@@ -1,6 +1,6 @@
 /**
  * `POST /api/control/secrets/gitlab-project-token/:zone/mint` (issue #1105, spec §9): the
- * operator's bootstrap PAT mints a GitLab zone's project access tokens, which are stored, and the
+ * operator's bootstrap PAT mints a GitLab zone's author project access token (issue #1123), which is stored, and the
  * bootstrap token is forgotten. Tested against the fake GitLab only; no answer, audit row or log
  * line carries the bootstrap token or a minted token.
  */
@@ -43,6 +43,7 @@ const BOOT = glpat('B');
 const DEV = glpat('D');
 const OUTSIDER = glpat('O');
 const WRONG = glpat('W');
+const REVIEWER_PAT = glpat('R');
 
 beforeAll(() => nock.disableNetConnect());
 afterAll(() => nock.enableNetConnect());
@@ -168,21 +169,20 @@ const mintedTokens = (w: World) =>
 /** No bootstrap or minted token in the bodies, the audit rows, the log or any vault entry's plain text but its own. */
 function expectNoTokens(w: World, bodies: string[]) {
   const text = `${bodies.join('\n')}\n${JSON.stringify(listAudit(w.db))}\n${w.logs.join('\n')}`;
-  for (const t of [BOOT, DEV, OUTSIDER, WRONG, ...mintedTokens(w)])
+  for (const t of [BOOT, DEV, OUTSIDER, WRONG, REVIEWER_PAT, ...mintedTokens(w)])
     expect([t.slice(0, 8), text.includes(t)]).toEqual([t.slice(0, 8), false]);
   for (const m of w.vault.list()) expect(w.vault.get(m.name)?.includes(BOOT)).toBe(false);
 }
 
 describe('POST /api/control/secrets/gitlab-project-token/:zone/mint (issue #1105)', () => {
-  test('a two-bot zone mints and stores the author and the reviewer, and forgets the bootstrap token', async () => {
+  test('a two-bot zone mints and stores the author only, and forgets the bootstrap token', async () => {
     const w = world();
+    // A reviewer PAT, so the zone's reviewer is covered: it never comes from a project token.
+    w.vault.put('gitlab-pat/gl/reviewer', REVIEWER_PAT, { now: t0 });
     const r = await mint('gl', { bootstrap: BOOT });
     expect(r.statusCode).toBe(200);
-    const [authorToken, reviewerToken] = w.fake.accessTokens;
-    expect(w.fake.accessTokens.map((t) => t.name)).toEqual([
-      'jumpmaster-author',
-      'jumpmaster-reviewer',
-    ]);
+    const [authorToken] = w.fake.accessTokens;
+    expect(w.fake.accessTokens.map((t) => t.name)).toEqual(['jumpmaster-author']);
     expect(stored(w, 'gl', 'author')).toEqual({
       token: authorToken?.token,
       id: authorToken?.id,
@@ -190,7 +190,8 @@ describe('POST /api/control/secrets/gitlab-project-token/:zone/mint (issue #1105
       botUserId: authorToken?.user_id,
       expiresAt: authorToken?.expires_at,
     });
-    expect(stored(w, 'gl', 'reviewer')?.token).toBe(reviewerToken?.token);
+    expect(stored(w, 'gl', 'reviewer')).toBeUndefined();
+    expect(w.vault.get('gitlab-project-token/gl/reviewer')).toBeUndefined();
     expect(r.json()).toEqual({
       minted: true,
       stored: [
@@ -201,20 +202,12 @@ describe('POST /api/control/secrets/gitlab-project-token/:zone/mint (issue #1105
           tokenId: authorToken?.id,
           expiresAt: authorToken?.expires_at,
         },
-        {
-          role: 'reviewer',
-          name: 'gitlab-project-token/gl/reviewer',
-          fingerprint: fingerprintOf(reviewerToken?.token as string),
-          tokenId: reviewerToken?.id,
-          expiresAt: reviewerToken?.expires_at,
-        },
       ],
       problems: expect.any(Array),
     });
-    // The project is looked up by its path, then each role minted, all with the bootstrap token.
+    // The project is looked up by its path, then the author minted once, with the bootstrap token.
     expect(w.fake.requests.map((q) => [q.method, q.path, q.user])).toEqual([
       ['GET', `/api/v4/projects/${encodeURIComponent('acme/widgets')}`, 'maint'],
-      ['POST', '/api/v4/projects/7/access_tokens', 'maint'],
       ['POST', '/api/v4/projects/7/access_tokens', 'maint'],
     ]);
     expect(mints(w).map((a) => a.detail)).toEqual([
@@ -224,18 +217,11 @@ describe('POST /api/control/secrets/gitlab-project-token/:zone/mint (issue #1105
         fingerprint: fingerprintOf(authorToken?.token as string),
         tokenId: authorToken?.id,
       },
-      {
-        name: 'gitlab-project-token/gl/reviewer',
-        result: 'stored',
-        fingerprint: fingerprintOf(reviewerToken?.token as string),
-        tokenId: reviewerToken?.id,
-      },
     ]);
-    // The stored tokens now win the zone's roles.
-    expect(w.store.resolvedGitlabPats().get('gl')).toMatchObject({
-      author: authorToken?.token,
-      reviewer: reviewerToken?.token,
-    });
+    // The stored token now wins the author; the reviewer stays its gitlab-pat.
+    const resolved = w.store.resolvedGitlabPats().get('gl');
+    expect(resolved).toMatchObject({ author: authorToken?.token, reviewer: REVIEWER_PAT });
+    expect(resolved?.credentials?.reviewer?.kind).toBe('gitlab-pat');
     expect(serverScrubSet.values()).toContain(BOOT);
     expectNoTokens(w, [r.body]);
   });
@@ -260,7 +246,7 @@ describe('POST /api/control/secrets/gitlab-project-token/:zone/mint (issue #1105
     const r = await mint('gl', { bootstrap: BOOT });
     expect(r.statusCode).toBe(200);
     const second = stored(w, 'gl', 'author');
-    expect(second?.token).toBe(w.fake.accessTokens[2]?.token);
+    expect(second?.token).toBe(w.fake.accessTokens[1]?.token);
     expect(second?.id).not.toBe(first?.id);
     expectNoTokens(w, [r.body]);
   });
@@ -269,7 +255,7 @@ describe('POST /api/control/secrets/gitlab-project-token/:zone/mint (issue #1105
     const w = world();
     await mint('gl', { bootstrap: BOOT });
     const bodies = w.fake.requests.filter((q) => q.method === 'POST').map((q) => q.body);
-    expect(bodies).toHaveLength(2);
+    expect(bodies).toHaveLength(1);
     for (const b of bodies) {
       expect(b).toMatchObject({ access_level: 30, scopes: ['api', 'self_rotate'] });
       const text = JSON.stringify(b);
@@ -279,65 +265,45 @@ describe('POST /api/control/secrets/gitlab-project-token/:zone/mint (issue #1105
     }
   });
 
-  test('a reviewer failure after the author was stored keeps the author and reports both', async () => {
-    const w = world();
-    w.fake.setAccessTokenMint({ status: 500, name: 'jumpmaster-reviewer' });
-    const r = await mint('gl', { bootstrap: BOOT });
-    expect(r.statusCode).toBe(502);
-    const authorToken = w.fake.accessTokens[0];
-    expect(r.json()).toEqual({
-      minted: false,
-      stored: [
-        {
-          role: 'author',
-          name: 'gitlab-project-token/gl/author',
-          fingerprint: fingerprintOf(authorToken?.token as string),
-          tokenId: authorToken?.id,
-          expiresAt: authorToken?.expires_at,
-        },
-      ],
-      failed: {
-        role: 'reviewer',
-        status: 500,
-        reason: 'minting the reviewer token on project 7 failed: HTTP 500',
-      },
-      error: 'minting the reviewer token on project 7 failed: HTTP 500',
-    });
-    expect(stored(w, 'gl', 'author')?.token).toBe(authorToken?.token);
-    expect(stored(w, 'gl', 'reviewer')).toBeUndefined();
-    expect(mints(w).map((a) => a.detail)).toEqual([
-      expect.objectContaining({ name: 'gitlab-project-token/gl/author', result: 'stored' }),
-      { name: 'gitlab-project-token/gl/reviewer', result: 'failed (HTTP 500)' },
-    ]);
-    expectNoTokens(w, [r.body]);
-  });
-
-  test('an author failure stops before the reviewer', async () => {
+  test('an author failure stores nothing and reports the author', async () => {
     const w = world();
     w.fake.setAccessTokenMint({ status: 500, name: 'jumpmaster-author' });
     const r = await mint('gl', { bootstrap: BOOT });
     expect(r.statusCode).toBe(502);
-    expect(r.json()).toMatchObject({ stored: [], failed: { role: 'author', status: 500 } });
+    expect(r.json()).toEqual({
+      minted: false,
+      stored: [],
+      failed: {
+        role: 'author',
+        status: 500,
+        reason: 'minting the author token on project 7 failed: HTTP 500',
+      },
+      error: 'minting the author token on project 7 failed: HTTP 500',
+    });
+    expect(w.vault.count()).toBe(0);
     expect(w.fake.requests.filter((q) => q.method === 'POST')).toHaveLength(1);
-    expect(mints(w)).toHaveLength(1);
+    expect(mints(w).map((a) => a.detail)).toEqual([
+      { name: 'gitlab-project-token/gl/author', result: 'failed (HTTP 500)' },
+    ]);
+    expectNoTokens(w, [r.body]);
   });
 
   test('a token GitLab grants without self_rotate is refused, named by its id, and not stored', async () => {
     const w = world();
-    w.fake.setAccessTokenMint({ withoutSelfRotate: true, name: 'jumpmaster-reviewer' });
+    w.fake.setAccessTokenMint({ withoutSelfRotate: true, name: 'jumpmaster-author' });
     const r = await mint('gl', { bootstrap: BOOT });
     expect(r.statusCode).toBe(502);
-    const refused = w.fake.accessTokens[1];
+    const refused = w.fake.accessTokens[0];
     expect(r.json()).toMatchObject({
       minted: false,
-      stored: [{ role: 'author' }],
-      failed: { role: 'reviewer', status: 0, tokenId: refused?.id },
+      stored: [],
+      failed: { role: 'author', status: 0, tokenId: refused?.id },
     });
     expect(r.json().error).toContain(`${refused?.id}`);
     expect(r.json().error).toContain('revoke');
-    expect(stored(w, 'gl', 'reviewer')).toBeUndefined();
+    expect(stored(w, 'gl', 'author')).toBeUndefined();
     expect(mints(w).at(-1)?.detail).toEqual({
-      name: 'gitlab-project-token/gl/reviewer',
+      name: 'gitlab-project-token/gl/author',
       result: 'refused',
       tokenId: refused?.id,
     });
@@ -467,15 +433,9 @@ describe('POST /api/control/secrets/gitlab-project-token/:zone/mint (issue #1105
       mint('gl', { bootstrap: BOOT }),
     ]);
     expect([a.statusCode, b.statusCode]).toEqual([200, 200]);
-    // Serialized: lookup, author, reviewer, then the same again, never interleaved.
-    expect(w.fake.requests.map((q) => q.method)).toEqual([
-      'GET',
-      'POST',
-      'POST',
-      'GET',
-      'POST',
-      'POST',
-    ]);
-    expect(stored(w, 'gl', 'reviewer')?.token).toBe(w.fake.accessTokens[3]?.token);
+    // Serialized: lookup, author, then the same again, never interleaved.
+    expect(w.fake.requests.map((q) => q.method)).toEqual(['GET', 'POST', 'GET', 'POST']);
+    expect(stored(w, 'gl', 'author')?.token).toBe(w.fake.accessTokens[1]?.token);
+    expect(stored(w, 'gl', 'reviewer')).toBeUndefined();
   });
 });

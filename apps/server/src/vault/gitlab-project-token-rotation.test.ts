@@ -38,6 +38,9 @@ const OLD_AUTHOR = glpat('a');
 const OLD_REVIEWER = glpat('r');
 const NEW_AUTHOR = glpat('A');
 const NEW_REVIEWER = glpat('R');
+// A second zone's author, for sweeps that need two due entries.
+const OLD_API = glpat('b');
+const NEW_API = glpat('B');
 const PAT = glpat('p');
 
 const env: NodeJS.ProcessEnv = {
@@ -196,15 +199,15 @@ describe('the rotation sweep', () => {
   });
 
   test('an entry with 7 or more days left makes no request', async () => {
-    const { vault, store, log } = setup();
+    const { vault, store, log } = setup([glZone('web'), glZone('api')]);
     put(vault, 'web', 'author', entry(OLD_AUTHOR, later));
     // Exactly 7 days left (GitLab dates are midnight UTC, so the clock is too) is not due either.
     const midnight = Date.parse('2027-01-10T00:00:00Z');
     put(
       vault,
-      'web',
-      'reviewer',
-      entry(OLD_REVIEWER, new Date(midnight + 7 * DAY).toISOString().slice(0, 10), 8),
+      'api',
+      'author',
+      entry(OLD_API, new Date(midnight + 7 * DAY).toISOString().slice(0, 10), 8),
     );
     store.refreshSecrets();
     const gl = gitlab({});
@@ -213,20 +216,20 @@ describe('the rotation sweep', () => {
     expect(gl.calls).toEqual([]);
   });
 
-  test('a 401 on one role leaves that entry unchanged, logs its status, and still rotates the other', async () => {
-    const { vault, store, logs, log } = setup();
+  test('a 401 on one entry leaves it unchanged, logs its status, and still rotates the other', async () => {
+    const { vault, store, logs, log } = setup([glZone('web'), glZone('api')]);
     put(vault, 'web', 'author', entry(OLD_AUTHOR, soon));
-    put(vault, 'web', 'reviewer', entry(OLD_REVIEWER, soon, 8));
+    put(vault, 'api', 'author', entry(OLD_API, soon, 8));
     store.refreshSecrets();
     const before = vault.get(gitlabProjectTokenEntryName('web', 'author'));
     const gl = gitlab({
       [OLD_AUTHOR]: 401,
-      [OLD_REVIEWER]: { token: NEW_REVIEWER, expires: IN_30_DAYS },
+      [OLD_API]: { token: NEW_API, expires: IN_30_DAYS },
     });
     const sweep = rotatorFor(store, log, gl.fetch);
     expect(await sweep()).toEqual({ rotated: 1, failed: 1, skipped: false });
     expect(vault.get(gitlabProjectTokenEntryName('web', 'author'))).toBe(before);
-    expect(stored(vault, 'web', 'reviewer')?.token).toBe(NEW_REVIEWER);
+    expect(stored(vault, 'api', 'author')?.token).toBe(NEW_API);
     expect(logs).toHaveLength(1);
     expect(logs[0]).toContain('zone web');
     expect(logs[0]).toContain('author');
@@ -234,6 +237,42 @@ describe('the rotation sweep', () => {
     // The next sweep tries again.
     await sweep();
     expect(gl.calls.filter((c) => c.token === OLD_AUTHOR)).toHaveLength(2);
+  });
+
+  test('a leftover reviewer project token near expiry is not rotated; the author still is (issue #1123)', async () => {
+    const { vault, store, logs, log } = setup();
+    put(vault, 'web', 'author', entry(OLD_AUTHOR, soon, 7));
+    // 3 days from expiry: inside the window, but the reviewer never resolves from it.
+    put(vault, 'web', 'reviewer', entry(OLD_REVIEWER, '2027-01-13', 8));
+    vault.put(gitlabPatEntryName('web', 'reviewer'), PAT, { now: t0 });
+    store.refreshSecrets();
+    const before = vault.get(gitlabProjectTokenEntryName('web', 'reviewer'));
+    const gl = gitlab({
+      [OLD_AUTHOR]: { token: NEW_AUTHOR, expires: IN_30_DAYS },
+      [OLD_REVIEWER]: { token: NEW_REVIEWER, expires: IN_30_DAYS },
+    });
+    expect(await rotatorFor(store, log, gl.fetch)()).toEqual({
+      rotated: 1,
+      failed: 0,
+      skipped: false,
+    });
+    expect(gl.calls.map((c) => c.token)).toEqual([OLD_AUTHOR]);
+    expect(stored(vault, 'web', 'author')?.token).toBe(NEW_AUTHOR);
+    expect(vault.get(gitlabProjectTokenEntryName('web', 'reviewer'))).toBe(before);
+    expect(store.resolvedGitlabPats().get('web')?.credentials?.reviewer).toEqual({
+      kind: 'gitlab-pat',
+      gitlabPat: PAT,
+    });
+    expect(logs.join('\n')).not.toContain('reviewer');
+    // Without the reviewer's gitlab-pat, still no request for it.
+    vault.delete(gitlabPatEntryName('web', 'reviewer'));
+    store.refreshSecrets();
+    expect(await rotatorFor(store, log, gl.fetch)()).toEqual({
+      rotated: 0,
+      failed: 0,
+      skipped: false,
+    });
+    expect(gl.calls.map((c) => c.token)).toEqual([OLD_AUTHOR]);
   });
 
   test('a network error, a 404 and a refusal each log their status (0 without one) and no token', async () => {
@@ -393,7 +432,7 @@ describe('the forge pair after a rotation', () => {
   test('the next forge pair for the zone sends the new token, never the revoked one', async () => {
     const { vault, store, log } = setup();
     put(vault, 'web', 'author', entry(OLD_AUTHOR, soon));
-    put(vault, 'web', 'reviewer', entry(OLD_REVIEWER, later, 8));
+    vault.put(gitlabPatEntryName('web', 'reviewer'), PAT, { now: t0 });
     store.refreshSecrets();
     const pairs = new ForgePairs();
     const src = { fresh: vi.fn(), provider: vi.fn(), grant: vi.fn() } as never;
@@ -560,39 +599,39 @@ describe('an entry that changes mid-sweep', () => {
   });
 
   test('an entry replaced after it was listed as due, before its request, makes no request with the old token', async () => {
-    const { vault, store, logs, log } = setup();
+    const { vault, store, logs, log } = setup([glZone('web'), glZone('api')]);
     put(vault, 'web', 'author', entry(OLD_AUTHOR, soon, 7));
-    put(vault, 'web', 'reviewer', entry(OLD_REVIEWER, soon, 8));
+    put(vault, 'api', 'author', entry(OLD_API, soon, 8));
     store.refreshSecrets();
     const gl = gitlab({
       [OLD_AUTHOR]: { token: NEW_AUTHOR, expires: IN_30_DAYS },
-      [OLD_REVIEWER]: { token: NEW_REVIEWER, expires: IN_30_DAYS },
+      [OLD_API]: { token: NEW_API, expires: IN_30_DAYS },
     });
-    // Both roles are listed as due; while the author rotates, a mint replaces the reviewer.
+    // Both entries are listed as due; while web's rotates, a mint replaces api's.
     const f = (async (i: string | URL | Request, init?: RequestInit) => {
       const res = await gl.fetch(i, init);
       if (new Headers(init?.headers).get('PRIVATE-TOKEN') === OLD_AUTHOR)
-        store.putGitlabProjectToken('web', 'reviewer', MINTED, minted);
+        store.putGitlabProjectToken('api', 'author', MINTED, minted);
       return res;
     }) as unknown as typeof fetch;
     const r = await rotatorFor(store, log, f)();
     expect(r).toEqual({ rotated: 1, failed: 0, skipped: false });
     expect(gl.calls.map((c) => c.token)).toEqual([OLD_AUTHOR]);
     expect(stored(vault, 'web', 'author')?.token).toBe(NEW_AUTHOR);
-    expect(stored(vault, 'web', 'reviewer')).toEqual({ token: MINTED, ...minted });
+    expect(stored(vault, 'api', 'author')).toEqual({ token: MINTED, ...minted });
     const text = JSON.stringify([logs, r]);
-    for (const t of [OLD_AUTHOR, NEW_AUTHOR, OLD_REVIEWER, NEW_REVIEWER, MINTED])
+    for (const t of [OLD_AUTHOR, NEW_AUTHOR, OLD_API, NEW_API, MINTED])
       expect(text).not.toContain(t);
   });
 
   test('an entry removed before its request makes no request', async () => {
-    const { vault, store, log } = setup();
+    const { vault, store, log } = setup([glZone('web'), glZone('api')]);
     put(vault, 'web', 'author', entry(OLD_AUTHOR, soon, 7));
-    put(vault, 'web', 'reviewer', entry(OLD_REVIEWER, soon, 8));
+    put(vault, 'api', 'author', entry(OLD_API, soon, 8));
     store.refreshSecrets();
     const gl = gitlab({ [OLD_AUTHOR]: { token: NEW_AUTHOR, expires: IN_30_DAYS } });
     const f = (async (i: string | URL | Request, init?: RequestInit) => {
-      vault.delete(gitlabProjectTokenEntryName('web', 'reviewer'));
+      vault.delete(gitlabProjectTokenEntryName('api', 'author'));
       return gl.fetch(i, init);
     }) as unknown as typeof fetch;
     expect(await rotatorFor(store, log, f)()).toEqual({ rotated: 1, failed: 0, skipped: false });
