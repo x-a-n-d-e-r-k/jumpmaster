@@ -220,6 +220,8 @@ td>code:first-child{white-space:nowrap}
 .card td:first-child{white-space:nowrap}
 .card table+*{margin-top:1.75rem}.card .quick{margin-bottom:0}
 .totals{display:grid;gap:.5rem;grid-template-columns:repeat(auto-fit,minmax(min(100%,7.5rem),1fr));margin:0 0 1rem}
+#pipeline{margin:0 0 1.5rem}
+@media (max-width:720px){#pipeline .totals{grid-template-columns:repeat(3,minmax(0,1fr))}}
 .tile{display:flex;flex-direction:column;gap:.125rem;min-width:0;padding:.625rem .75rem;border-radius:12px;background:var(--bg-white-0);box-shadow:var(--shadow-xs),inset 0 0 0 1px var(--stroke-soft-200);color:var(--text-sub-600);font-weight:400}
 .tile:hover{background:var(--bg-weak-50);text-decoration:none}
 .tile b{font:500 1.25rem/1.75rem var(--font-sans);font-variant-numeric:tabular-nums;color:var(--text-strong-950)}

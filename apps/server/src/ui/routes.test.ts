@@ -633,7 +633,7 @@ describe('doctor fix links (Task 8)', () => {
 });
 
 describe('the status line (Task 12)', () => {
-  test('the home page opens with its Home heading, then the status banner and its action link (#625)', async () => {
+  test('the home page opens with its Home heading and Pipeline, then the status banner and its action link (#625, #1139)', async () => {
     const h = await harness({ live: true, zone: { protectedPaths: [...DEFAULT_PROTECTED_PATHS] } });
     // A live stick and a parked item whose reason carries markup.
     insertStick(h.db, { id: 'live', name: 'stick-live', tokenHash: 'hl', slots: 1 });
@@ -651,11 +651,15 @@ describe('the status line (Task 12)', () => {
     const status = api.json() as { headline: string; action?: { href: string } };
     expect(status.headline).toBe('1 parked: no CI result: <ci> & friends');
     const home = (await h.view('/')).body;
-    // The status line follows the Home heading, beside the kill switch.
+    // The Home heading, then Pipeline; the status line follows Pipeline.
     const body = home.slice(home.indexOf('<main id="main">') + '<main id="main">'.length);
     expect(
-      body.startsWith(
-        '<h2 class="page-h">Home</h2><div class="floor-head"><div class="status" data-waiting-on="you">',
+      body.startsWith('<h2 class="page-h">Home</h2><section id="pipeline" class="card">'),
+    ).toBe(true);
+    const afterPipeline = body.slice(body.indexOf('</section>') + '</section>'.length);
+    expect(
+      afterPipeline.startsWith(
+        '<div class="floor-head"><div class="status" data-waiting-on="you">',
       ),
     ).toBe(true);
     expect(body).toContain('<strong>1 parked: no CI result: &lt;ci&gt; &amp; friends</strong>');

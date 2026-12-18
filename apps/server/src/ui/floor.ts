@@ -14,7 +14,8 @@ import { relativeTime } from './time.js';
 import { type ZoneRef, zoneName, zoneNamer } from './zone-name.js';
 
 /**
- * Home (#625, was the floor of #120): Needs you, then a row per project with its state sentence.
+ * Home (#625, was the floor of #120): Pipeline, the status banner and warnings, Needs you, then a
+ * row per project with its state sentence, then Capacity (#1139).
  * Every project number comes from `floorCounts`, a pure function of the home state.
  */
 
@@ -405,7 +406,7 @@ export interface HeldLine {
 
 /**
  * How many rows Needs you lists before "Show all" (#625): a backlog of briefings or parked work
- * must not push Projects, Capacity and Pipeline off the page. The ranking keeps checks and
+ * must not push Projects and Capacity off the page. The ranking keeps checks and
  * pending changes, the fewest and most urgent, at the top.
  */
 export const NEEDS_CAP = 10;

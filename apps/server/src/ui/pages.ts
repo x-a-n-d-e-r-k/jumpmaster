@@ -1726,14 +1726,14 @@ export function renderHome(state: HomeState): string {
   });
   return page(
     `<h2 class="page-h">Home</h2>` +
+      pipelineSection(state, now) +
       `<div class="floor-head">${statusBanner(state.status)}</div>` +
       tokenAgeBanner(state.claudeTokenDays) +
       setupFrame +
       starterBanner +
       needsYouSection(needs, state.heldBriefings, state.zones, state.needsAll ?? false) +
       projectsSection(floorCounts(state, now), state.zones, addProject) +
-      capacitySection(state, now) +
-      pipelineSection(state, now),
+      capacitySection(state, now),
     { live: true, title: 'Home', killed: state.killed ?? false, needsYou: needs.length },
   );
 }
@@ -1748,7 +1748,7 @@ const PIPELINE_HREF: Record<BoardColumn, string> = {
 };
 
 /**
- * Home's Pipeline (#625): five numbers, Ready, Running, In review, Parked and Merged 24 h, each
+ * Home's Pipeline (#625), first on the page under the heading (#1139): five numbers, Ready, Running, In review, Parked and Merged 24 h, each
  * the count the Activity board shows in that column (`boardColumns`), linking to Activity's list
  * filtered to it. A merge count that could not be read is "–", never 0.
  */
