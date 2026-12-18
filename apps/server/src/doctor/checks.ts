@@ -1414,6 +1414,8 @@ async function gitlabIdentityCheck(
   base: { id: string; zoneId: string; doc: string },
 ): Promise<DoctorCheck> {
   // Which kind won the role (issue #1112): a project access token is minted again, not created.
+  // Resolution gives that kind to the author alone (issue #1123), and minting makes the author's
+  // token only, so every mint-again fix names the author token.
   const projectToken =
     d.resolvedGitlabPats?.().get(zone.id)?.credentials?.[who]?.kind === 'gitlab-project-token';
   const entry = projectToken
@@ -1423,11 +1425,11 @@ async function gitlabIdentityCheck(
   const store = `store it in the vault entry ${entry} (under System, Credentials, or with jumpmaster ctl secrets set ${entry})`;
   const mint = `jumpmaster ctl secrets mint gitlab-project-token/${zone.id}`;
   const newToken = projectToken
-    ? `Mint the zone's project access tokens again with a short-lived bootstrap personal access token (${mint}, the bootstrap token on stdin); the new ${who} token replaces the one in ${entry}.`
+    ? `Mint the zone's author project access token again with a short-lived bootstrap personal access token (${mint}, the bootstrap token on stdin); the new author token replaces the one in ${entry}.`
     : `Create a GitLab personal access token for the ${who} bot user with the api scope (and neither sudo nor admin_mode), then ${store}.`;
   /** A member-level fix: a project token's bot user is a member only at the level it was minted at. */
   const remint = (role: string): string =>
-    `Check the zone's project path (${zone.repo}) is the project's full path on GitLab, then mint the ${who} token in ${entry} again at the ${role} role (${mint}, with a short-lived bootstrap personal access token on stdin).`;
+    `Check the zone's project path (${zone.repo}) is the project's full path on GitLab, then mint the zone's author token in ${entry} again at the ${role} role (${mint}, with a short-lived bootstrap personal access token on stdin).`;
   const unreachable = (what: string, f: Failed): DoctorCheck =>
     f.tls
       ? { ...base, ...gitlabTlsUntrusted(who, what, gitlabTarget(zone)) }
@@ -1499,9 +1501,8 @@ async function gitlabIdentityCheck(
         ...base,
         status: 'fail',
         summary: `the reviewer token is the same GitLab user as the author (${user}): GitLab never counts an author's approval of its own merge request`,
-        fix: projectToken
-          ? `Mint the zone's project access tokens again (${mint}, with a short-lived bootstrap personal access token on stdin), so the reviewer token in ${entry} gets its own bot user.`
-          : `Create a second GitLab user (the reviewer bot), make it a Developer on the ${project}, and store its token in ${entry}.`,
+        // The reviewer is always its gitlab-pat (issue #1123): minting never makes its token.
+        fix: `Create a second GitLab user (the reviewer bot), make it a Developer on the ${project}, and store its token in gitlab-pat/${zone.id}/reviewer.`,
       };
   }
   if (!a.permissions.push)
@@ -1544,7 +1545,7 @@ async function gitlabIdentityCheck(
       status: 'warn',
       summary: `${who} user ${user} has ${level} on the ${project}, but the token can't read its own scopes (GET /personal_access_tokens/self), so the scope check did not run`,
       fix: projectToken
-        ? `Check by hand that the project access token in ${entry} has the api scope and neither sudo nor admin_mode (the project's Settings → Access tokens), or mint it again (${mint}).`
+        ? `Check by hand that the project access token in ${entry} has the api scope and neither sudo nor admin_mode (the project's Settings → Access tokens), or mint the zone's author token again (${mint}).`
         : `Check by hand that the token in ${entry} has the api scope and neither sudo nor admin_mode; a personal access token can read itself.`,
     };
   if (projectToken)
@@ -1583,7 +1584,7 @@ function gitlabProjectTokenExpiry(
       ...base,
       status: 'warn',
       summary: `${o.head}${note}; it is the project access token in ${o.entry}, and self-rotation has not replaced it though it is 6 days or less from expiry`,
-      fix: `Look in the server log for the rotation failure of ${o.entry}; if it persists, mint the zone's tokens again with a short-lived bootstrap personal access token (${o.mint}, the bootstrap token on stdin).`,
+      fix: `Look in the server log for the rotation failure of ${o.entry}; if it persists, mint the zone's author token again with a short-lived bootstrap personal access token (${o.mint}, the bootstrap token on stdin).`,
     };
   return {
     ...base,

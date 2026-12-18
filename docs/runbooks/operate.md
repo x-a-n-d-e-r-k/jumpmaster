@@ -391,8 +391,9 @@ left before a token expires, the token rotates itself on GitLab, asking for a ne
 out, and the new token and its expiry are stored back in the entry. A failed rotation leaves the
 entry as it was, writes a line to the server log, and is tried again on the next hourly check.
 
-When rotation stalls, the doctor's `forge.author` or `forge.reviewer` warns that the token is 6
-days or less from expiry and self-rotation has not replaced it. Look in the server log
+When rotation stalls, the doctor's `forge.author` warns that the token is 6 days or less from
+expiry and self-rotation has not replaced it; it is the only check that does, since the reviewer
+is always its `gitlab-pat`. Look in the server log
 (`docker compose logs jumpmaster`) for the rotation failure of that entry; if it persists, mint
 the zone's author token again with a new short-lived bootstrap token.
 

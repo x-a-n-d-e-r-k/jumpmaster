@@ -4861,7 +4861,7 @@ describe('forge.author and forge.reviewer on a GitLab zone (issue #778)', () => 
     seen.push(author, reviewer);
     // The credential checks run over every zone, outside zoneChecks.
     const all = o.vault ? await w.run() : checks;
-    return { author, reviewer, zone: w.zone.id, checks: all };
+    return { author, reviewer, zone: w.zone.id, checks: all, deps: w.deps };
   }
 
   test('passes a Developer author and reviewer whose tokens have the api scope', async () => {
@@ -5206,6 +5206,25 @@ describe('forge.author and forge.reviewer on a GitLab zone (issue #778)', () => 
       expect(late.author.status).toBe('pass');
     });
 
+    test('the 401 and stalled-rotation fixes say to mint the author token again (issue #1129)', async () => {
+      const rejected = await run({
+        kinds: { author: 'gitlab-project-token' },
+        authorUnknown: true,
+      });
+      const stalled = await run({
+        kinds: { author: 'gitlab-project-token' },
+        author: { expiresAt: days(6) },
+      });
+      expect(rejected.author.status).toBe('fail');
+      expect(stalled.author.status).toBe('warn');
+      for (const c of [rejected.author, stalled.author]) {
+        expect(c.fix).toMatch(/author project access token|author token/);
+        expect(c.fix).not.toMatch(/project access tokens again/);
+        expect(c.fix).not.toMatch(/the zone's tokens again/);
+        expect(c.fix).not.toContain(A_TOKEN);
+      }
+    });
+
     test('a token that cannot read its scopes names the project token entry, not a PAT', async () => {
       const { author, zone } = await run({ kinds: PT, author: { tokenSelfStatus: 404 } });
       expect(author.status).toBe('warn');
@@ -5269,6 +5288,33 @@ describe('forge.author and forge.reviewer on a GitLab zone (issue #778)', () => 
       expect(maint.reviewer.fix).toContain('jm-reviewer');
       expect(`${maint.reviewer.summary}\n${maint.reviewer.fix}`).not.toContain(mint(zone));
       expect(maint.reviewer.fix).not.toContain('project path');
+    });
+
+    test('a reviewer gitlab-pat that is the author user fails naming its gitlab-pat, never minting (issue #1129)', async () => {
+      const zone = 'main';
+      const r = await run({
+        reviewer: 'same',
+        vault: {
+          [`gitlab-project-token/${zone}/author`]: formatGitlabProjectTokenValue({
+            token: A_TOKEN,
+            id: TOKEN_ID,
+            projectId: PROJECT_ID,
+            botUserId: 900,
+            expiresAt: '2027-01-30',
+          }),
+          [`gitlab-pat/${zone}/reviewer`]: R_TOKEN,
+          ...leftover(zone),
+        },
+      });
+      // The credentials as resolution makes them: the reviewer is its gitlab-pat.
+      const resolved = r.deps.resolvedGitlabPats?.().get(zone);
+      expect(resolved?.credentials?.author?.kind).toBe('gitlab-project-token');
+      expect(resolved?.credentials?.reviewer?.kind).toBe('gitlab-pat');
+      expect(r.reviewer.status).toBe('fail');
+      expect(r.reviewer.summary).toContain('same GitLab user as the author');
+      expect(r.reviewer.fix).toContain(`gitlab-pat/${zone}/reviewer`);
+      expect(r.reviewer.fix).not.toContain('ctl secrets mint');
+      expect(`${r.reviewer.summary}\n${r.reviewer.fix}`).not.toContain(R_TOKEN);
     });
 
     test('a passing reviewer is not worded as a project token', async () => {
