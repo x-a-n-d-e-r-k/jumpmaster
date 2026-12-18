@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Role } from '@jumpmaster/protocol';
 import {
   type BriefingOption,
+  hasPendingRuling,
   raiseBriefing,
   recordDiagnosis,
   refuteExhaustedWhy,
@@ -147,6 +148,8 @@ export function requestCrewCycle(zoneId: string, now: Date): void {
  * this text, when one was settled.
  */
 export function raiseRefuteExhausted(db: Db, zone: DropZoneConfig, c: CrewIssue, now: Date): void {
+  // Command ruled already and the ruling waits to be applied: don't ask the same question twice.
+  if (hasPendingRuling(db, zone.id, subjectOf(c))) return;
   const label = c.number !== null ? `crew issue #${c.number}` : `crew issue ${c.key}`;
   raiseBriefing(
     db,
@@ -340,6 +343,8 @@ export function nextCrewWork(
   for (const { id } of exhausted) {
     const c = getCrewIssue(db, id);
     if (!c || c.bodySha === null) continue;
+    // Command ruled on it and the ruling waits to be applied: neither arbitrate nor brief it again.
+    if (hasPendingRuling(db, zone.id, subjectOf(c))) continue;
     const subject = issueArbitrationSubject(c.id);
     const row = getArbitration(db, subject, c.bodySha);
     if (row?.state === 'pending') {

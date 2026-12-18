@@ -512,6 +512,22 @@ export function hasOpenBriefing(db: Db, zoneId: string, subject: string): boolea
 }
 
 /**
+ * Whether Command has ruled on a briefing on `subject` and the ruling waits to be applied: neither
+ * applied nor failed. A ruling that failed to apply is not pending, so the question can be asked again.
+ */
+export function hasPendingRuling(db: Db, zoneId: string, subject: string): boolean {
+  return (
+    db
+      .prepare(
+        `SELECT 1 FROM rulings r JOIN briefings b ON b.id = r.briefing_id
+         WHERE r.zone_id = ? AND b.zone_id = ? AND b.subject = ?
+           AND r.applied_at IS NULL AND r.apply_error IS NULL`,
+      )
+      .get(zoneId, zoneId, subject) !== undefined
+  );
+}
+
+/**
  * Who made a ruling: the browser (`session`), `ctl` (`token`) or the chat assistant (`chat`). Only
  * Command's own (`COMMAND_VIAS`) note rides a retried item's next attempt as direction.
  */

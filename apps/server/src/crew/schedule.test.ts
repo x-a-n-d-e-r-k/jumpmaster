@@ -58,6 +58,7 @@ import {
   enqueueCrew,
   MAX_LOST_REFUTE_REFUNDS,
   nextCrewWork,
+  raiseRefuteExhausted,
   requestCrewCycle,
   reviewDisagreement,
 } from './schedule.js';
@@ -2028,5 +2029,83 @@ describe('diagnose and the daily crew cap (#397)', () => {
     const lead = (await enqueue(plus(t0, MIN), capped())) ?? '';
     expect(work(lead).role).toBe('crew-lead');
     expect(crewDropsToday(w.db, 'main', plus(t0, 2 * MIN))).toBe(1);
+  });
+});
+
+describe('an issue Command has just ruled on is not briefed again (#1138)', () => {
+  const allExhausted = () =>
+    listBriefings(w.db, { zoneId: 'main' }).filter((b) => b.kind === 'refute_exhausted');
+  const openExhausted = () => allExhausted().filter((b) => b.state === 'open');
+
+  /** An exhausted issue briefed, and Command's `choice` on it recorded but not applied. */
+  function ruledExhausted(choice: 'promote' | 'reject', key = 'add-docs'): number {
+    const issue = stagedIssue(key);
+    setCrewIssue(w.db, issue, { refuteCount: 2 }, t0);
+    nextCrewWork(w.db, w.zone, t0);
+    const [b] = openExhausted().filter((x) => x.subject === `issue:${issue}`);
+    expect(ruleBriefing(w.db, b?.id ?? -1, choice, '', plus(t0, MIN)).ok).toBe(true);
+    return issue;
+  }
+
+  for (const choice of ['promote', 'reject'] as const) {
+    test(`a ${choice} not yet applied: no second briefing`, () => {
+      ruledExhausted(choice);
+      nextCrewWork(w.db, w.zone, plus(t0, 2 * MIN));
+      expect(openExhausted()).toEqual([]);
+      expect(allExhausted()).toHaveLength(1);
+    });
+  }
+
+  test('a ruling that failed to apply: the briefing is raised again', () => {
+    ruledExhausted('promote');
+    w.db.prepare(`UPDATE rulings SET apply_error = 'boom'`).run();
+    nextCrewWork(w.db, w.zone, plus(t0, 2 * MIN));
+    expect(openExhausted()).toHaveLength(1);
+    expect(allExhausted()).toHaveLength(2);
+  });
+
+  test('a pending ruling on one issue: another exhausted issue is still briefed', () => {
+    const first = ruledExhausted('promote', 'first');
+    const second = stagedIssue('second');
+    setCrewIssue(w.db, second, { refuteCount: 2 }, t0);
+    nextCrewWork(w.db, w.zone, plus(t0, 2 * MIN));
+    expect(openExhausted().map((b) => b.subject)).toEqual([`issue:${second}`]);
+    expect(allExhausted().filter((b) => b.subject === `issue:${first}`)).toHaveLength(1);
+  });
+
+  test('with the arbiter on, an issue with a pending ruling is not arbitrated', () => {
+    const zone: DropZoneConfig = { ...w.zone, crew: { ...crewOn, maxRefute: 2 } };
+    const issue = stagedIssue();
+    insertDrop(
+      w.db,
+      {
+        id: 'ref-v',
+        dropZoneId: 'main',
+        workItemId: null,
+        role: 'refute',
+        state: 'succeeded',
+        inputJson: JSON.stringify({ work: { role: 'refute', crewIssueId: issue }, input: '' }),
+      },
+      plus(t0, -MIN),
+    );
+    updateDrop(w.db, 'ref-v', {
+      resultJson: JSON.stringify({
+        status: 'completed',
+        gates: [],
+        crew: { decision: 'revise', findings: ['fix it'] },
+      }),
+    });
+    setCrewIssue(w.db, issue, { refuteCount: 2 }, t0);
+    expect(nextCrewWork(w.db, zone, t0, true)).toMatchObject({
+      role: 'arbitrate',
+      crewIssueId: issue,
+    });
+    const c = getCrewIssue(w.db, issue);
+    if (!c) throw new Error('no issue');
+    raiseRefuteExhausted(w.db, zone, c, t0);
+    const [b] = openExhausted();
+    expect(ruleBriefing(w.db, b?.id ?? -1, 'promote', '', plus(t0, MIN)).ok).toBe(true);
+    expect(nextCrewWork(w.db, zone, plus(t0, 2 * MIN), true)?.role).not.toBe('arbitrate');
+    expect(openExhausted()).toEqual([]);
   });
 });
