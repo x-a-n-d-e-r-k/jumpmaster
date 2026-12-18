@@ -19,6 +19,7 @@ import { operatorSession, plus, t0, tmpDbFile } from '../test/helpers.js';
 import { gateSecretName } from '../vault/credentials.js';
 import { appEntryName, serializeAppEntry } from '../vault/github-app-entries.js';
 import { GITLAB_READ_BAD_VALUE } from '../vault/gitlab-pat-entries.js';
+import { formatGitlabProjectTokenValue } from '../vault/gitlab-project-token-entries.js';
 import { fingerprintOf, openVault, VAULT_KEY_IN_DATA_DIR } from '../vault/vault.js';
 import { FLAGS_SCRIPT, renderFlagsForm } from './flags.js';
 import { LIVE_MARKER } from './pages.js';
@@ -2791,12 +2792,17 @@ describe("each GitLab zone's project access tokens on the Credentials tab (#1113
     const markup = withoutScripts(html);
     const row = ptRowOf(markup, 'gl', 'reviewer');
     expect(row).toContain('<code>gitlab-project-token/gl/reviewer</code>');
-    expect(row).toContain('<td data-col="set">not used: can be removed</td>');
+    expect(row).toContain('<td data-col="set">not used</td>');
     expect(row).not.toContain('decrypted');
     expect(row).toContain(`<code>${r.meta.fingerprint}</code>`);
     expect(row).toContain(`<td data-col="set-at">${t0.toISOString().slice(0, 10)}</td>`);
     expect(row).toContain('<td data-col="expires">-</td>');
-    expect(row).toContain('<td data-col="in-use">-</td>');
+    expect(row).not.toContain('in use');
+    // Its removal, and the advice to revoke it on GitLab (#1124).
+    expect(row).toContain(
+      '<code>jumpmaster ctl secrets remove gitlab-project-token/gl/reviewer</code>',
+    );
+    expect(row).toContain('revoke the token on GitLab');
     expect(ptRowOf(markup, 'gl', 'author')).toContain('<td data-col="in-use">in use</td>');
     expect(markup.indexOf('data-gitlab-project-token="gl/author"')).toBeLessThan(
       markup.indexOf('data-gitlab-project-token="gl/reviewer"'),
@@ -2814,6 +2820,61 @@ describe("each GitLab zone's project access tokens on the Credentials tab (#1113
     expect(intro).toContain('<code>gitlab-pat/&lt;zone&gt;/reviewer</code>');
     expect(intro).not.toContain('the reviewer for two bots');
     expect(intro).not.toContain("the role's token in use");
+  });
+
+  test('the author row renders; a starter zone with a leftover reviewer entry shows it not used, with the remove command and the advice to revoke; never a token (#1124)', async () => {
+    const w = await world({ dbMode: true, doc: GITLAB_DOC });
+    mintAuthor(w, 'solo');
+    // The store refuses a starter reviewer entry; one left over from two-bot mode sits in the vault.
+    const vault = w.store.vault();
+    if (vault === 'disabled') throw new Error('expected a vault');
+    vault.put(
+      'gitlab-project-token/solo/reviewer',
+      formatGitlabProjectTokenValue({
+        token: LEFTOVER,
+        id: 12,
+        projectId: 7,
+        botUserId: 98,
+        expiresAt: '2027-01-31',
+      }),
+      { now: t0 },
+    );
+    w.store.refreshSecrets();
+    const html = (await w.get('/system/credentials')).body;
+    const markup = withoutScripts(html);
+    const author = ptRowOf(markup, 'solo', 'author');
+    expect(author).toContain('<code>gitlab-project-token/solo/author</code>');
+    expect(author).toContain('<td data-col="set">set</td>');
+    expect(author).toContain('<td data-col="in-use">in use</td>');
+    const row = ptRowOf(markup, 'solo', 'reviewer');
+    expect(row).toContain('<td data-col="set">not used</td>');
+    expect(row).toContain(
+      '<code>jumpmaster ctl secrets remove gitlab-project-token/solo/reviewer</code>',
+    );
+    expect(row).toContain('revoke the token on GitLab');
+    expect(ptRowOf(markup, 'gl', 'author')).toContain('<td data-col="set">not set</td>');
+    expect(markup).not.toContain('data-gitlab-project-token="gl/reviewer"');
+    expect(html).not.toContain(LEFTOVER);
+    expect(html).not.toContain(PROJECT);
+  });
+
+  test("the intro and each Mint form say minting makes the author bot's token only; the reviewer bot uses its gitlab-pat token (#1124)", async () => {
+    const w = await world({ dbMode: true, doc: GITLAB_DOC });
+    const markup = withoutScripts((await w.get('/system/credentials')).body);
+    const at = markup.indexOf('<section id="gitlab-project-tokens">');
+    const intro = markup.slice(at, markup.indexOf('</p>', at));
+    expect(intro).toContain("Minting makes the author bot's token only");
+    expect(intro).toContain('the reviewer bot uses its <code>gitlab-pat</code> token');
+    for (const zone of ['gl', 'solo']) {
+      const form = mintFormOf(markup, zone);
+      expect(form).toContain("mint the author bot's project access token only");
+      expect(form).toContain('The reviewer bot uses its <code>gitlab-pat</code> token');
+    }
+    for (const text of [intro, mintFormOf(markup, 'gl')]) {
+      expect(text).not.toMatch(/reviewer('s)? (project access )?token is minted/);
+      expect(text).not.toContain('and the reviewer');
+      expect(text).not.toContain('for two bots');
+    }
   });
 
   test('one Mint form per GitLab zone: a password field, the api scope, a short expiry, never stored', async () => {

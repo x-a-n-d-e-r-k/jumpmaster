@@ -554,6 +554,105 @@ describe("gitlabProjectTokenViews: each GitLab zone's project access tokens (iss
   });
 });
 
+describe('gitlabProjectTokenViews: the author always, a reviewer only when its entry exists (issue #1124)', () => {
+  test('a starter zone and a two-bot zone without a reviewer entry have the author row only', () => {
+    const w = world();
+    putProjectToken(w, 'gl', 'author');
+    const views = gitlabProjectTokenViews(w.store);
+    expect(views.filter((v) => v.zone === 'solo').map((v) => v.role)).toEqual(['author']);
+    expect(views.filter((v) => v.zone === 'gl').map((v) => v.role)).toEqual(['author']);
+    expect(views.some((v) => v.name.endsWith('/reviewer'))).toBe(false);
+  });
+
+  test.each(['gl', 'solo'])(
+    'a leftover reviewer entry in %s that resolves to nothing is exactly unused',
+    (zone) => {
+      const w = world();
+      putProjectToken(w, zone, 'reviewer');
+      const meta = w.vault.meta(gitlabProjectTokenEntryName(zone, 'reviewer'));
+      expect(meta).toBeDefined();
+      const views = gitlabProjectTokenViews(w.store).filter((v) => v.zone === zone);
+      expect(views.map((v) => v.role)).toEqual(['author', 'reviewer']);
+      const reviewer = views[1];
+      expect(reviewer).toEqual({
+        zone,
+        role: 'reviewer',
+        name: `gitlab-project-token/${zone}/reviewer`,
+        set: false,
+        unused: true,
+        fingerprint: meta?.fingerprint,
+        setAt: t0.toISOString(),
+      });
+      expect(reviewer && 'undecryptable' in reviewer).toBe(false);
+      expect(reviewer && 'inUse' in reviewer).toBe(false);
+      expect(reviewer && 'expiresAt' in reviewer).toBe(false);
+      expect(JSON.stringify(views)).not.toContain(PROJECT);
+    },
+  );
+
+  test('a reviewer entry that wins resolution (stubbed) is shown set, in use, with expiry; never unused', () => {
+    const w = world();
+    putProjectToken(w, 'gl', 'reviewer');
+    const real = w.store.resolvedGitlabPats();
+    const stubbed = new Map(real);
+    stubbed.set('gl', {
+      ...real.get('gl'),
+      reviewer: PROJECT,
+      credentials: {
+        reviewer: {
+          kind: 'gitlab-project-token',
+          tokenId: 11,
+          projectId: 7,
+          expiresAt: '2027-01-31',
+        },
+      },
+    });
+    const spy = vi.spyOn(w.store, 'resolvedGitlabPats').mockReturnValue(stubbed);
+    try {
+      const reviewer = gitlabProjectTokenViews(w.store).find(
+        (v) => v.zone === 'gl' && v.role === 'reviewer',
+      );
+      const meta = w.vault.meta(gitlabProjectTokenEntryName('gl', 'reviewer'));
+      expect(reviewer).toEqual({
+        zone: 'gl',
+        role: 'reviewer',
+        name: 'gitlab-project-token/gl/reviewer',
+        set: true,
+        fingerprint: meta?.fingerprint,
+        setAt: t0.toISOString(),
+        expiresAt: '2027-01-31',
+        inUse: true,
+      });
+      expect(reviewer?.unused).toBeUndefined();
+      expect(JSON.stringify(reviewer)).not.toContain(PROJECT);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  test("an author entry that resolves to nothing is still can't be decrypted, never unused", () => {
+    const w = world();
+    w.vault.put(gitlabProjectTokenEntryName('gl', 'author'), 'not-a-project-token', { now: t0 });
+    w.store.refreshSecrets();
+    const author = gitlabProjectTokenViews(w.store).find(
+      (v) => v.zone === 'gl' && v.role === 'author',
+    );
+    expect(author?.undecryptable).toBe(true);
+    expect(author?.unused).toBeUndefined();
+  });
+
+  test('no view carries a token value', () => {
+    const w = world();
+    putProjectToken(w, 'gl', 'author');
+    putProjectToken(w, 'gl', 'reviewer');
+    putProjectToken(w, 'solo', 'reviewer');
+    const text = JSON.stringify(gitlabProjectTokenViews(w.store));
+    expect(text).not.toContain(PROJECT);
+    expect(text).not.toContain('"value"');
+    expect(text).not.toContain('"token"');
+  });
+});
+
 describe("GET /api/control/secrets lists each GitLab zone's read deploy token (issue #875)", () => {
   type View = { zone: string; role: string };
   const reads = (r: { json: () => { gitlabPats: View[] } }) =>
