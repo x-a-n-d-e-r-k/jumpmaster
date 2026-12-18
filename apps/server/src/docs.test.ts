@@ -440,6 +440,10 @@ describe("runbooks: a GitLab zone's project access tokens (issue #1119)", () => 
     expect(text).toMatch(/GitLab\.com Free/);
     expect(text).toMatch(/ahead of/);
     expect(text).toContain('](#gitlab-project-access-tokens)');
+    // Project tokens serve the author alone (#1127): a two-bot reviewer is its gitlab-pat.
+    expect(text).toMatch(/author only, for starter and two-bot zones alike/);
+    expect(text).toContain('`gitlab-pat/<zone>/reviewer`');
+    expect(text).not.toContain('`gitlab-project-token/<zone>/<role>`');
   });
 
   test('operate.md has a subsection on minting, self-rotation and removal', () => {
@@ -458,16 +462,29 @@ describe("runbooks: a GitLab zone's project access tokens (issue #1119)", () => 
     expect(text).toContain('DELETE /api/control/secrets/gitlab-project-token/');
     expect(text).toMatch(/no \*\*Remove\*\* button/);
     expect(text).toMatch(/not been verified/);
+    // Minting makes the author token only (#1127); a two-bot zone still needs its reviewer PAT,
+    // and a leftover reviewer entry is removed with ctl or the DELETE route.
+    const minting = paragraphOf(operate, '**Minting.**');
+    expect(minting).toMatch(/author token only, for starter and two-bot zones alike/);
+    expect(minting).toContain('`gitlab-pat/<zone>/reviewer`');
+    expect(minting).not.toMatch(/reviewer token \(/);
+    expect(text).toContain('ctl secrets remove gitlab-project-token/<zone>/reviewer');
+    expect(text).toContain('DELETE /api/control/secrets/gitlab-project-token/<zone>/reviewer');
   });
 
-  test("install.md's forge.author and forge.reviewer name the project-token entry and its fixes", () => {
+  test("install.md's forge.author names the project-token entry and its fixes; forge.reviewer its gitlab-pat", () => {
     const author = sectionOf(install, '### `forge.author`').replace(/\s+/g, ' ');
     expect(author).toContain('gitlab-project-token/<zone>/author');
     expect(author).toMatch(/bootstrap/);
     expect(author).toMatch(/6 days or less/);
     expect(author).toMatch(/server log/);
     const reviewer = sectionOf(install, '### `forge.reviewer`').replace(/\s+/g, ' ');
-    expect(reviewer).toContain('gitlab-project-token/<zone>/reviewer');
+    // The reviewer on GitLab is always its gitlab-pat (#1127): no project token ahead of it, no
+    // minting again as its fix.
+    expect(reviewer).toMatch(/always `gitlab-pat\/<zone>\/reviewer`/);
+    expect(reviewer).not.toMatch(/used ahead of `gitlab-pat\/<zone>\/reviewer`/);
+    expect(reviewer).not.toContain('ctl secrets mint');
+    expect(reviewer).not.toMatch(/mint(ing)? the zone's tokens again/);
   });
 
   test('every in-page anchor in operate.md resolves, and its install.md anchors too', () => {

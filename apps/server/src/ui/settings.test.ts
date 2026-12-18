@@ -2701,6 +2701,7 @@ describe("each GitLab zone's project access tokens on the Credentials tab (#1113
   // Made-up tokens, built at run time so no token-shaped literal sits in the tracked file.
   const glpat = (c: string) => ['glpat', c.repeat(20)].join('-');
   const PROJECT = glpat('P');
+  const LEFTOVER = glpat('L');
   const BOOTSTRAP = glpat('B');
   const gitlab = { forge: 'gitlab', gitlab: { baseUrl: 'https://gitlab.example.test' } };
   const GITLAB_DOC = {
@@ -2731,7 +2732,7 @@ describe("each GitLab zone's project access tokens on the Credentials tab (#1113
     return r.meta;
   };
 
-  test('a two-bot zone with the author minted: two rows, the author set, in use, with its expiry; never a token', async () => {
+  test('a two-bot zone with the author minted and no reviewer entry: the author row only, set, in use, with its expiry; never a token', async () => {
     const w = await world({ dbMode: true, doc: GITLAB_DOC });
     const meta = mintAuthor(w);
     const html = (await w.get('/system/credentials')).body;
@@ -2746,15 +2747,8 @@ describe("each GitLab zone's project access tokens on the Credentials tab (#1113
     expect(author).toContain(`<td data-col="set-at">${t0.toISOString().slice(0, 10)}</td>`);
     expect(author).toContain('<td data-col="expires">2027-01-31</td>');
     expect(author).toContain('<td data-col="in-use">in use</td>');
-    const reviewer = ptRowOf(markup, 'gl', 'reviewer');
-    expect(reviewer).toContain('<code>gitlab-project-token/gl/reviewer</code>');
-    expect(reviewer).toContain('<td data-col="set">not set</td>');
-    expect(reviewer).toContain('<td data-col="fingerprint">-</td>');
-    expect(reviewer).toContain('<td data-col="expires">-</td>');
-    expect(reviewer).toContain('<td data-col="in-use">-</td>');
-    expect(markup.indexOf('data-gitlab-project-token="gl/author"')).toBeLessThan(
-      markup.indexOf('data-gitlab-project-token="gl/reviewer"'),
-    );
+    // Project tokens serve the author alone (#1127): no reviewer row while no entry exists.
+    expect(markup).not.toContain('data-gitlab-project-token="gl/reviewer"');
     expect(html).not.toContain(PROJECT);
     // The gitlab-pat section is still there, as it was.
     expect(markup).toContain('<section id="gitlab-pats"><h3>GitLab tokens</h3>');
@@ -2781,6 +2775,45 @@ describe("each GitLab zone's project access tokens on the Credentials tab (#1113
     expect(row).toContain('<td data-col="set">can&#39;t be decrypted</td>');
     expect(row).toContain(`<code>${fingerprintOf('not-a-project-token')}</code>`);
     expect(row).toContain('<td data-col="in-use">-</td>');
+  });
+
+  test("a leftover, parseable reviewer entry reads as not used and removable, never as can't be decrypted; never its token (#1127)", async () => {
+    const w = await world({ dbMode: true, doc: GITLAB_DOC });
+    mintAuthor(w);
+    const r = w.store.putGitlabProjectToken('gl', 'reviewer', LEFTOVER, {
+      id: 12,
+      projectId: 7,
+      botUserId: 98,
+      expiresAt: '2027-01-31',
+    });
+    if (!r.ok) throw new Error(JSON.stringify(r));
+    const html = (await w.get('/system/credentials')).body;
+    const markup = withoutScripts(html);
+    const row = ptRowOf(markup, 'gl', 'reviewer');
+    expect(row).toContain('<code>gitlab-project-token/gl/reviewer</code>');
+    expect(row).toContain('<td data-col="set">not used: can be removed</td>');
+    expect(row).not.toContain('decrypted');
+    expect(row).toContain(`<code>${r.meta.fingerprint}</code>`);
+    expect(row).toContain(`<td data-col="set-at">${t0.toISOString().slice(0, 10)}</td>`);
+    expect(row).toContain('<td data-col="expires">-</td>');
+    expect(row).toContain('<td data-col="in-use">-</td>');
+    expect(ptRowOf(markup, 'gl', 'author')).toContain('<td data-col="in-use">in use</td>');
+    expect(markup.indexOf('data-gitlab-project-token="gl/author"')).toBeLessThan(
+      markup.indexOf('data-gitlab-project-token="gl/reviewer"'),
+    );
+    expect(html).not.toContain(LEFTOVER);
+    expect(html).not.toContain(PROJECT);
+  });
+
+  test('the section says project tokens serve the author only; a two-bot reviewer is its gitlab-pat (#1127)', async () => {
+    const w = await world({ dbMode: true, doc: GITLAB_DOC });
+    const markup = withoutScripts((await w.get('/system/credentials')).body);
+    const at = markup.indexOf('<section id="gitlab-project-tokens">');
+    const intro = markup.slice(at, markup.indexOf('</p>', at));
+    expect(intro).toContain('serve the author only');
+    expect(intro).toContain('<code>gitlab-pat/&lt;zone&gt;/reviewer</code>');
+    expect(intro).not.toContain('the reviewer for two bots');
+    expect(intro).not.toContain("the role's token in use");
   });
 
   test('one Mint form per GitLab zone: a password field, the api scope, a short expiry, never stored', async () => {

@@ -28,9 +28,9 @@ import {
   type GitlabProjectTokenValue,
   gitlabProjectTokenEntryName,
 } from '../vault/gitlab-project-token-entries.js';
-import { fingerprintOf, openVault, type Vault } from '../vault/vault.js';
+import { fingerprintOf, openVault, type Vault, VaultKeyError } from '../vault/vault.js';
 import { type ControlDeps, registerControlRoutes } from './control.js';
-import { registerSecretRoutes } from './secrets.js';
+import { gitlabProjectTokenViews, registerSecretRoutes } from './secrets.js';
 
 const TOKEN = 'o'.repeat(32);
 const HOST = '127.0.0.1:7420';
@@ -645,5 +645,90 @@ describe('the project token test is a replaceable route dependency (issue #1109)
     );
     expect(w.vault.meta('gitlab-project-token/gl/author')?.testResult).toBe('minted');
     expect(audits).toEqual([]);
+  });
+});
+
+describe('gitlabProjectTokenViews: a two-bot reviewer entry is a leftover (issue #1127)', () => {
+  test('a parseable leftover reviewer entry, with the reviewer gitlab-pat set: neither undecryptable nor in use, but leftover; never its token', () => {
+    const w = world();
+    putPat(w, 'gl', 'reviewer', PAT_REVIEWER);
+    putProjectToken(w, 'gl', 'author', valueOf(PT_AUTHOR, w.authorBot.id));
+    putProjectToken(w, 'gl', 'reviewer', valueOf(PT_REVIEWER, w.reviewerBot.id));
+    const views = gitlabProjectTokenViews(w.store).filter((v) => v.zone === 'gl');
+    const meta = w.vault.meta(gitlabProjectTokenEntryName('gl', 'reviewer'));
+    expect(meta).toBeDefined();
+    const reviewer = views.find((v) => v.role === 'reviewer');
+    expect(reviewer).toEqual({
+      zone: 'gl',
+      role: 'reviewer',
+      name: 'gitlab-project-token/gl/reviewer',
+      set: false,
+      leftover: true,
+      fingerprint: meta?.fingerprint,
+      setAt: t0.toISOString(),
+    });
+    expect(reviewer?.undecryptable).toBeUndefined();
+    expect(reviewer?.inUse).toBeUndefined();
+    expect(views.find((v) => v.role === 'author')?.inUse).toBe(true);
+    expectNoSecrets(w, [JSON.stringify(views)]);
+  });
+
+  test('an unparseable or undecryptable reviewer entry still reads as undecryptable', () => {
+    const w = world();
+    putPat(w, 'gl', 'reviewer', PAT_REVIEWER);
+    putProjectToken(w, 'gl', 'reviewer', 'not-a-project-token');
+    const unparseable = gitlabProjectTokenViews(w.store).find(
+      (v) => v.zone === 'gl' && v.role === 'reviewer',
+    );
+    expect(unparseable).toEqual({
+      zone: 'gl',
+      role: 'reviewer',
+      name: 'gitlab-project-token/gl/reviewer',
+      set: false,
+      undecryptable: true,
+      fingerprint: fingerprintOf('not-a-project-token'),
+      setAt: t0.toISOString(),
+    });
+    expect(unparseable?.leftover).toBeUndefined();
+
+    putProjectToken(w, 'gl', 'reviewer', valueOf(PT_REVIEWER, w.reviewerBot.id));
+    const get = w.vault.get.bind(w.vault);
+    const spy = vi.spyOn(w.vault, 'get').mockImplementation((name: string) => {
+      if (name === gitlabProjectTokenEntryName('gl', 'reviewer'))
+        throw new VaultKeyError('the vault key does not open this entry');
+      return get(name);
+    });
+    try {
+      const undecryptable = gitlabProjectTokenViews(w.store).find(
+        (v) => v.zone === 'gl' && v.role === 'reviewer',
+      );
+      expect(undecryptable?.undecryptable).toBe(true);
+      expect(undecryptable?.leftover).toBeUndefined();
+      expect(undecryptable?.inUse).toBeUndefined();
+      expectNoSecrets(w, [JSON.stringify(undecryptable)]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  test('a two-bot zone with no reviewer entry has no reviewer view; the author view is unchanged', () => {
+    const w = world();
+    putPat(w, 'gl', 'reviewer', PAT_REVIEWER);
+    putProjectToken(w, 'gl', 'author', valueOf(PT_AUTHOR, w.authorBot.id));
+    const views = gitlabProjectTokenViews(w.store).filter((v) => v.zone === 'gl');
+    const meta = w.vault.meta(gitlabProjectTokenEntryName('gl', 'author'));
+    expect(views).toEqual([
+      {
+        zone: 'gl',
+        role: 'author',
+        name: 'gitlab-project-token/gl/author',
+        set: true,
+        fingerprint: meta?.fingerprint,
+        setAt: t0.toISOString(),
+        expiresAt: '2027-01-31',
+        inUse: true,
+      },
+    ]);
+    expectNoSecrets(w, [JSON.stringify(views)]);
   });
 });
