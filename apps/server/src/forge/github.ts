@@ -356,6 +356,8 @@ export type IssueStateReason = 'completed' | 'not_planned' | 'duplicate' | 'reop
 const STATE_REASONS: readonly string[] = ['completed', 'not_planned', 'duplicate', 'reopened'];
 
 export type IssueFacts = {
+  /** The issue's title, when the forge names one. */
+  title?: string;
   body: string;
   state: 'open' | 'closed';
   /** GitHub's `state_reason`, when it names one we know: `completed` for a close as completed. */
@@ -1272,6 +1274,7 @@ export class GitHubForge implements Forge {
         issue_number: number,
       });
       return {
+        ...(typeof data.title === 'string' ? { title: data.title } : {}),
         body: data.body ?? '',
         state: data.state === 'open' ? 'open' : 'closed',
         ...(typeof data.state_reason === 'string' && STATE_REASONS.includes(data.state_reason)

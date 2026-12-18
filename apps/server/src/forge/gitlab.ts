@@ -563,6 +563,7 @@ export class GitLabForge implements Forge {
     // A plain close reads as completed; a moved issue (closed by the move) does not.
     const completed = state === 'closed' && (i.moved_to_id ?? null) === null;
     return {
+      title: i.title,
       body: i.description ?? '',
       state,
       ...(completed ? { stateReason: 'completed' as const } : {}),

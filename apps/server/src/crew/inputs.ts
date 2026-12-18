@@ -288,15 +288,113 @@ function rejectedIssuesText(
   if (rows.length === 0)
     return 'No issue of the current objective was rejected in the last 7 days.';
   const scrub = [...secrets, ...serverScrubSet.values()];
-  return rows
-    .map((c) => {
-      const reason = [...redact(rejectionReason(db, c), scrub)]
-        .slice(0, MAX_REJECTION_REASON)
-        .join('');
-      const number = c.number !== null ? ` (#${c.number})` : '';
-      return `- ${c.key}: ${c.title}${number}\n  Reason:\n${reason}`;
-    })
-    .join('\n\n');
+  return rows.map((c) => rejectedLine(db, c, scrub)).join('\n\n');
+}
+
+/** One rejected crew issue with its reason, redacted with `scrub` and cut to `MAX_REJECTION_REASON`. */
+function rejectedLine(db: Db, c: CrewIssue, scrub: string[]): string {
+  const reason = cutChars(redact(rejectionReason(db, c), scrub), MAX_REJECTION_REASON);
+  const number = c.number !== null ? ` (#${c.number})` : '';
+  return `- ${c.key}: ${c.title}${number}\n  Reason:\n${reason}`;
+}
+
+/** The most issues the current objective names that the lead's input shows (#1121). */
+export const MAX_NAMED_ISSUES = 10;
+/** The most characters of one named issue's body the lead sees. */
+export const MAX_NAMED_ISSUE_CHARS = 4000;
+
+/**
+ * The distinct issue numbers `text` names as `#<digits>`, in order of first appearance, at most
+ * `MAX_NAMED_ISSUES`.
+ */
+export function namedIssueNumbers(text: string): number[] {
+  const seen: number[] = [];
+  for (const m of text.matchAll(/#(\d+)/g)) {
+    const n = Number(m[1]);
+    if (!Number.isSafeInteger(n) || n <= 0 || seen.includes(n)) continue;
+    seen.push(n);
+    if (seen.length === MAX_NAMED_ISSUES) break;
+  }
+  return seen;
+}
+
+/**
+ * The rejected crew issues about named issue `n` (#1121), of any age, newest first, at most
+ * `MAX_REJECTED_SHOWN`: those filed while triaging it (`triage:#n`), and those of the current
+ * objective whose title or body names `#n`.
+ */
+function rejectedAbout(db: Db, zoneId: string, objective: string, n: number): CrewIssue[] {
+  const names = new RegExp(`#${n}(?!\\d)`);
+  return (
+    db
+      .prepare(
+        `SELECT id FROM crew_issues WHERE zone_id = ? AND state = 'rejected'
+           AND objective IN (?, ?) ORDER BY updated_at DESC, id DESC`,
+      )
+      .all(zoneId, `triage:#${n}`, objective) as { id: number }[]
+  )
+    .flatMap((r) => getCrewIssue(db, r.id) ?? [])
+    .filter((c) => c.objective === `triage:#${n}` || names.test(`${c.title}\n${c.body}`))
+    .slice(0, MAX_REJECTED_SHOWN);
+}
+
+/**
+ * The issues the current objective names (#1121), each read from the forge whether open or
+ * closed, with the rejected crew issues about it. An issue by an untrusted author (or whose trust
+ * lookup fails) shows only its number; a failed read shows one line and never fails the input.
+ * Returns the text and the numbers whose issue it shows, which `open-issues` then leaves out.
+ */
+async function namedIssuesText(
+  db: Db,
+  forges: ForgePair,
+  zoneId: string,
+  objective: { key: string; title: string; body: string } | null,
+  trusted: (author: string) => Promise<boolean>,
+  scrub: string[],
+): Promise<{ text: string; shown: Set<number> }> {
+  const shown = new Set<number>();
+  if (objective === null) return { text: 'No objective is open.', shown };
+  const numbers = namedIssueNumbers(`${objective.title}\n${objective.body}`);
+  if (numbers.length === 0) return { text: 'The current objective names no issues.', shown };
+  const entries: string[] = [];
+  for (const n of numbers) {
+    let head: string;
+    try {
+      const issue = await forges.author.getIssue(n);
+      if (issue === null) head = `Issue #${n}: Not found on the forge.`;
+      else if (issue.pullRequest) head = `Issue #${n}: A pull request, not an issue.`;
+      else if (issue.author === undefined || !(await trusted(issue.author)))
+        head = `Issue #${n}: Not shown: opened by an untrusted author.`;
+      else {
+        shown.add(n);
+        const body = issue.body.trim();
+        const cut = cutChars(body, MAX_NAMED_ISSUE_CHARS);
+        head = [
+          `Issue #${n} (${issue.state}): ${issue.title ?? '(no title)'}`,
+          `Labels: ${issue.labels.join(', ') || '(none)'}`,
+          '',
+          cut,
+          ...(cut.length < body.length
+            ? [`[body cut to ${MAX_NAMED_ISSUE_CHARS} characters]`]
+            : []),
+        ].join('\n');
+      }
+    } catch {
+      head = `Issue #${n}: Could not be read from the forge.`;
+    }
+    const rejected = rejectedAbout(db, zoneId, objective.key, n);
+    entries.push(
+      rejected.length === 0
+        ? head
+        : [
+            head,
+            '',
+            `Rejected crew issues about #${n}:`,
+            ...rejected.map((c) => rejectedLine(db, c, scrub)),
+          ].join('\n'),
+    );
+  }
+  return { text: entries.join('\n\n---\n\n'), shown };
 }
 
 /** The most `Needs Command: ` lines the lead sees under one crew issue (#800). */
@@ -400,16 +498,24 @@ export async function crewLeadInput(
     (i) =>
       !known.has(i.number) && !isCrewFiled(i, zone) && !i.labels.includes(zone.crew.stagedLabel),
   );
+  // One lookup per author per input, shared by the named and the open issues.
   const trust = new Map<string, boolean>();
-  for (const author of new Set(open.map((i) => i.author))) {
+  const trusted = async (author: string): Promise<boolean> => {
+    const known = trust.get(author);
+    if (known !== undefined) return known;
+    let ok = false; // a failed lookup counts as untrusted
     try {
-      trust.set(author, await forges.author.isTrusted(author));
-    } catch {
-      trust.set(author, false); // a failed lookup counts as untrusted
-    }
-  }
-  const shown = open.filter((i) => trust.get(i.author)).sort((a, b) => a.number - b.number);
-  const hidden = open.length - shown.length;
+      ok = await forges.author.isTrusted(author);
+    } catch {}
+    trust.set(author, ok);
+    return ok;
+  };
+  const named = await namedIssuesText(db, forges, zone.id, current, trusted, scrub);
+  for (const author of new Set(open.map((i) => i.author))) await trusted(author);
+  const shown = open
+    .filter((i) => trust.get(i.author) && !named.shown.has(i.number))
+    .sort((a, b) => a.number - b.number);
+  const hidden = open.filter((i) => !trust.get(i.author)).length;
   const issuesText = [
     hidden === 1
       ? '1 open issue by an untrusted author is not shown.'
@@ -463,6 +569,12 @@ export async function crewLeadInput(
       name: 'goal-changes',
       kind: 'trusted',
       text: goalChangesText(db, zone.id),
+    },
+    {
+      title: 'Issues the current objective names',
+      name: 'named-issues',
+      kind: 'data',
+      text: named.text,
     },
     {
       title: 'Ruled briefings',

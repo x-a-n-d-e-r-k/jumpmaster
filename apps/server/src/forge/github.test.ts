@@ -1669,6 +1669,7 @@ describe('GitHubForge issue writes', () => {
       .get('/repos/o/r/issues/9')
       .reply(200, issue(9, { state: 'closed', body: null }));
     expect(await f.getIssue(9)).toEqual({
+      title: 't9',
       body: '',
       state: 'closed',
       labels: ['agent-ready', 'plain'],

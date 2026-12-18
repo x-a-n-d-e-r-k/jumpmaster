@@ -110,6 +110,7 @@ describe('reads', () => {
     gl.seedIssue({ iid: 5, title: 'a', description: 'hello', labels: ['x', 'y'], author: 'other' });
     gl.seedIssue({ iid: 6, title: 'b', state: 'closed', author: 'agent' });
     expect(await forge.getIssue(5)).toEqual({
+      title: 'a',
       body: 'hello',
       state: 'open',
       labels: ['x', 'y'],
@@ -117,6 +118,7 @@ describe('reads', () => {
     });
     const closed = await forge.getIssue(6);
     expect(closed).toEqual({
+      title: 'b',
       body: '',
       state: 'closed',
       stateReason: 'completed',
