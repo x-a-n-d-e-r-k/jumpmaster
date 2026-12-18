@@ -121,6 +121,20 @@ const drop: Drop = {
 };
 
 describe('renderHome', () => {
+  test('with a Needs you row, Needs you and Projects are adjacent .card sections (#1135)', () => {
+    const html = renderHome({
+      zones: [z],
+      items: [],
+      drops: [],
+      doctorFails: [{ zoneId: 'main', id: 'zone.labels', summary: 'labels missing' }],
+    });
+    const at = html.indexOf('<section id="waiting-on-you"');
+    expect(at).toBeGreaterThan(-1);
+    expect(html.slice(at)).toMatch(/^<section id="waiting-on-you" class="card attention">/);
+    const end = html.indexOf('</section>', at) + '</section>'.length;
+    expect(html.slice(end)).toMatch(/^<section id="projects" class="card">/);
+  });
+
   test("Capacity shows each stick's troopers busy out of its total, escaped, an offline one marked (#625)", () => {
     const now = new Date('2026-01-01T00:00:30.000Z');
     const html = renderHome({
