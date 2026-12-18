@@ -2071,11 +2071,10 @@ reviewer is Maintainer or above (a Maintainer can edit the approval rules its ow
 checked against) or is the same GitLab user as the author (GitLab never counts an author's
 approval of its own merge request).
 
-The reviewer on GitLab is always `gitlab-pat/<zone>/reviewer`, a bot-user personal access token:
-project access tokens serve the author only, and minting never makes a reviewer token. When the
-reviewer is the same GitLab user as the author, set `gitlab-pat/<zone>/reviewer` to a token of
-another bot user. A `gitlab-project-token/<zone>/reviewer` entry left from an earlier mint is not
-used; remove it with `jumpmaster ctl secrets remove gitlab-project-token/<zone>/reviewer`.
+On a GitLab zone the reviewer's checks and fixes always use `gitlab-pat/<zone>/reviewer`, a
+bot-user personal access token: project access tokens serve the author only. When the reviewer is
+the same GitLab user as the author, set `gitlab-pat/<zone>/reviewer` to a token of another bot
+user.
 
 ### `forge.author-reads`
 

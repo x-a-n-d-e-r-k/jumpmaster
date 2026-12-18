@@ -443,7 +443,8 @@ describe("runbooks: a GitLab zone's project access tokens (issue #1119)", () => 
     // Project tokens serve the author alone (#1127): a two-bot reviewer is its gitlab-pat.
     expect(text).toMatch(/author only, for starter and two-bot zones alike/);
     expect(text).toContain('`gitlab-pat/<zone>/reviewer`');
-    expect(text).not.toContain('`gitlab-project-token/<zone>/<role>`');
+    expect(text).toContain('gitlab-project-token/<zone>/author');
+    expect(text).not.toContain('gitlab-project-token/<zone>/<role>');
   });
 
   test('operate.md has a subsection on minting, self-rotation and removal', () => {
@@ -467,7 +468,7 @@ describe("runbooks: a GitLab zone's project access tokens (issue #1119)", () => 
     const minting = paragraphOf(operate, '**Minting.**');
     expect(minting).toMatch(/author token only, for starter and two-bot zones alike/);
     expect(minting).toContain('`gitlab-pat/<zone>/reviewer`');
-    expect(minting).not.toMatch(/reviewer token \(/);
+    expect(minting).not.toContain('reviewer token');
     expect(text).toContain('ctl secrets remove gitlab-project-token/<zone>/reviewer');
     expect(text).toContain('DELETE /api/control/secrets/gitlab-project-token/<zone>/reviewer');
   });
@@ -482,6 +483,13 @@ describe("runbooks: a GitLab zone's project access tokens (issue #1119)", () => 
     expect(rotation).toContain('`forge.author`');
     expect(rotation).not.toContain('forge.reviewer');
     expect(rotation).toMatch(/mint the zone's author token again/);
+    expect(paragraphOf(operate, '**Self-rotation.**')).not.toContain('forge.reviewer');
+  });
+
+  test("operate.md's Approval rules keep the reviewer on its gitlab-pat (#1125)", () => {
+    const text = paragraphOf(operate, '**Approval rules.**');
+    expect(text).toMatch(/not been verified/);
+    expect(text).toContain('gitlab-pat/<zone>/reviewer');
   });
 
   test("install.md's forge.author names the project-token entry and its fixes; forge.reviewer its gitlab-pat", () => {
@@ -493,7 +501,9 @@ describe("runbooks: a GitLab zone's project access tokens (issue #1119)", () => 
     const reviewer = sectionOf(install, '### `forge.reviewer`').replace(/\s+/g, ' ');
     // The reviewer on GitLab is always its gitlab-pat (#1127): no project token ahead of it, no
     // minting again as its fix.
-    expect(reviewer).toMatch(/always `gitlab-pat\/<zone>\/reviewer`/);
+    expect(reviewer).toMatch(/always use `gitlab-pat\/<zone>\/reviewer`/);
+    expect(reviewer).toContain('gitlab-pat/<zone>/reviewer');
+    expect(reviewer).not.toContain('gitlab-project-token/<zone>/reviewer');
     expect(reviewer).not.toMatch(/used ahead of `gitlab-pat\/<zone>\/reviewer`/);
     expect(reviewer).not.toContain('ctl secrets mint');
     expect(reviewer).not.toMatch(/mint(ing)? the zone's tokens again/);
