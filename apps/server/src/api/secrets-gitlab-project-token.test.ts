@@ -663,7 +663,7 @@ describe('gitlabProjectTokenViews: a two-bot reviewer entry is a leftover (issue
       role: 'reviewer',
       name: 'gitlab-project-token/gl/reviewer',
       set: false,
-      leftover: true,
+      unused: true,
       fingerprint: meta?.fingerprint,
       setAt: t0.toISOString(),
     });
@@ -689,7 +689,7 @@ describe('gitlabProjectTokenViews: a two-bot reviewer entry is a leftover (issue
       fingerprint: fingerprintOf('not-a-project-token'),
       setAt: t0.toISOString(),
     });
-    expect(unparseable?.leftover).toBeUndefined();
+    expect(unparseable?.unused).toBeUndefined();
 
     putProjectToken(w, 'gl', 'reviewer', valueOf(PT_REVIEWER, w.reviewerBot.id));
     const get = w.vault.get.bind(w.vault);
@@ -703,7 +703,7 @@ describe('gitlabProjectTokenViews: a two-bot reviewer entry is a leftover (issue
         (v) => v.zone === 'gl' && v.role === 'reviewer',
       );
       expect(undecryptable?.undecryptable).toBe(true);
-      expect(undecryptable?.leftover).toBeUndefined();
+      expect(undecryptable?.unused).toBeUndefined();
       expect(undecryptable?.inUse).toBeUndefined();
       expectNoSecrets(w, [JSON.stringify(undecryptable)]);
     } finally {

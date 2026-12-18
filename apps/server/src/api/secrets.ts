@@ -327,11 +327,12 @@ export function gitlabPatViews(
 }
 
 /**
- * A GitLab zone's `gitlab-project-token` entry as the Credentials tab shows it (issue #1113):
- * never its value. `expiresAt` and `inUse` come from the role's resolved credential, present only
- * when the project token won the role. `leftover` marks a two-bot zone's decryptable, parseable
- * reviewer entry, which nothing uses since project tokens serve the author alone (#1123, #1127):
- * it can be removed.
+ * A GitLab zone's `gitlab-project-token` entry as the Credentials tab shows it (issues #1113,
+ * #1124): never its value. `expiresAt` and `inUse` come from the role's resolved credential,
+ * present only when the project token won the role. Project tokens serve the author alone
+ * (#1123), so a reviewer entry the vault holds that did not win the reviewer role reads as
+ * `unused`: nothing uses it and it can be removed. An author entry that resolved no project token
+ * reads as `undecryptable`.
  */
 export type GitlabProjectTokenView = {
   zone: string;
@@ -339,7 +340,7 @@ export type GitlabProjectTokenView = {
   name: string;
   set: boolean;
   undecryptable?: true;
-  leftover?: true;
+  unused?: true;
   fingerprint?: string;
   setAt?: string;
   expiresAt?: string;
@@ -359,11 +360,13 @@ function projectTokenEntryReadable(vault: Vault, name: string): boolean {
 }
 
 /**
- * Each GitLab zone's `gitlab-project-token` entries, in zone order: the author, and a two-bot
- * zone's reviewer only when the vault holds one. Project tokens serve the author alone, so a
- * reviewer entry that decrypts and parses reads as a leftover; one that doesn't reads as
- * undecryptable, as does an author entry the vault holds that resolved no project token.
- * Never a value; no views for a GitHub zone.
+ * Each GitLab zone's `gitlab-project-token` entries, in zone order: the author always, and the
+ * reviewer only when the vault holds `gitlab-project-token/<zone>/reviewer`, starter and two-bot
+ * zones alike. Project tokens serve the author alone, so a reviewer entry that did not win the
+ * reviewer role's resolution reads as `unused` (one that doesn't decrypt or parse still reads as
+ * undecryptable, #1127); one that did win is shown set and in use, as the author is. An author
+ * entry the vault holds that resolved no project token reads as undecryptable. Never a value; no
+ * views for a GitHub zone.
  */
 export function gitlabProjectTokenViews(
   store: Pick<ConfigStore, 'vault' | 'current' | 'resolvedGitlabPats'>,
@@ -374,33 +377,33 @@ export function gitlabProjectTokenViews(
     .current()
     .dropZones.filter((z) => forgeKind(z) === 'gitlab')
     .flatMap((z) =>
-      GITLAB_PAT_ROLES.filter((role) => role === 'author' || z.identity !== 'starter').flatMap(
-        (role): GitlabProjectTokenView[] => {
-          const name = gitlabProjectTokenEntryName(z.id, role);
-          const meta = vault === 'disabled' ? undefined : vault.meta(name);
-          const stored = meta ? { fingerprint: meta.fingerprint, setAt: meta.createdAt } : {};
-          if (role === 'reviewer') {
-            if (!meta || vault === 'disabled') return [];
-            const state = projectTokenEntryReadable(vault, name)
-              ? { leftover: true as const }
-              : { undecryptable: true as const };
-            return [{ zone: z.id, role, name, set: false, ...state, ...stored }];
-          }
-          const c = resolved.get(z.id)?.credentials?.[role];
-          const won = c?.kind === 'gitlab-project-token' ? c : undefined;
-          return [
-            {
-              zone: z.id,
-              role,
-              name,
-              set: won !== undefined,
-              ...(meta && !won ? { undecryptable: true as const } : {}),
-              ...stored,
-              ...(won ? { expiresAt: won.expiresAt, inUse: true as const } : {}),
-            },
-          ];
-        },
-      ),
+      GITLAB_PAT_ROLES.flatMap((role): GitlabProjectTokenView[] => {
+        const name = gitlabProjectTokenEntryName(z.id, role);
+        const meta = vault === 'disabled' ? undefined : vault.meta(name);
+        const stored = meta ? { fingerprint: meta.fingerprint, setAt: meta.createdAt } : {};
+        const c = resolved.get(z.id)?.credentials?.[role];
+        const won = c?.kind === 'gitlab-project-token' ? c : undefined;
+        const inUse = won ? { expiresAt: won.expiresAt, inUse: true as const } : {};
+        if (role === 'reviewer') {
+          if (!meta || vault === 'disabled') return [];
+          if (won) return [{ zone: z.id, role, name, set: true, ...stored, ...inUse }];
+          const state = projectTokenEntryReadable(vault, name)
+            ? { unused: true as const }
+            : { undecryptable: true as const };
+          return [{ zone: z.id, role, name, set: false, ...state, ...stored }];
+        }
+        return [
+          {
+            zone: z.id,
+            role,
+            name,
+            set: won !== undefined,
+            ...(meta && !won ? { undecryptable: true as const } : {}),
+            ...stored,
+            ...inUse,
+          },
+        ];
+      }),
     );
 }
 
