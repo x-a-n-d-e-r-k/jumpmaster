@@ -32,19 +32,23 @@ your-org/your-repo` does the same from a terminal (`--preset`, `--identity start
 (`https://gitlab.example.com/group/project`). GitLab has no detection yet: Detect only reads the
 URL, and you choose the stack and add the checks yourself. The page takes no GitLab token; the
 project runs only once its bot tokens are in the vault: the author's, plus the reviewer's for two
-bots. They are one of two kinds:
+bots. The author's token is one of two kinds:
 
-- project access tokens, minted by the server from a bootstrap token you paste once, in
-  `gitlab-project-token/<zone>/<role>` ([GitLab project access
-  tokens](#gitlab-project-access-tokens)). They rotate themselves before they expire.
-- bot-user personal access tokens, in `gitlab-pat/<zone>/<role>`. Set them under System,
-  Credentials, in **GitLab tokens** (each entry has **Set**, **Test** and **Remove**, behind your
-  passphrase), or with `jumpmaster ctl secrets set gitlab-pat/<zone>/<role>`.
+- a project access token, minted by the server from a bootstrap token you paste once, in
+  `gitlab-project-token/<zone>/author` ([GitLab project access
+  tokens](#gitlab-project-access-tokens)). It rotates itself before it expires.
+- a bot-user personal access token, in `gitlab-pat/<zone>/author`.
 
-Choose project access tokens where the GitLab instance has them: on a self-managed instance any
-license has them, and on GitLab.com they need Premium or Ultimate. On GitLab.com Free use
-`gitlab-pat`. When a role has both, the `gitlab-project-token` entry is used ahead of the zone's
-`gitlab-pat` entry for that role.
+Project access tokens serve the author only, for starter and two-bot zones alike. A two-bot zone's
+reviewer is always a bot-user personal access token in `gitlab-pat/<zone>/reviewer`, even when
+the author is a project access token. Set `gitlab-pat` tokens under System, Credentials, in
+**GitLab tokens** (each entry has **Set**, **Test** and **Remove**, behind your passphrase), or
+with `jumpmaster ctl secrets set gitlab-pat/<zone>/<role>`.
+
+Choose a project access token for the author where the GitLab instance has them: on a
+self-managed instance any license has them, and on GitLab.com they need Premium or Ultimate. On
+GitLab.com Free use `gitlab-pat`. When the author has both, the `gitlab-project-token` entry is
+used ahead of the zone's `gitlab-pat/<zone>/author` entry.
 
 **Resume.** A zone id that was removed keeps its history (issues, drops, GitHub writes, crew issues,
 goals). Adding the same id again is refused until you choose to resume it: the page says what
@@ -359,11 +363,13 @@ stored.
 
 ### GitLab project access tokens
 
-A GitLab zone's bots can be project access tokens the server mints and rotates itself, instead of
-bot-user personal access tokens (`gitlab-pat`): see [A GitLab project](#add-a-project) for when to
-choose which. Each is kept in the vault as `gitlab-project-token/<zone>/<role>`.
+A GitLab zone's author can be a project access token the server mints and rotates itself, instead
+of a bot-user personal access token (`gitlab-pat`): see [A GitLab project](#add-a-project) for
+when to choose which. It is kept in the vault as `gitlab-project-token/<zone>/author`. Project
+access tokens serve the author only: a two-bot zone's reviewer is always its bot-user token in
+`gitlab-pat/<zone>/reviewer`, so set that entry too.
 
-**The bootstrap token.** To mint them, create a personal access token on GitLab that:
+**The bootstrap token.** To mint it, create a personal access token on GitLab that:
 
 - has the `api` scope;
 - belongs to a user with the Maintainer or Owner role on the project;
@@ -373,11 +379,12 @@ choose which. Each is kept in the vault as `gitlab-project-token/<zone>/<role>`.
 access tokens** (behind your passphrase), or give it to `jumpmaster ctl secrets mint
 gitlab-project-token/<zone>`, on stdin or at the hidden prompt the command shows; never in argv.
 The control API's route is `POST /api/control/secrets/gitlab-project-token/<zone>/mint`. The
-server uses the bootstrap token once, to mint the zone's author token and, for a two-bot zone,
-its reviewer token (a starter zone gets the author only), both at the Developer role with the
-`api` and `self_rotate` scopes. It stores each minted token in its entry and forgets the
-bootstrap token: it is never stored. You may revoke the bootstrap token on GitLab afterwards.
-Minting again replaces the zone's entries with new tokens.
+server uses the bootstrap token once, to mint the zone's author token only, for starter and
+two-bot zones alike, at the Developer role with the `api` and `self_rotate` scopes. It stores the
+minted token in `gitlab-project-token/<zone>/author` and forgets the bootstrap token: it is never
+stored. You may revoke the bootstrap token on GitLab afterwards. Minting again replaces the
+author's entry with a new token. Minting never makes a reviewer token: a two-bot zone still needs
+`gitlab-pat/<zone>/reviewer`.
 
 **Self-rotation.** The server checks every project-token entry hourly. Once fewer than 7 days are
 left before a token expires, the token rotates itself on GitLab, asking for a new expiry 30 days
@@ -387,7 +394,7 @@ entry as it was, writes a line to the server log, and is tried again on the next
 When rotation stalls, the doctor's `forge.author` or `forge.reviewer` warns that the token is 6
 days or less from expiry and self-rotation has not replaced it. Look in the server log
 (`docker compose logs jumpmaster`) for the rotation failure of that entry; if it persists, mint
-the zone's tokens again with a new short-lived bootstrap token.
+the zone's author token again with a new short-lived bootstrap token.
 
 **Removal.** Settings → Credentials lists these entries but has no **Remove** button for them.
 Remove one with `jumpmaster ctl secrets remove gitlab-project-token/<zone>/<role>`, or the control
@@ -395,6 +402,12 @@ API's `DELETE /api/control/secrets/gitlab-project-token/<zone>/<role>`. The serv
 removal when the role's `gitlab-pat` entry would not cover the role afterwards: set
 `gitlab-pat/<zone>/<role>` first. A removed token stays valid on GitLab until you revoke it there
 (the project's Settings → Access tokens).
+
+A `gitlab-project-token/<zone>/reviewer` entry left from an earlier mint is not used: the
+Credentials page shows it as not used and removable. Remove it with `jumpmaster ctl secrets remove
+gitlab-project-token/<zone>/reviewer`, or `DELETE
+/api/control/secrets/gitlab-project-token/<zone>/reviewer`, once `gitlab-pat/<zone>/reviewer` is
+set, and revoke its token on GitLab.
 
 **Approval rules.** It has not been verified whether a GitLab approval rule counts the approval
 of a project access token's bot user (spec §9). This runbook makes no recommendation either way

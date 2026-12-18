@@ -67,7 +67,7 @@ import {
   withoutGitlabPat,
   withoutGitlabProjectToken,
 } from '../vault/resolution.js';
-import { fingerprintOf, VaultKeyError } from '../vault/vault.js';
+import { fingerprintOf, type Vault, VaultKeyError } from '../vault/vault.js';
 
 /**
  * The credential routes (§7.5): list, replace, test, remove and reload; and the vault's switches
@@ -329,7 +329,9 @@ export function gitlabPatViews(
 /**
  * A GitLab zone's `gitlab-project-token` entry as the Credentials tab shows it (issue #1113):
  * never its value. `expiresAt` and `inUse` come from the role's resolved credential, present only
- * when the project token won the role.
+ * when the project token won the role. `leftover` marks a two-bot zone's decryptable, parseable
+ * reviewer entry, which nothing uses since project tokens serve the author alone (#1123, #1127):
+ * it can be removed.
  */
 export type GitlabProjectTokenView = {
   zone: string;
@@ -337,15 +339,30 @@ export type GitlabProjectTokenView = {
   name: string;
   set: boolean;
   undecryptable?: true;
+  leftover?: true;
   fingerprint?: string;
   setAt?: string;
   expiresAt?: string;
   inUse?: true;
 };
 
+/** Whether a stored project token entry decrypts and parses. Never returns or logs the value. */
+function projectTokenEntryReadable(vault: Vault, name: string): boolean {
+  let raw: string | undefined;
+  try {
+    raw = vault.get(name);
+  } catch (e) {
+    if (!(e instanceof VaultKeyError)) throw e;
+    return false;
+  }
+  return raw !== undefined && parseGitlabProjectTokenValue(raw) !== undefined;
+}
+
 /**
- * Each GitLab zone's `gitlab-project-token` entries, in zone order: the author, and the reviewer of
- * a two-bot zone. An entry the vault holds that resolved no project token reads as undecryptable.
+ * Each GitLab zone's `gitlab-project-token` entries, in zone order: the author, and a two-bot
+ * zone's reviewer only when the vault holds one. Project tokens serve the author alone, so a
+ * reviewer entry that decrypts and parses reads as a leftover; one that doesn't reads as
+ * undecryptable, as does an author entry the vault holds that resolved no project token.
  * Never a value; no views for a GitHub zone.
  */
 export function gitlabProjectTokenViews(
@@ -357,21 +374,31 @@ export function gitlabProjectTokenViews(
     .current()
     .dropZones.filter((z) => forgeKind(z) === 'gitlab')
     .flatMap((z) =>
-      GITLAB_PAT_ROLES.filter((role) => role === 'author' || z.identity !== 'starter').map(
-        (role): GitlabProjectTokenView => {
+      GITLAB_PAT_ROLES.filter((role) => role === 'author' || z.identity !== 'starter').flatMap(
+        (role): GitlabProjectTokenView[] => {
           const name = gitlabProjectTokenEntryName(z.id, role);
           const meta = vault === 'disabled' ? undefined : vault.meta(name);
+          const stored = meta ? { fingerprint: meta.fingerprint, setAt: meta.createdAt } : {};
+          if (role === 'reviewer') {
+            if (!meta || vault === 'disabled') return [];
+            const state = projectTokenEntryReadable(vault, name)
+              ? { leftover: true as const }
+              : { undecryptable: true as const };
+            return [{ zone: z.id, role, name, set: false, ...state, ...stored }];
+          }
           const c = resolved.get(z.id)?.credentials?.[role];
           const won = c?.kind === 'gitlab-project-token' ? c : undefined;
-          return {
-            zone: z.id,
-            role,
-            name,
-            set: won !== undefined,
-            ...(meta && !won ? { undecryptable: true as const } : {}),
-            ...(meta ? { fingerprint: meta.fingerprint, setAt: meta.createdAt } : {}),
-            ...(won ? { expiresAt: won.expiresAt, inUse: true as const } : {}),
-          };
+          return [
+            {
+              zone: z.id,
+              role,
+              name,
+              set: won !== undefined,
+              ...(meta && !won ? { undecryptable: true as const } : {}),
+              ...stored,
+              ...(won ? { expiresAt: won.expiresAt, inUse: true as const } : {}),
+            },
+          ];
         },
       ),
     );

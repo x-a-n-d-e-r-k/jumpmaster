@@ -493,7 +493,7 @@ describe('GET /api/control/secrets lists gitlabPats (issue #776)', () => {
 });
 
 describe("gitlabProjectTokenViews: each GitLab zone's project access tokens (issue #1113)", () => {
-  test('a two-bot zone with only the author minted: author set, in use, with fingerprint and expiry; reviewer not set', () => {
+  test('a two-bot zone with only the author minted: author set, in use, with fingerprint and expiry; no reviewer view (#1127)', () => {
     const w = world();
     putProjectToken(w, 'gl', 'author');
     const views = gitlabProjectTokenViews(w.store).filter((v) => v.zone === 'gl');
@@ -510,7 +510,6 @@ describe("gitlabProjectTokenViews: each GitLab zone's project access tokens (iss
         expiresAt: '2027-01-31',
         inUse: true,
       },
-      { zone: 'gl', role: 'reviewer', name: 'gitlab-project-token/gl/reviewer', set: false },
     ]);
     const text = JSON.stringify(views);
     expect(text).not.toContain(PROJECT);
@@ -518,15 +517,13 @@ describe("gitlabProjectTokenViews: each GitLab zone's project access tokens (iss
     expect(text).not.toContain('"token"');
   });
 
-  test('a starter zone gets the author view only; a GitHub zone gets none; in zone order', () => {
+  test('with no entries, each GitLab zone gets its author view only; a GitHub zone gets none; in zone order', () => {
     const w = world();
     const views = gitlabProjectTokenViews(w.store);
     expect(views.map((v) => v.name)).toEqual([
       'gitlab-project-token/gl/author',
-      'gitlab-project-token/gl/reviewer',
       'gitlab-project-token/solo/author',
       'gitlab-project-token/far/author',
-      'gitlab-project-token/far/reviewer',
     ]);
     expect(views.some((v) => v.zone === 'web')).toBe(false);
     expect(views.every((v) => !v.set && v.inUse === undefined)).toBe(true);
